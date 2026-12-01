@@ -101,6 +101,22 @@ class DatabaseMigrationTest(unittest.TestCase):
             tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"mail_runs", "mail_deliveries"}.issubset(tables))
 
+    def test_crear_bd_closes_connection_after_success(self):
+        with closing(self._connect()) as connection:
+            with patch.object(sqlite3, "connect", return_value=connection):
+                gestor_bd.crear_bd(str(self.database_path))
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_crear_bd_closes_connection_after_migration_error(self):
+        with closing(self._connect()) as connection:
+            with patch.object(sqlite3, "connect", return_value=connection):
+                with patch.object(gestor_bd, "aplicar_migraciones", side_effect=RuntimeError("migration failed")):
+                    with self.assertRaisesRegex(RuntimeError, "migration failed"):
+                        gestor_bd.crear_bd(str(self.database_path))
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
     def test_crear_bd_applies_version_one_to_empty_database(self):
         with redirect_stdout(StringIO()):
             gestor_bd.crear_bd(str(self.database_path))

@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1350,7 +1351,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
                 with self.assertRaisesRegex(database_reset.DatabaseResetError, "esquema"):
                     database_reset.reset_database(self.database_path,
                         backup_root=self.database_path.parent / "backups", initialise=initializer)
-                with sqlite3.connect(self.database_path) as check:
+                with closing(sqlite3.connect(self.database_path)) as check:
                     self.assertEqual(1, check.execute("SELECT COUNT(*) FROM comunidades").fetchone()[0])
 
 
