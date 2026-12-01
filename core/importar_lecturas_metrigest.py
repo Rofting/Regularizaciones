@@ -279,7 +279,6 @@ def apply_confirmed_readings(
         "SELECT id_propietario,codigo_vivienda FROM propietarios WHERE id_comunidad=?",
         (community_id,),
     ).fetchall()
-    owners = {_normalizar_vivienda(row["codigo_vivienda"]): row for row in owner_rows}
     owners_by_code = {str(row["codigo_vivienda"]): row for row in owner_rows}
     pending_review = False
     unmatched: list[str] = []
@@ -291,11 +290,7 @@ def apply_confirmed_readings(
         service = str(reading.get("tipo") or "").strip().upper()
         if not property_code or service not in {"ACS", "CALEFACCION"}:
             raise ValueError("La lectura confirmada debe incluir vivienda y tipo válidos")
-        owner = owners.get(_normalizar_vivienda(property_code))
-        if owner is None:
-            # «1º B», «PISO 1 PUERTA B», «BAJO IZQ.»: notación distinta de la
-            # del listado, pero inequívoca.
-            owner = match_dwelling(property_code, owners_by_code)
+        owner = match_dwelling(property_code, owners_by_code)
         if owner is None:
             # Una incidencia por vivienda convertía un listado desparejado en
             # cientos de avisos idénticos. Se acumulan y se resumen en una sola
@@ -445,9 +440,9 @@ def apply_confirmed_readings(
         _create_reading_issue(
             con, case_id, document_id, "UNMATCHED_OWNER",
             f"reading.sin_propietario.{document_id}",
-            f"{len(unmatched)} lectura(s) de este fichero no corresponden a ningún "
-            f"propietario de la comunidad: {muestra}{resto}. Revisa el listado de "
-            f"propietarios o los códigos de vivienda del fichero.",
+            f"No se pudieron asignar {len(unmatched)} lectura(s) a una única vivienda: "
+            f"{muestra}{resto}. Revisa el código de vivienda del fichero y el listado "
+            f"de propietarios.",
             detected_value="; ".join(unmatched),
         )
 

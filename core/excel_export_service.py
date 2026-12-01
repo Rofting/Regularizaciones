@@ -26,6 +26,7 @@ from excel_profiles import (
     calculate_profile_sha256,
     configured_profile_paths,
     load_profile,
+    prepare_invoice_template,
 )
 from excel_validation import SUPPLY_IDENTITY_CELLS, validate_workbook, workbook_fingerprint
 from office_recalculation import (
@@ -77,24 +78,33 @@ def _safe_date(value: str | None) -> date | None:
         raise ExportBlockedError(f"Fecha normalizada no válida: {value!r}") from error
 
 
+def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
+    ).fetchone() is not None
+
+
 def _profile_for_community(
     connection: sqlite3.Connection,
     project_root: Path,
     community_code: str,
     community_id: int,
-) -> ExcelProfile:
+    *, allow_missing: bool = False,
+) -> ExcelProfile | None:
     """Resuelve primero el perfil que ya está activo en la base.
 
     Un JSON nuevo para la misma comunidad no puede cambiar silenciosamente el
     formato de un expediente histórico. Sólo el primer uso, sin registro,
     puede escoger el único perfil compatible disponible.
     """
-    active = connection.execute(
-        """SELECT profile_key,profile_version,profile_sha256 FROM excel_template_profiles
-           WHERE id_comunidad=? AND status='active'
-           ORDER BY id_template_profile""",
-        (community_id,),
-    ).fetchall()
+    active = []
+    if not allow_missing or _has_table(connection, "excel_template_profiles"):
+        active = connection.execute(
+            """SELECT profile_key,profile_version,profile_sha256 FROM excel_template_profiles
+               WHERE id_comunidad=? AND status='active'
+               ORDER BY id_template_profile""",
+            (community_id,),
+        ).fetchall()
     if len(active) > 1:
         raise ExportBlockedError(
             f"Hay varios perfiles activos para la comunidad {community_code}"
@@ -126,6 +136,8 @@ def _profile_for_community(
         if profile.community_code == str(community_code):
             matches.append(profile)
     if not matches:
+        if allow_missing:
+            return None
         raise ExportBlockedError(
             f"No hay un perfil Excel configurado para la comunidad {community_code}"
         )
@@ -598,9 +610,9 @@ def _write_derived_formula(
     if fixed and variable:
         terminos = [sheet[f"{columna}{row}"].value for columna in (fixed, variable)]
         numericos = [valor for valor in terminos if isinstance(valor, (int, float))]
-        suma = sum(numericos)
+        suma = sum(Decimal(str(valor)) for valor in numericos)
         if numericos and (
-            total_value is None or abs(suma - float(total_value)) <= 0.01
+            total_value is None or _cents(suma) == _cents(total_value)
         ):
             _set_cell_value(celda, f"={fixed}{row}+{variable}{row}")
             return
@@ -627,6 +639,39 @@ def _season_boundary(value: Any, fallback: str) -> tuple[int, int]:
     return boundary
 
 
+def _season_parameters(connection, community_id, period_id):
+    return dict(connection.execute(
+        """SELECT parameter_key, text_value FROM period_parameters
+           WHERE id_comunidad=? AND id_periodo=?""", (community_id, period_id),
+    ))
+
+
+def _season_dates(module, columns, parameters, defaults=_TEMPORADA_POR_DEFECTO):
+    start = parameters.get(f"winter_season_start:{module}") or columns.get("winter_start")
+    end = parameters.get(f"winter_season_end:{module}") or columns.get("winter_end")
+    return _season_boundary(start, defaults[0]), _season_boundary(end, defaults[1])
+
+
+def historical_heating_seasons(connection, project_root, community_id, period_id, modules):
+    """Calendarios del ejercicio para los bloques históricos de gas y electricidad."""
+    if not modules:
+        return {}
+    code = connection.execute(
+        "SELECT codigo FROM comunidades WHERE id_comunidad=?", (community_id,),
+    ).fetchone()[0]
+    profile = _profile_for_community(connection, project_root, code, community_id, allow_missing=True)
+    tables = profile.workbook_layout.get("tables", {}) if profile else {}
+    parameters = (_season_parameters(connection, community_id, period_id)
+                  if _has_table(connection, "period_parameters") else {})
+    seasons = {}
+    for module in modules:
+        columns = tables.get(module, {}).get("season_columns") or {}
+        # En libros antiguos sin calendario, junio a septiembre eran verano.
+        defaults = _TEMPORADA_POR_DEFECTO if columns else ("10-01", "05-31")
+        seasons[module] = _season_dates(module, columns, parameters, defaults)
+    return seasons
+
+
 def _season_columns(
     connection: sqlite3.Connection,
     case: sqlite3.Row,
@@ -648,21 +693,9 @@ def _season_columns(
     invierno, verano = columnas.get("winter"), columnas.get("summer")
     if not invierno or not verano:
         return None
-    parametros = {
-        row["parameter_key"]: row["text_value"]
-        for row in connection.execute(
-            """SELECT parameter_key,text_value FROM period_parameters
-               WHERE id_comunidad=? AND id_periodo=?""",
-            (case["id_comunidad"], case["id_periodo"]),
-        )
-    }
-    inicio = parametros.get(f"winter_season_start:{module}") or columnas.get("winter_start")
-    fin = parametros.get(f"winter_season_end:{module}") or columnas.get("winter_end")
-    return (
-        str(invierno), str(verano),
-        _season_boundary(inicio, _TEMPORADA_POR_DEFECTO[0]),
-        _season_boundary(fin, _TEMPORADA_POR_DEFECTO[1]),
-    )
+    parameters = _season_parameters(connection, case["id_comunidad"], case["id_periodo"])
+    start, end = _season_dates(module, columnas, parameters)
+    return str(invierno), str(verano), start, end
 
 
 def _is_winter(day: date | None, start: tuple[int, int], end: tuple[int, int]) -> bool:
@@ -727,17 +760,6 @@ def _write_invoice_table(
                 f"={columns['consumption']}{row_number}",
             )
             _set_cell_value(sheet[f"{otra}{row_number}"], None)
-    period_span_days_cell = table.get("period_span_days_cell")
-    if period_span_days_cell:
-        if invoices and columns.get("start_date") and columns.get("end_date"):
-            first_row = available_rows[0]
-            last_row = available_rows[len(invoices) - 1]
-            _set_cell_value(
-                sheet[str(period_span_days_cell)],
-                f"={columns['end_date']}{last_row}-{columns['start_date']}{first_row}",
-            )
-        else:
-            _set_cell_value(sheet[str(period_span_days_cell)], None)
 
 
 def _write_other_expenses(connection, workbook, case, table) -> None:
@@ -1088,6 +1110,7 @@ def _write_workbook(
 ) -> None:
     workbook = load_workbook(path)
     try:
+        prepare_invoice_template(workbook, profile)
         metadata = dict(profile.workbook_layout["metadata_cells"])
         # Compatibilidad del perfil 658 ya registrado en instalaciones reales.
         # Estas celdas eran textos/formulas fijos de la plantilla v1 y no
@@ -1146,9 +1169,6 @@ def _write_workbook(
             table = tables.get(module)
             if table is None:
                 raise ExportBlockedError(f"El perfil no declara la tabla de {module}")
-            if profile.key == "658_acs_v1" and module == "AGUA":
-                table = dict(table)
-                table.setdefault("period_span_days_cell", "D23")
             if module in ("GAS", "ELECTRICIDAD", "AGUA"):
                 _write_invoice_table(connection, workbook, case, module, table)
             elif module == "OTROS_GASTOS":
@@ -1521,7 +1541,7 @@ def generate_official_excel(
         _emit(progress, "prepare_template", template=str(template))
         work_directory.mkdir(parents=True, exist_ok=False)
         shutil.copy2(template, temporary_path)
-        template_fingerprint = workbook_fingerprint(template, profile)
+        template_fingerprint = workbook_fingerprint(template, profile, template=True)
         _set_run(connection, run_id, "generating", diagnostic_path=temporary_path)
         _write_workbook(connection, temporary_path, case, profile, progress)
         _restore_missing_ooxml_parts(template, temporary_path)

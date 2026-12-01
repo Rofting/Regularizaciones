@@ -60,6 +60,8 @@ class FakeWidget:
         pass
 
     grid = pack
+    grid_remove = pack
+    pack_forget = pack
     configure = lambda self, **kwargs: self.options.update(kwargs)
     focus_set = lambda self: None
     minsize = lambda self, *args: None
@@ -530,6 +532,9 @@ class SourceActionsTest(unittest.TestCase):
                 if widget.options.get('value') == '3':
                     widget.options['value'] = '4'
             self.click('Guardar configuración y coeficientes')
+            row = next(w for w in self.dialog.descendants()
+                       if str(w.options.get('text', '')).startswith('Pendiente · Solape'))
+            row.options['command']()
             for widget in self.dialog.descendants():
                 if 'Motivo de la diferencia' in widget.options.get('placeholder_text', ''):
                     widget.options['value'] = 'Rectificación de la primera factura'

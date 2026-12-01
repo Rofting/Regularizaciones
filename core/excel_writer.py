@@ -22,15 +22,20 @@ DISEÑO:
 """
 
 import os
+import re
 import shutil
 import sqlite3
 from datetime import datetime, date
+from pathlib import Path
 from typing import Optional
 
 import openpyxl
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
 from openpyxl.utils import get_column_letter
+
+from excel_export_service import _is_winter, historical_heating_seasons
+from excel_profiles import write_invoice_period_days
 
 
 class CupsMismatchError(Exception):
@@ -209,6 +214,16 @@ def _siguiente_fila_libre_bloque(ws, fila_suma: int) -> int:
     return fila_suma  # insertamos antes de la fila Suma
 
 
+def _es_etiqueta_ejercicio(valor) -> bool:
+    return re.fullmatch(r"(?:[0-9]{4}(?:-[0-9]{4})?|[0-9]{2}-[0-9]{2})", str(valor).strip()) is not None
+
+
+def _nombre_hoja_analisis(ejercicio: str) -> str:
+    inicio, separador, fin = ejercicio.partition("-")
+    etiqueta = f"{inicio[-2:]}-{fin[-2:]}" if separador else inicio
+    return f"ANALISIS {etiqueta}"
+
+
 def _ultimo_bloque_año(ws) -> tuple[int, str]:
     """
     Devuelve (fila, nombre_año) del último bloque de año en col A.
@@ -216,10 +231,8 @@ def _ultimo_bloque_año(ws) -> tuple[int, str]:
     ultimo = (0, "")
     for row in ws.iter_rows(min_col=1, max_col=1, values_only=False):
         cell = row[0]
-        if cell.value and str(cell.value).strip().count("-") == 1:
-            partes = str(cell.value).strip().split("-")
-            if len(partes) == 2 and partes[0].isdigit() and partes[1].isdigit():
-                ultimo = (cell.row, str(cell.value).strip())
+        if _es_etiqueta_ejercicio(cell.value):
+            ultimo = (cell.row, str(cell.value).strip())
     return ultimo
 
 
@@ -227,7 +240,14 @@ def _ultimo_bloque_año(ws) -> tuple[int, str]:
 # ESCRITURA EN PESTAÑA GAS
 # ---------------------------------------------------------------------------
 
-def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool):
+def _escribir_consumo_estacional(ws, fila, consumo, invierno, verano, fecha_fin, temporada):
+    es_invierno = _is_winter(_fecha_excel(fecha_fin), *temporada)
+    referencia = f"={consumo}{fila}"
+    ws[f"{invierno}{fila}"].value = referencia if es_invierno else None
+    ws[f"{verano}{fila}"].value = None if es_invierno else referencia
+
+
+def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool, temporada):
     """Escribe una fila de factura de gas en la posición indicada."""
     f = factura
 
@@ -290,20 +310,13 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
     if f.get("consumo_kwh") and f.get("termino_variable"):
         ws[f"Q{fila}"] = f"=K{fila}/I{fila}"
 
-    # Cols T/U: consumo invierno / verano (según el mes de la fecha inicial).
+    # T/U contienen el consumo de la temporada de cierre del suministro.
     # Referencia la columna que realmente tenga dato: H (m3) si existe, si no
     # I (kWh) — algunos proveedores/periodos solo informan uno de los dos
     # (ej. Baser en kWh), y antes esto se quedaba en blanco si no había m3.
     col_consumo = "H" if f.get("consumo_m3") else ("I" if f.get("consumo_kwh") else None)
     if col_consumo:
-        try:
-            mes = int(str(f.get("fecha_inicio") or f.get("fecha_factura"))[5:7])
-        except (TypeError, ValueError):
-            mes = 0
-        if mes in (6, 7, 8, 9):
-            ws[f"U{fila}"] = f"={col_consumo}{fila}"       # verano
-        elif mes:
-            ws[f"T{fila}"] = f"={col_consumo}{fila}"       # invierno
+        _escribir_consumo_estacional(ws, fila, col_consumo, "T", "U", f.get("fecha_fin"), temporada)
 
 
 def _escribir_fila_suma_gas(ws, fila_suma: int, fila_ini: int, fila_fin: int):
@@ -329,7 +342,7 @@ def _escribir_fila_suma_gas(ws, fila_suma: int, fila_ini: int, fila_fin: int):
 # ESCRITURA EN PESTAÑA ELECTRICIDAD
 # ---------------------------------------------------------------------------
 
-def _escribir_fila_elec(ws, fila: int, factura: dict):
+def _escribir_fila_elec(ws, fila: int, factura: dict, temporada):
     """Escribe una fila de factura eléctrica."""
     f = factura
 
@@ -365,22 +378,13 @@ def _escribir_fila_elec(ws, fila: int, factura: dict):
         ws[f"L{fila}"] = f"=G{fila}/E{fila}"
         ws[f"L{fila}"].number_format = "#,##0.0000"
 
-    # Cols N/O: consumo invierno / verano (según el mes de la fecha inicial),
-    # igual que T/U en GAS — lo usa el reparto estacional ACS/CALEFACCION.
     if f.get("consumo_total"):
-        try:
-            mes = int(str(f.get("fecha_inicio") or f.get("fecha_factura"))[5:7])
-        except (TypeError, ValueError):
-            mes = 0
-        if mes in (6, 7, 8, 9):
-            ws[f"O{fila}"] = f"=E{fila}"       # verano
-        elif mes:
-            ws[f"N{fila}"] = f"=E{fila}"       # invierno
+        _escribir_consumo_estacional(ws, fila, "E", "N", "O", f.get("fecha_fin"), temporada)
 
 
 def _escribir_fila_suma_elec(ws, fila_suma: int, fila_ini: int, fila_fin: int):
     ws[f"B{fila_suma}"] = "Suma …."
-    ws[f"D{fila_suma}"] = f"=D{fila_fin}-C{fila_ini}"
+    write_invoice_period_days(ws[f"D{fila_suma}"], "C", "D", fila_ini, fila_fin)
     ws[f"E{fila_suma}"] = f"=SUM(E{fila_ini}:E{fila_fin})"
     ws[f"F{fila_suma}"] = f"=SUM(F{fila_ini}:F{fila_fin})"
     ws[f"G{fila_suma}"] = f"=SUM(G{fila_ini}:G{fila_fin})"
@@ -430,12 +434,10 @@ def _listar_bloques_año(ws) -> list[tuple[str, int, int]]:
     for row in ws.iter_rows(min_col=1, max_col=1):
         cell = row[0]
         v = cell.value
-        if isinstance(v, str) and v.strip().count("-") == 1:
-            partes = v.strip().split("-")
-            if len(partes) == 2 and partes[0].isdigit() and partes[1].isdigit():
-                fila_suma = _encontrar_fila_suma(ws, cell.row)
-                if fila_suma:
-                    bloques.append((v.strip(), cell.row, fila_suma))
+        if _es_etiqueta_ejercicio(v):
+            fila_suma = _encontrar_fila_suma(ws, cell.row)
+            if fila_suma:
+                bloques.append((str(v).strip(), cell.row, fila_suma))
     bloques.sort(key=lambda b: b[1])
     return bloques
 
@@ -666,7 +668,7 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
         ultima_col = 5
         for col in range(5, 15):
             cell = ws.cell(row=OTROS_FILA_CABECERA_RESUMEN, column=col)
-            if cell.value and str(cell.value).strip().count("-") == 1:
+            if _es_etiqueta_ejercicio(cell.value):
                 ultima_col = col
         col_año = ultima_col + 1
         ws.cell(row=OTROS_FILA_CABECERA_RESUMEN, column=col_año).value = nombre_año
@@ -714,7 +716,7 @@ def _listar_bloques_reparaciones(ws) -> list[dict]:
     while fila <= max_fila:
         val = ws.cell(row=fila, column=4).value  # columna D
         if isinstance(val, str):
-            m = _re.match(r"EJERCICIO\s+(\d{4})-(\d{4})", val.strip())
+            m = _re.fullmatch(r"EJERCICIO\s+(\d{4})(?:-\d{4})?", val.strip())
             if m:
                 año_ini = int(m.group(1))
                 fila_datos_ini = fila + 2   # fila+1 = cabecera de columnas
@@ -1097,7 +1099,7 @@ def volcar_facturas_a_excel(
 
 def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                               id_comunidad: int, id_periodo: int,
-                              hacer_backup: bool = True) -> dict:
+                              hacer_backup: bool = True, *, project_root=None) -> dict:
     """
     Vuelca los datos del periodo en el Excel Maestro.
 
@@ -1114,11 +1116,6 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     if not os.path.exists(ruta_excel):
         return {"ok": False, "error": f"No encontrado: {ruta_excel}"}
 
-    # Backup de seguridad
-    if hacer_backup:
-        ruta_bak = ruta_excel.replace(".xlsx", f"_bak_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
-        shutil.copy2(ruta_excel, ruta_bak)
-
     # Leer datos de la BD
     con = sqlite3.connect(ruta_bd)
     con.row_factory = sqlite3.Row
@@ -1130,7 +1127,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     nombre_año = periodo["nombre"]  # ej: "2025-2026"
 
     facturas = cur.execute("""
-        SELECT tipo_suministro, proveedor, fecha_factura, fecha_inicio, fecha_fin,
+        SELECT id_factura, num_factura, tipo_suministro, proveedor, fecha_factura, fecha_inicio, fecha_fin,
                dias_facturados, consumo_total, unidad_consumo,
                termino_fijo, termino_variable, impuestos, iva, importe_total,
                cups_o_referencia, notas
@@ -1139,6 +1136,20 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
         ORDER BY tipo_suministro, fecha_inicio
     """, (id_comunidad, id_periodo)).fetchall()
     facturas = [dict(f) for f in facturas]
+    pendientes = []
+    for factura in facturas:
+        if not (factura["proveedor"] or "").strip():
+            numero = factura["num_factura"] or f"ID {factura['id_factura']}"
+            fecha = factura["fecha_factura"] or "sin fecha"
+            pendientes.append(
+                f"Revisión pendiente: falta el proveedor de la factura {numero} "
+                f"({factura['tipo_suministro']}, {fecha}). "
+                "Completa el proveedor y vuelve a generar el Excel."
+            )
+    if pendientes:
+        con.close()
+        return {"ok": False, "requiere_revision": True, "errores": pendientes,
+                "archivo": None, "filas_escritas": 0, "pestañas_actualizadas": []}
 
     # Gastos extra (mantenimiento + reparaciones amortizadas) de toda la
     # comunidad — no están ligados a un id_periodo porque una reparación
@@ -1220,7 +1231,14 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
         (id_comunidad,)
     ).fetchone()[0] or 0
 
-    con.close()
+    try:
+        suministros = {f["tipo_suministro"] for f in facturas} & {"GAS", "ELECTRICIDAD"}
+        temporadas = historical_heating_seasons(
+            con, Path(project_root or Path(__file__).resolve().parent.parent),
+            id_comunidad, id_periodo, suministros,
+        )
+    finally:
+        con.close()
 
     # Abrir Excel
     wb = load_workbook(ruta_excel)
@@ -1257,7 +1275,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
 
             for i, f in enumerate(facturas_gas):
                 fila_actual = fila_datos_inicio + i
-                _escribir_fila_gas(ws, fila_actual, f, i == 0)
+                _escribir_fila_gas(ws, fila_actual, f, i == 0, temporadas["GAS"])
                 filas_escritas += 1
 
             # Actualizar fila Suma (ahora desplazada)
@@ -1295,7 +1313,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
             ws.insert_rows(fila_datos_inicio, amount=len(facturas_elec))
 
             for i, f in enumerate(facturas_elec):
-                _escribir_fila_elec(ws, fila_datos_inicio + i, f)
+                _escribir_fila_elec(ws, fila_datos_inicio + i, f, temporadas["ELECTRICIDAD"])
                 filas_escritas += 1
 
             fila_suma_nueva = fila_datos_inicio + len(facturas_elec)
@@ -1523,9 +1541,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     # ------------------------------------------------------------------
     # HOJA ANALISIS — crear nueva si no existe
     # ------------------------------------------------------------------
-    nombre_analisis_nuevo = f"ANALISIS {nombre_año[-2:]}-{str(int(nombre_año.split('-')[1][-2:])).zfill(2)}"
-    partes_año = nombre_año.split("-")
-    nombre_analisis_nuevo = f"ANALISIS {partes_año[0][-2:]}-{partes_año[1][-2:]}"
+    nombre_analisis_nuevo = _nombre_hoja_analisis(nombre_año)
 
     if nombre_analisis_nuevo not in wb.sheetnames:
         try:
@@ -1560,7 +1576,9 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                 "calef_ini":  fila_bloque_calef,
             }
 
-            nombre_creado = crear_hoja_analisis(wb, nombre_año, filas_suma)
+            nombre_creado = crear_hoja_analisis(
+                wb, nombre_año, filas_suma, periodo["fecha_inicio"], periodo["fecha_fin"],
+            )
             if nombre_creado:
                 pestañas_actualizadas.append(nombre_creado)
 
@@ -1620,6 +1638,11 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     except Exception as e:
         errores.append(f"Reparto estacional GAS/ELECTRICIDAD: {e}")
 
+    # Backup de seguridad
+    if hacer_backup:
+        ruta_bak = ruta_excel.replace(".xlsx", f"_bak_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+        shutil.copy2(ruta_excel, ruta_bak)
+
     # Guardar
     wb.save(ruta_excel)
 
@@ -1651,8 +1674,8 @@ def _encontrar_fila_suma_hoja(ws, fila_bloque_inicio: int) -> Optional[int]:
     return None
 
 
-def crear_hoja_analisis(wb, nombre_año: str,
-                        filas_suma: dict) -> str:
+def crear_hoja_analisis(wb, nombre_año: str, filas_suma: dict,
+                        fecha_inicio=None, fecha_fin=None) -> str:
     """
     Crea una nueva hoja ANALISIS para el periodo indicado copiando la más reciente
     y actualizando todas las referencias a las filas Suma de las otras hojas.
@@ -1730,10 +1753,7 @@ def crear_hoja_analisis(wb, nombre_año: str,
                     fila_calef_ini_antigua = int(m.group(1))
 
     # Copiar la hoja plantilla
-    nuevo_nombre = f"ANALISIS {nombre_año[-2:]}-{str(int(nombre_año[-2:])+1).zfill(2)}"
-    # Formato correcto: "ANALISIS 24-25"
-    partes = nombre_año.split("-")
-    nuevo_nombre = f"ANALISIS {partes[0][-2:]}-{partes[1][-2:]}"
+    nuevo_nombre = _nombre_hoja_analisis(nombre_año)
 
     nueva_hoja = wb.copy_worksheet(plantilla)
     nueva_hoja.title = nuevo_nombre
@@ -1807,21 +1827,19 @@ def crear_hoja_analisis(wb, nombre_año: str,
         nueva_hoja["H28"] = 0
         nueva_hoja["H29"] = 0
 
-    # Actualizar el título del periodo en la hoja (fila 4 col G apunta a DATOS!A6)
-    # Añadir la línea del nuevo periodo en DATOS
     ws_datos = wb["DATOS"]
-    # Buscar última fila de periodo en DATOS
-    ultima_fila_periodo = None
-    for i, row in enumerate(ws_datos.iter_rows(min_row=1, max_row=20, values_only=False)):
-        fila = i + 1
-        for cell in row:
-            if cell.value and "EJERCICIO" in str(cell.value):
-                ultima_fila_periodo = fila
-    if ultima_fila_periodo:
-        nueva_fila_datos = ultima_fila_periodo + 1
-        ws_datos.cell(row=nueva_fila_datos, column=1).value = (
-            f"PERIODO: EJERCICIO {nombre_año} (SEPTIEMBRE {nombre_año[:4]} - AGOSTO {nombre_año[5:]})"
-        )
+    etiqueta = f"PERIODO: EJERCICIO {nombre_año}"
+    inicio, fin = _fecha_excel(fecha_inicio), _fecha_excel(fecha_fin)
+    if inicio and fin:
+        etiqueta += f" ({inicio:%d/%m/%Y} - {fin:%d/%m/%Y})"
+    filas_periodo = [celda.row for (celda,) in ws_datos.iter_rows(min_col=1, max_col=1)
+                     if "EJERCICIO" in str(celda.value)]
+    if filas_periodo:
+        fila = filas_periodo[-1] + 1
+        ws_datos.cell(row=fila, column=1).value = etiqueta
+        nueva_hoja["G4"] = f"=DATOS!A{fila}"
+    else:
+        nueva_hoja["G4"] = etiqueta
 
     return nuevo_nombre
 
@@ -1847,10 +1865,8 @@ def actualizar_hoja_resumen(wb, nombre_año: str,
     ultima_col_idx = 0
     for col in range(1, 20):
         cell = ws.cell(row=fila_cabecera, column=col)
-        if cell.value and str(cell.value).strip().count("-") == 1:
-            partes = str(cell.value).strip().split("-")
-            if len(partes) == 2 and partes[0].isdigit():
-                ultima_col = col
+        if _es_etiqueta_ejercicio(cell.value):
+            ultima_col = col
     if ultima_col is None:
         return
 
@@ -1879,7 +1895,7 @@ def actualizar_hoja_resumen(wb, nombre_año: str,
     def _reescribir_formula(v: str) -> str:
         # Referencia al ANALISIS del nuevo periodo
         v = _re.sub(r"'ANALISIS [^']*'", f"'{nombre_analisis}'", v)
-        v = _re.sub(r"ANALISIS \d\d-\d\d", nombre_analisis, v)
+        v = _re.sub(r"ANALISIS (?:\d{2}-\d{2}|\d{4})", nombre_analisis, v)
         v = v.replace("ANALISIS PLANTILLA", nombre_analisis)
         # Refs a LECTURAS ACS: fila Suma (G/H/I/L/M) y fila inicio (C, días)
         if filas_suma_lecturas.get("acs_suma"):
@@ -1914,7 +1930,7 @@ def actualizar_hoja_resumen(wb, nombre_año: str,
                 if isinstance(cell.value, str) and cell.value.startswith("="):
                     nueva_celda.value = _reescribir_formula(str(cell.value))
                 elif (isinstance(cell.value, str)
-                      and _re.fullmatch(r"\d{4}-\d{4}", cell.value.strip())):
+                      and _es_etiqueta_ejercicio(cell.value)):
                     # Etiqueta de año suelta (no fórmula) en secciones que no
                     # son la cabecera principal (ej. "CALEF.", "CALEF. -
                     # RELACION DE GASTO"): sin esto se copiaba el año anterior

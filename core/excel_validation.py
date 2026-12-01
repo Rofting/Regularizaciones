@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
 
-from excel_profiles import ExcelProfile
+from excel_profiles import ExcelProfile, prepare_invoice_template
 from fixed_costs import matching_fixed_cost_cells
 
 
@@ -265,7 +265,7 @@ def _dimensions_preserved(esperadas, obtenidas) -> bool:
 
 
 
-def workbook_fingerprint(path: Path, profile: ExcelProfile) -> WorkbookFingerprint:
+def workbook_fingerprint(path: Path, profile: ExcelProfile, *, template: bool = False) -> WorkbookFingerprint:
     """Huella del diseño del libro, comparable entre Excel y LibreOffice.
 
     La huella recoge contenido y estructura, nunca números internos: al
@@ -276,6 +276,8 @@ def workbook_fingerprint(path: Path, profile: ExcelProfile) -> WorkbookFingerpri
     """
     workbook = load_workbook(path, data_only=False, read_only=False)
     try:
+        if template:
+            prepare_invoice_template(workbook, profile)
         formulas = []
         for sheet_name, address in profile.required_formula_cells:
             value = workbook[sheet_name][address].value if sheet_name in workbook.sheetnames else None

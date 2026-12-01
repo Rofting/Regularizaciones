@@ -176,7 +176,7 @@ def create_canonical_community_template(
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
 
-    from excel_profiles import MODULE_REQUIRED_SHEETS
+    from excel_profiles import MODULE_REQUIRED_SHEETS, format_invoice_dates
 
     modules = tuple(active_modules)
     layout = canonical_workbook_layout(modules)
@@ -221,6 +221,8 @@ def create_canonical_community_template(
             sheet["G3"] = "Importes facturados"
             sheet["H3"] = "Variable"
             sheet["I3"] = "Fijo"
+        if module in ("GAS", "ELECTRICIDAD", "AGUA"):
+            format_invoice_dates(sheet, table)
         header_row = table["start_row"] - 1
         columns = {**table.get("input_columns", table.get("columns", {})),
                    **table.get("derived_columns", {})}
@@ -280,6 +282,71 @@ def _personalizar_datos(ruta_xlsx: str, com, ruta_bd: str):
             # D7 es la celda que referencian las hojas de lecturas (=DATOS!D7)
             ws["D7"] = n_viv
         wb.save(ruta_xlsx)
+
+
+def _sin_documento(con):
+    tablas = con.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                         "AND name IN ('archivos_procesados','source_documents')").fetchall()
+    if len(tablas) != 2:
+        return "1=1"
+    return """NOT EXISTS (SELECT 1 FROM archivos_procesados a JOIN source_documents d
+              ON a.nombre_archivo = 'source_document:' || d.id_document
+              WHERE a.id_factura = facturas.id_factura)"""
+
+
+def proveedores_historicos_pendientes(con, comunidad):
+    filas = con.execute(f"""SELECT facturas.id_factura, facturas.id_periodo, p.nombre AS ejercicio,
+            num_factura, tipo_suministro, fecha_factura, proveedor
+        FROM facturas JOIN periodos p ON p.id_periodo=facturas.id_periodo
+            AND p.id_comunidad=facturas.id_comunidad
+        WHERE facturas.id_comunidad=? AND {_sin_documento(con)}
+        ORDER BY p.fecha_inicio, fecha_factura, id_factura""", (comunidad,))
+    return [fila for fila in filas.fetchall() if not (fila['proveedor'] or '').strip()]
+
+
+def corregir_proveedor_historico(con, comunidad, periodo, factura, proveedor):
+    from database_backup import backup_connection
+
+    nombre = (proveedor or '').strip()
+    if not nombre or nombre.startswith('='):
+        raise ValueError('Introduce un nombre de proveedor válido.')
+    condicion = f"id_comunidad=? AND id_periodo=? AND id_factura=? AND {_sin_documento(con)}"
+    alcance = (comunidad, periodo, factura)
+    fila = con.execute('SELECT proveedor FROM facturas WHERE ' + condicion, alcance).fetchone()
+    desactualizado = 'La factura ya no está pendiente. Actualiza la revisión.'
+    if fila is None or (fila[0] or '').strip():
+        raise ValueError(desactualizado)
+    backup_connection(con, reason='before_historical_supplier')
+    with con:
+        cambio = con.execute('UPDATE facturas SET proveedor=? WHERE ' + condicion + ' AND proveedor IS ?',
+                             (nombre, *alcance, fila[0]))
+        if cambio.rowcount != 1:
+            raise ValueError(desactualizado)
+
+
+def regenerar_historico_revisado(ruta_bd, comunidad, raiz):
+    import json
+    from contextlib import closing
+
+    raiz = Path(raiz)
+    carpeta = raiz / 'Excels_Maestros'
+    ajustes = raiz / 'config' / 'rutas.json'
+    if ajustes.is_file():
+        configurada = json.loads(ajustes.read_text(encoding='utf-8')).get('excels')
+        if configurada:
+            carpeta = raiz / configurada
+    with closing(sqlite3.connect(ruta_bd)) as con:
+        fila = con.execute('SELECT codigo FROM comunidades WHERE id_comunidad=?', (comunidad,)).fetchone()
+        if fila is None:
+            raise ValueError('La comunidad seleccionada ya no existe.')
+        # Un expediente guiado publica con el mismo nombre que el maestro histórico.
+        if carpeta.resolve() == (raiz / 'Excels_Maestros').resolve():
+            tabla = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                "AND name='regularization_cases'").fetchone()
+            if tabla and con.execute('SELECT 1 FROM regularization_cases WHERE id_comunidad=? LIMIT 1',
+                                     (comunidad,)).fetchone():
+                carpeta = carpeta / 'Historico'
+    return regenerar_excel_comunidad(fila[0], ruta_bd=str(ruta_bd), ruta_excels=carpeta, project_root=raiz)
 
 
 def regenerar_excel_comunidad(codigo: str,
@@ -402,7 +469,10 @@ def regenerar_excel_comunidad(codigo: str,
                 id_comunidad=com["id_comunidad"],
                 id_periodo=per["id_periodo"],
                 hacer_backup=False,
+                project_root=project_root or BASE_DIR,
             )
+            if r.get("requiere_revision"):
+                resultado.setdefault("periodos_pendientes_revision", []).append(per["id_periodo"])
             resultado["filas_escritas"] += r.get("filas_escritas", 0)
             resultado["periodos_volcados"].append(per["nombre"])
             for err in r.get("errores", []):
@@ -410,6 +480,13 @@ def regenerar_excel_comunidad(codigo: str,
             log(f"    · Periodo {per['nombre']}: "
                 f"{r.get('filas_escritas', 0)} filas "
                 f"({', '.join(r.get('pestañas_actualizadas', [])) or 'sin datos'})")
+
+        if resultado["errores"]:
+            resultado["periodos_volcados"].clear()
+            resultado["filas_escritas"] = 0
+            for mensaje in resultado["errores"]:
+                log(f"  ⚠️ {mensaje}", "aviso")
+            return resultado
 
         # ── 3. Backup del actual y sustitución atómica ───────────────────
         if destino.exists():

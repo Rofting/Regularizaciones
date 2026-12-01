@@ -969,9 +969,14 @@ class AppGestionFincas(ctk.CTk):
             MOD["expedient_ui"].open_fixed_costs_dialog(self, period_id)
 
     def _accion_coherencia(self):
-        period_id = self._periodo_enlazado()
-        if period_id and MOD.get('expedient_ui'):
-            MOD['expedient_ui'].open_coherence_dialog(self)
+        if self._procesando or not MOD.get('expedient_ui'):
+            return
+        if not self.id_comunidad:
+            self.log('Selecciona una comunidad para revisar sus facturas.', 'aviso')
+            return
+        if self.id_expediente and not self._periodo_enlazado():
+            return
+        MOD['expedient_ui'].open_coherence_dialog(self)
 
     def _accion_resolver_incidencias(self):
         review = MOD.get("document_review")

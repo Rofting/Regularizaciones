@@ -10,6 +10,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from openpyxl.styles.numbers import is_date_format
+
 
 SUPPORTED_ALLOCATION_METHODS = frozenset({
     "equal",
@@ -115,6 +117,66 @@ _CONCEPT_FIELDS = {
     "billed_source",
     "required",
 }
+
+
+def format_invoice_dates(sheet, table: Mapping[str, Any]) -> None:
+    """Da formato de fecha a las entradas sin formato de una plantilla generada."""
+    columns = table.get("input_columns", table.get("columns", {}))
+    for key in ("invoice_date", "start_date", "end_date"):
+        column = columns.get(key)
+        if column:
+            for row in range(table["start_row"], table["end_row"] + 1):
+                cell = sheet[f"{column}{row}"]
+                if cell.number_format == "General":
+                    cell.number_format = "dd/mm/yyyy"
+
+
+def write_invoice_period_days(cell, start: str, end: str, first: int, last: int) -> None:
+    """Días transcurridos entre la primera y la última fecha de suministro."""
+    starts = f"{start}{first}:{start}{last}"
+    ends = f"{end}{first}:{end}{last}"
+    cell.value = (f'=IF(AND(COUNT({starts}),COUNT({ends})),'
+                  f'MAX({ends})-MIN({starts}),"")')
+    if is_date_format(cell.number_format):
+        cell.number_format = "0"
+
+
+def prepare_invoice_template(workbook, profile: ExcelProfile) -> None:
+    """Prepara las fechas de entrada y los resúmenes de días de cada suministro."""
+    legacy = {
+        "AGUA": (23, "=D21-F10", "F", "D"),
+        "ELECTRICIDAD": (46, "=D45-C10", "C", "D"),
+    }
+    tables = profile.workbook_layout.get("tables", {})
+    for module in profile.active_modules:
+        table = tables.get(module)
+        if module not in ("GAS", "ELECTRICIDAD", "AGUA") or not table:
+            continue
+        if table["sheet"] not in workbook.sheetnames:
+            continue
+        sheet = workbook[table["sheet"]]
+        if profile.workbook_layout.get("bootstrap_template", {}).get("state") == "fresh_onboarding":
+            format_invoice_dates(sheet, table)
+        columns = table.get("input_columns", table.get("columns", {}))
+        start, end = columns.get("start_date"), columns.get("end_date")
+        first, last = table["start_row"], table["end_row"]
+        address = table.get("period_span_days_cell")
+        if not address and profile.key == "658_acs_v1" and module == "AGUA":
+            address = "D23"
+        if not address:
+            if module not in legacy:
+                continue
+            row, previous, old_start, old_end = legacy[module]
+            if row > sheet.max_row or first <= row <= last:
+                continue
+            address = f"D{row}"
+            if (start, end) != (old_start, old_end) or sheet[address].value != previous:
+                continue
+        cell = sheet[address]
+        if not start or not end:
+            cell.value = None
+            continue
+        write_invoice_period_days(cell, start, end, first, last)
 
 
 def canonical_concepts_for_module(module: str) -> tuple[dict[str, object], ...]:

@@ -3829,21 +3829,146 @@ def open_service_fees_dialog(
     refresh()
 
 
+def _coherence_findings(parent, report, accept, *, historical=(), correct=None):
+    """Filtra los avisos y abre su detalle por clave, conservando los motivos escritos."""
+    from textwrap import shorten
+
+    accepted = {item.key for item in report.findings if item.accepted}
+    cards = {}
+    expanded = None
+    summary = ctk.CTkLabel(parent, text="", anchor="w")
+    summary.pack(fill="x", padx=12, pady=(8, 2))
+
+    def filter_cards(choice):
+        shown = 0
+        for key, card in cards.items():
+            if choice == "Todos" or (key in accepted) == (choice == "Justificados"):
+                card.grid()
+                shown += 1
+            else:
+                card.grid_remove()
+        summary.configure(text=f"Avisos visibles: {shown} · Pendientes: {len(cards) - len(accepted)}")
+
+    selector = ctk.CTkSegmentedButton(parent, values=["Pendientes", "Justificados", "Todos"],
+                                      command=filter_cards)
+    selector.pack(anchor="w", padx=12, pady=4)
+    selector.set("Pendientes")
+    listing = ctk.CTkFrame(parent, fg_color="transparent")
+    listing.pack(fill="x", padx=12)
+    listing.grid_columnconfigure(0, weight=1)
+
+    def add_card(item, index, invoice=None):
+        card = ctk.CTkFrame(listing, fg_color="transparent")
+        card.grid(row=index, column=0, sticky="ew", pady=2)
+        cards[item.key] = card
+        detail = ctk.CTkFrame(card, fg_color=C["panel"])
+
+        def open_detail():
+            nonlocal expanded
+            if expanded is not None:
+                expanded.pack_forget()
+            detail.pack(fill="x", padx=8, pady=4)
+            expanded = detail
+
+        title = shorten(item.message, width=85, placeholder="…")
+        state = "Justificado" if item.accepted else "Pendiente"
+        button = ctk.CTkButton(card, text=f"{state} · {title}", anchor="w", command=open_detail)
+        button.pack(fill="x")
+        ctk.CTkLabel(detail, text=item.message, wraplength=680, justify="left").pack(anchor="w", padx=8)
+        if invoice is not None:
+            entry = ctk.CTkEntry(detail, placeholder_text="Nombre del proveedor")
+            entry.pack(fill="x", padx=8, pady=4)
+            ctk.CTkButton(detail, text="Guardar proveedor y regenerar histórico",
+                          command=lambda: correct(invoice, entry.get())).pack(anchor="w", padx=8, pady=4)
+            return
+        if item.accepted or not item.can_accept:
+            hint = "Este aviso ya está justificado." if item.accepted else "Corrige el dato y pulsa Actualizar revisión."
+            ctk.CTkLabel(detail, text=hint).pack(anchor="w", padx=8)
+            return
+        reason = ctk.CTkEntry(detail, placeholder_text="Motivo de la diferencia legítima; se conservará en el registro")
+        reason.pack(fill="x", padx=8, pady=4)
+
+        def submit():
+            if accept(item.key, reason.get()):
+                accepted.add(item.key)
+                button.configure(text=f"Justificado · {title}")
+                reason.destroy()
+                confirm.destroy()
+                ctk.CTkLabel(detail, text="Este aviso ya está justificado.").pack(anchor="w", padx=8)
+                filter_cards(selector.get())
+
+        confirm = ctk.CTkButton(detail, text="Aceptar con motivo", command=submit)
+        confirm.pack(anchor="w", padx=8, pady=4)
+
+    for row in historical:
+        numero = row['num_factura'] or f"ID {row['id_factura']}"
+        titulo = (f"Falta el proveedor · {row['ejercicio']} · {numero} · {row['tipo_suministro']} · "
+                  f"{row['fecha_factura'] or 'sin fecha'} · ID {row['id_factura']}")
+        add_card(case_coherence.Finding(f"historical_provider:{row['id_factura']}", titulo, False),
+                 len(cards), row)
+    for item in report.findings:
+        add_card(item, len(cards))
+    filter_cards(selector.get())
+
+
 def open_coherence_dialog(app: "AppGestionFincas") -> None:
     """Datos comparables, correcciones y justificaciones antes del Excel."""
     import case_workflow_actions
-    from contextlib import closing
+    import excel_generator
+
     case_id, community_id = app.id_expediente, app.id_comunidad
     root = ApplicationPaths.resolve().home
-    try:
-        with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
-            profile = case_workflow_actions.resolve_case_profile(
-                con, id_case=case_id, active_community_id=community_id, project_root=root)
-            case_coherence.evaluate(con, case_id, profile)
-    except (ValueError, LookupError) as error:
-        messagebox.showwarning('Coherencia', str(error), parent=app)
-        return
-    dialog = _dialog(app, 'Coherencia antes del Excel', 820, 720)
+    profile = None
+    profile_error = ''
+    if case_id:
+        try:
+            with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                profile = case_workflow_actions.resolve_case_profile(
+                    con, id_case=case_id, active_community_id=community_id, project_root=root)
+                case_coherence.evaluate(con, case_id, profile)
+        except (ValueError, LookupError) as error:
+            profile = None
+            profile_error = str(error)
+    dialog = _dialog(app, 'Coherencia y facturas históricas', 820, 720)
+    status = ctk.CTkLabel(dialog, text='', wraplength=740, justify='left')
+    status.pack(fill='x', padx=16)
+
+    def generate(invoice=None, supplier=''):
+        if community_id != app.id_comunidad:
+            messagebox.showwarning('Histórico', 'Vuelve a abrir la comunidad que quieres revisar.', parent=dialog)
+            return
+
+        def complete(text, saved):
+            if dialog.winfo_exists():
+                if saved and community_id == app.id_comunidad:
+                    refresh()
+                # El registro conserva todos los avisos si varios ejercicios impiden el Excel.
+                from textwrap import shorten
+                status.configure(text=shorten(text, width=360, placeholder='… Consulta el registro.'))
+            if saved and case_id and case_id == app.id_expediente and community_id == app.id_comunidad:
+                app._refrescar_expediente()
+
+        def run():
+            saved = False
+            try:
+                if invoice is not None:
+                    with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                        excel_generator.corregir_proveedor_historico(
+                            con, community_id, invoice['id_periodo'], invoice['id_factura'], supplier)
+                    saved = True
+                result = excel_generator.regenerar_historico_revisado(app.ruta_bd_expedientes, community_id, root)
+                text = (f"Excel histórico regenerado: {result['archivo']}" if result['ok'] else
+                        'Excel histórico pendiente. ' + ' '.join(result['errores']))
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                text = str(error)
+            if saved:
+                text = f"Proveedor guardado: {supplier.strip()}. {text}"
+            app.log(text, 'info')
+            app.after(0, lambda: complete(text, saved))
+
+        status.configure(text='Procesando el histórico…')
+        app._en_hilo(run)
+
     content = ctk.CTkScrollableFrame(dialog, fg_color=C['panel'])
     content.pack(fill='both', expand=True, padx=16, pady=16)
 
@@ -3851,14 +3976,35 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
         for child in content.winfo_children():
             child.destroy()
         with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
-            settings = case_coherence.load_settings(con, case_id)
-            report = case_coherence.evaluate(con, case_id, profile)
-            owners = con.execute("SELECT id_propietario,codigo_vivienda,coeficiente FROM propietarios WHERE id_comunidad=? AND activo=1 AND tipo_unidad='vivienda' ORDER BY codigo_vivienda", (community_id,)).fetchall()
+            historical = excel_generator.proveedores_historicos_pendientes(con, community_id)
+            if profile is not None:
+                settings = case_coherence.load_settings(con, case_id)
+                report = case_coherence.evaluate(con, case_id, profile)
+                owners = con.execute("SELECT id_propietario,codigo_vivienda,coeficiente FROM propietarios WHERE id_comunidad=? AND activo=1 AND tipo_unidad='vivienda' ORDER BY codigo_vivienda", (community_id,)).fetchall()
+            else:
+                report = case_coherence.CoherenceReport('', (), ())
         def label(text):
             ctk.CTkLabel(content, text=text, wraplength=740, justify='left',
                         text_color=C['texto'], font=UIM.fuente(12)).pack(anchor='w', padx=12, pady=6)
-        label('Coherencia del expediente · Los avisos impiden generar el Excel hasta corregirlos o justificar una diferencia legítima.')
+        label('Las facturas históricas sin proveedor se revisan para todos los ejercicios de la comunidad.')
+        if profile_error:
+            label(profile_error)
+        ctk.CTkButton(content, text='Regenerar Excel histórico', command=generate).pack(anchor='w', padx=12, pady=4)
         ctk.CTkButton(content, text='Actualizar revisión', command=refresh).pack(anchor='w', padx=12, pady=6)
+        def accept(key, reason):
+            try:
+                with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                    case_coherence.accept_finding(con, case_id, profile, key, reason,
+                                                  expected_signature=report.signature)
+            except (ValueError, RuntimeError) as error:
+                messagebox.showwarning('Coherencia', str(error), parent=dialog)
+                return False
+            app._refrescar_expediente()
+            return True
+
+        _coherence_findings(content, report, accept, historical=historical, correct=generate)
+        if profile is None:
+            return
         for note in report.notes:
             label(note)
         label('Coeficientes: los pesos relativos se normalizan. Los porcentajes deben sumar 100 %; no se convierten automáticamente entre ambas formas.')
@@ -3939,25 +4085,6 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
         ctk.CTkButton(content, text='Añadir comparación', command=lambda:
                       save(settings['comparisons'] + [dict(
                           **{key: entry.get() for key, entry in fields.items()}, cups=cups.get())])).pack(anchor='w', padx=12, pady=10)
-        for finding in report.findings:
-            label(('Justificado · ' if finding.accepted else 'Pendiente · ') + finding.message)
-            if finding.accepted or not finding.can_accept:
-                continue
-            reason = ctk.CTkEntry(content, width=680, placeholder_text='Motivo de la diferencia legítima; se conservará en el registro')
-            reason.pack(anchor='w', padx=12)
-            def accept(key=finding.key, entry=reason):
-                try:
-                    with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
-                        case_coherence.accept_finding(con, case_id, profile, key, entry.get(),
-                                                      expected_signature=report.signature)
-                except (ValueError, RuntimeError) as error:
-                    messagebox.showwarning('Coherencia', str(error), parent=dialog)
-                    return
-                refresh()
-                app._refrescar_expediente()
-            ctk.CTkButton(content, text='Aceptar con motivo', command=accept).pack(anchor='w', padx=12, pady=6)
-        if not report.pending:
-            label('Sin avisos de coherencia pendientes. Los demás requisitos del expediente siguen comprobándose antes del Excel.')
     refresh()
 
 

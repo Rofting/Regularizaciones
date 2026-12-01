@@ -396,7 +396,8 @@ class ExcelExportServiceTest(unittest.TestCase):
         self.assertEqual("=I9/'DATOS'!$D$4", workbook["LECTURAS ACS M3"]["M9"].value)
         self.assertEqual("01/09/2025 a 31/08/2026", workbook["LECTURAS ACS M3"]["P6"].value)
         self.assertEqual(365, workbook["LECTURAS ACS M3"]["P7"].value)
-        self.assertEqual("=D10-F10", workbook["AGUA"]["D23"].value)
+        self.assertEqual('=IF(AND(COUNT(F10:F21),COUNT(D10:D21)),MAX(D10:D21)-MIN(F10:F21),"")',
+                                 workbook["AGUA"]["D23"].value)
         self.assertEqual("=SUM(G8:G25)", workbook["LECTURAS ACS M3"]["G27"].value)
         for column in ("G", "J", "L", "M"):
             self.assertIsNone(workbook["LECTURAS ACS M3"][f"{column}15"].value)
@@ -413,6 +414,60 @@ class ExcelExportServiceTest(unittest.TestCase):
                 self.assertEqual(
                     template_archive.read("xl/styles.xml"), archive.read("xl/styles.xml")
                 )
+
+    def test_legacy_electricity_days_include_overlapping_invoices(self):
+        from openpyxl import Workbook
+        from excel_writer import _escribir_fila_suma_elec
+
+        book = Workbook()
+        try:
+            sheet = book.active
+            sheet["D12"].number_format = "dd/mm/yyyy"
+            _escribir_fila_suma_elec(sheet, 12, 10, 11)
+            self.assertIn("MAX(D10:D11)-MIN(C10:C11)", sheet["D12"].value)
+            self.assertEqual("0", sheet["D12"].number_format)
+        finally:
+            book.close()
+
+    def test_custom_period_cell_and_existing_date_formats_are_preserved(self):
+        from types import SimpleNamespace
+        from openpyxl import Workbook
+        from excel_profiles import prepare_invoice_template
+
+        book = Workbook()
+        try:
+            sheet = book.active
+            sheet.title = "AGUA"
+            sheet["D23"] = "=SUM(I10:I20)"
+            sheet["D10"].number_format = "yyyy-mm-dd"
+            table = {"sheet": "AGUA", "start_row": 10, "end_row": 20,
+                     "input_columns": {"start_date": "F", "end_date": "D"}}
+            profile = SimpleNamespace(key="comunidad", active_modules=("AGUA",), workbook_layout={
+                "tables": {"AGUA": table}, "bootstrap_template": {"state": "fresh_onboarding"},
+            })
+            prepare_invoice_template(book, profile)
+            self.assertEqual("=SUM(I10:I20)", sheet["D23"].value)
+            self.assertEqual("yyyy-mm-dd", sheet["D10"].number_format)
+            self.assertEqual("dd/mm/yyyy", sheet["F10"].number_format)
+        finally:
+            book.close()
+
+    def test_derived_invoice_total_preserves_one_cent_difference(self):
+        from openpyxl import Workbook
+        from excel_export_service import _write_derived_formula
+
+        book = Workbook()
+        try:
+            sheet = book.active
+            sheet["A1"], sheet["B1"] = 5.00, 4.99
+            columns = {"fixed": "A", "variable": "B", "total": "C"}
+            _write_derived_formula(sheet, 1, columns, 10.00)
+            self.assertEqual(10.00, sheet["C1"].value)
+            sheet["B1"] = 5.00
+            _write_derived_formula(sheet, 1, columns, 10.00)
+            self.assertEqual("=A1+B1", sheet["C1"].value)
+        finally:
+            book.close()
 
     @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
                          "LibreOffice no está instalado")
@@ -1003,6 +1058,26 @@ class HeatingSeasonTest(unittest.TestCase):
 
     GAS_INICIO, GAS_FIN = (12, 1), (5, 31)
     LUZ_INICIO, LUZ_FIN = (11, 1), (4, 30)
+
+    def test_historical_calendar_without_registered_profiles(self):
+        from excel_export_service import historical_heating_seasons
+
+        with tempfile.TemporaryDirectory() as directory:
+            connection = sqlite3.connect(":memory:")
+            self.addCleanup(connection.close)
+            connection.row_factory = sqlite3.Row
+            connection.execute("CREATE TABLE comunidades (id_comunidad INTEGER, codigo TEXT)")
+            connection.execute("INSERT INTO comunidades VALUES (7, 'ANTIGUA')")
+            args = connection, Path(directory), 7, 3, {"ELECTRICIDAD"}
+            self.assertEqual(((10, 1), (5, 31)), historical_heating_seasons(*args)["ELECTRICIDAD"])
+            connection.execute("""CREATE TABLE period_parameters
+                (id_comunidad INTEGER, id_periodo INTEGER, parameter_key TEXT, text_value TEXT)""")
+            connection.executemany("INSERT INTO period_parameters VALUES (?, ?, ?, ?)", [
+                (7, 3, "winter_season_end:ELECTRICIDAD", "04-30"),
+                (8, 3, "winter_season_end:ELECTRICIDAD", "11-01"),
+                (7, 4, "winter_season_end:ELECTRICIDAD", "12-31"),
+            ])
+            self.assertEqual(((10, 1), (4, 30)), historical_heating_seasons(*args)["ELECTRICIDAD"])
 
     def test_gas_invoices_follow_december_to_may_season(self):
         verano = [date(2025, 8, 27), date(2025, 9, 22), date(2025, 10, 1),

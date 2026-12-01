@@ -57,14 +57,14 @@ class LibreOfficeJourneyTest(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def _prepare_case(self):
+    def _prepare_case(self, *, invoice_fields=None, period_name="2026"):
         connection = gestor_bd.conectar(str(self.database))
         try:
             office_settings.save_office_settings(
                 connection, office_settings.OfficeSettings(name="Despacho Ensayo", city="Valencia"))
             community = gestor_bd.obtener_o_crear_comunidad(connection, "901", "CP Ensayo")
             case = expedient_service.create_case(
-                connection, community, name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+                connection, community, name=period_name, start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
             for code in ("A-1", "B-2"):
                 connection.execute(
                     """INSERT INTO propietarios(id_comunidad,codigo_vivienda,nombre_propietario,
@@ -83,11 +83,13 @@ class LibreOfficeJourneyTest(unittest.TestCase):
                     archive_root=self.root / "data" / "expedientes", document_kind="invoice",
                     candidates={
                         "tipo_suministro": supply, "num_factura": f"F-{supply}",
+                        "proveedor": f"Proveedor de ensayo {supply}",
                         "fecha_factura": "2026-12-31", "fecha_inicio": "2026-01-01",
                         "fecha_fin": "2026-12-31", "importe_total": amount,
                         "termino_fijo": str(float(amount) / 2), "termino_variable": str(float(amount) / 2),
                         ("consumo_m3" if supply == "AGUA" else "consumo_kwh"): consumption,
                         "cups": f"ES0000000000000000{supply[:2]}",
+                        **(invoice_fields or {}).get(supply, {}),
                     }, required_fields=()).document)
             readings = sources / "lecturas.csv"
             readings.write_text("sintetico", encoding="utf-8")
@@ -116,6 +118,349 @@ class LibreOfficeJourneyTest(unittest.TestCase):
             return community, case.id_case
         finally:
             connection.close()
+
+    def test_supply_period_days_in_the_recalculated_workbook(self):
+        from openpyxl import load_workbook
+        from office_recalculation import LibreOfficeRecalculator
+
+        community, case_id = self._prepare_case()
+        workflow.run_generate_excel(
+            self.database, id_case=case_id, active_community_id=community,
+            project_root=self.root, output_root=self.root / "salidas",
+        )
+        path = next((self.root / "salidas" / "Excels_Maestros").glob("*.xlsx"))
+        cells = (("AGUA", "D23", "F"), ("ELECTRICIDAD", "D46", "C"))
+
+        def check_values(expected):
+            book = load_workbook(path, data_only=True)
+            try:
+                for name, address, _ in cells:
+                    with self.subTest(sheet=name, expected=expected):
+                        value = book[name][address].value
+                        self.assertEqual(expected, value if value != "" else None)
+            finally:
+                book.close()
+
+        check_values(364)
+        # Una factura de marzo aparece antes en la tabla que la de enero.
+        for dates, expected in (
+            (((date(2026, 3, 1), date(2026, 3, 31)),
+              (date(2026, 1, 1), date(2026, 1, 31))), 89),
+            (((date(2026, 1, 1), date(2026, 3, 31)),
+              (date(2026, 2, 1), date(2026, 2, 28))), 89),
+            (((None, None), (None, None)), None),
+        ):
+            book = load_workbook(path)
+            try:
+                for name, _, start_column in cells:
+                    for row, (start, end) in enumerate(dates, 10):
+                        book[name][f"{start_column}{row}"].value = start
+                        book[name][f"D{row}"].value = end
+                book.save(path)
+            finally:
+                book.close()
+            LibreOfficeRecalculator().recalculate(path, self.root / "recalculo")
+            check_values(expected)
+
+    def test_missing_active_water_invoices_blocks_export(self):
+        from contextlib import closing
+        import sqlite3
+        from excel_export_service import ExportBlockedError
+
+        community, case_id = self._prepare_case()
+        with closing(sqlite3.connect(self.database)) as con:
+            con.execute("DELETE FROM facturas WHERE tipo_suministro='AGUA'")
+            con.commit()
+        with self.assertRaisesRegex(ExportBlockedError, "Faltan facturas normalizadas de AGUA"):
+            workflow.run_generate_excel(
+                self.database, id_case=case_id, active_community_id=community,
+                project_root=self.root, output_root=self.root / "salidas",
+            )
+        self.assertFalse(list((self.root / "salidas").rglob("*.xlsx")))
+
+    def _old_supplier_invoice(self, con, community, *, number="F-ELECTRICIDAD", period=None, provider=None):
+        if period is None:
+            period = con.execute("INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin) "
+                                 "VALUES (?, '2025', '2025-01-01', '2025-12-31')", (community,)).lastrowid
+        invoice = con.execute("""INSERT INTO facturas(id_comunidad,id_periodo,num_factura,cups_o_referencia,
+            tipo_suministro,proveedor,fecha_factura,fecha_inicio,fecha_fin,unidad_consumo,consumo_total,
+            termino_fijo,termino_variable,importe_total) VALUES (?, ?, ?, ?, 'ELECTRICIDAD', ?,
+            '2025-05-07','2025-04-25','2025-05-05','kWh',100,80,120,200)""",
+            (community, period, number, 'ANTIGUO-' + number, provider)).lastrowid
+        con.commit()
+        return period, invoice
+
+    def test_historical_review_scopes_supplier_and_regenerates_only_master(self):
+        from contextlib import closing
+        import excel_generator as historical
+        from office_recalculation import LibreOfficeRecalculator
+        from openpyxl import load_workbook
+
+        community, case = self._prepare_case()
+        workflow.run_generate_excel(self.database, id_case=case, active_community_id=community,
+                                    project_root=self.root, output_root=self.root)
+        official = self.root / 'Excels_Maestros' / 'Comunidad_901.xlsx'
+        official_bytes = official.read_bytes()
+        with closing(gestor_bd.conectar(str(self.database))) as con:
+            period, invoice = self._old_supplier_invoice(con, community, provider=' \t')
+            other = gestor_bd.obtener_o_crear_comunidad(con, '902', 'Otra comunidad')
+            _, duplicate = self._old_supplier_invoice(con, other)
+            linked = con.execute("SELECT id_factura,id_periodo FROM facturas WHERE id_comunidad=? "
+                                 "AND id_periodo<>? AND tipo_suministro='ELECTRICIDAD'", (community, period)).fetchone()
+            con.execute('UPDATE facturas SET proveedor=NULL WHERE id_factura=?', (linked[0],))
+            con.commit()
+            self.assertEqual([invoice], [r['id_factura'] for r in historical.proveedores_historicos_pendientes(con, community)])
+            for args in ((community, linked[1], linked[0], 'OTRO'), (other, period, invoice, 'OTRO'),
+                         (community, linked[1], invoice, 'OTRO'), (community, period, invoice, '   ')):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    historical.corregir_proveedor_historico(con, *args)
+            con.execute("UPDATE facturas SET proveedor='ORIGINAL' WHERE id_factura=?", (linked[0],))
+            con.commit()
+            historical.corregir_proveedor_historico(con, community, period, invoice, ' IBERDROLA ')
+            with self.assertRaises(ValueError):
+                historical.corregir_proveedor_historico(con, community, period, invoice, 'OTRO')
+            self.assertIsNone(con.execute('SELECT proveedor FROM facturas WHERE id_factura=?', (duplicate,)).fetchone()[0])
+            self.assertFalse(historical.proveedores_historicos_pendientes(con, community))
+        result = historical.regenerar_historico_revisado(self.database, community, self.root)
+        self.assertTrue(result['ok'], result)
+        path = Path(result['archivo'])
+        self.assertEqual(official.parent / 'Historico' / official.name, path)
+        self.assertEqual(official_bytes, official.read_bytes())
+        LibreOfficeRecalculator().recalculate(path, self.root / 'recalculo')
+        with closing(load_workbook(path, data_only=True)) as book:
+            sheet = book['ELECTRICIDAD']
+            row, = [c.row for c in sheet['J'] if c.value == 'IBERDROLA']
+            self.assertEqual((100, 200, None, 100), tuple(sheet[f'{col}{row}'].value for col in 'EHNO'))
+
+    def test_historical_review_without_case_preserves_correction_and_retries(self):
+        from contextlib import closing
+        import excel_generator as historical
+
+        with closing(gestor_bd.conectar(str(self.database))) as con:
+            community = gestor_bd.obtener_o_crear_comunidad(con, '901', 'Sólo histórico')
+            period, first = self._old_supplier_invoice(con, community, provider='ENDESA')
+            _, second = self._old_supplier_invoice(con, community, number='F-2', period=period, provider='ENDESA')
+            master = Path(historical.regenerar_historico_revisado(self.database, community, self.root)['archivo'])
+            self.assertEqual(self.root / 'Excels_Maestros' / 'Comunidad_901.xlsx', master)
+            before = master.read_bytes()
+            con.execute('UPDATE facturas SET proveedor=NULL WHERE id_periodo=?', (period,))
+            con.commit()
+            historical.corregir_proveedor_historico(con, community, period, first, 'IBERDROLA')
+            result = historical.regenerar_historico_revisado(self.database, community, self.root)
+            self.assertFalse(result['ok'])
+            self.assertIn('F-2', ' '.join(result['errores']))
+            self.assertEqual(before, master.read_bytes())
+            self.assertEqual([second], [r['id_factura'] for r in historical.proveedores_historicos_pendientes(con, community)])
+            historical.corregir_proveedor_historico(con, community, period, second, 'ENDESA')
+            result = historical.regenerar_historico_revisado(self.database, community, self.root)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(str(master), result['archivo'])
+
+    def _historical_export(self, folder="historico"):
+        from excel_generator import regenerar_excel_comunidad
+
+        return regenerar_excel_comunidad(
+            "901", ruta_bd=str(self.database), ruta_excels=self.root / folder,
+            project_root=self.root,
+        )
+
+    def test_historical_single_year_workbook(self):
+        from office_recalculation import LibreOfficeRecalculator
+        from openpyxl import load_workbook
+
+        community, case_id = self._prepare_case(invoice_fields={"ELECTRICIDAD": {
+            "proveedor": "ENDESA", "fecha_inicio": "2026-04-25", "fecha_fin": "2026-05-05",
+            "fecha_factura": "2026-05-07", "consumo_kwh": "100",
+        }})
+        workflow.run_generate_excel(
+            self.database, id_case=case_id, active_community_id=community,
+            project_root=self.root, output_root=self.root / "guiado",
+        )
+        result = self._historical_export()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(["2026"], result["periodos_volcados"])
+        path = Path(result["archivo"])
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo")
+        row = self._assert_invoice_season(path, (0, 100))
+        book = load_workbook(path, data_only=True)
+        try:
+            self.assertEqual("ENDESA", book["ELECTRICIDAD"][f"J{row}"].value)
+            self.assertEqual(200, book["ELECTRICIDAD"][f"H{row}"].value)
+            self.assertIn("2026", [c.value for c in book["ELECTRICIDAD"]["A"]])
+            self.assertIn("2026", [c.value for c in book["RESUMEN"][8]])
+            self.assertEqual("PERIODO: EJERCICIO 2026 (01/01/2026 - 31/12/2026)",
+                             book["ANALISIS 2026"]["G4"].value)
+        finally:
+            book.close()
+
+    def test_historical_missing_supplier_preserves_master_until_corrected(self):
+        from contextlib import closing
+        from openpyxl import load_workbook
+
+        community, case_id = self._prepare_case(period_name="2026-2026")
+        result = self._historical_export()
+        self.assertTrue(result["ok"], result)
+        master = Path(result["archivo"])
+        before = master.read_bytes()
+        with closing(gestor_bd.conectar(str(self.database))) as con:
+            period = expedient_service.get_case(con, case_id).period_id
+            for supply, blank in (("ELECTRICIDAD", None), ("GAS", ""), ("AGUA", " \t ")):
+                with self.subTest(supply=supply):
+                    con.execute("UPDATE facturas SET proveedor=? WHERE tipo_suministro=?", (blank, supply))
+                    con.commit()
+                    for folder in ("historico", "nuevo"):
+                        result = self._historical_export(folder)
+                        self.assertFalse(result["ok"], result)
+                        self.assertIsNone(result["archivo"])
+                        self.assertEqual([period], result["periodos_pendientes_revision"])
+                        message = " ".join(result["errores"])
+                        for fragment in ("2026-2026", "falta el proveedor", f"F-{supply}", "2026-12-31"):
+                            self.assertIn(fragment, message)
+                    self.assertEqual(before, master.read_bytes())
+                    self.assertFalse(list((self.root / "nuevo").glob("*.xlsx")))
+                    self.assertFalse((master.parent / "backups").exists())
+                    con.execute("UPDATE facturas SET proveedor='IBERDROLA' WHERE tipo_suministro=?", (supply,))
+                    con.commit()
+        result = self._historical_export()
+        self.assertTrue(result["ok"], result)
+        book = load_workbook(master)
+        try:
+            self.assertIn("IBERDROLA", [c.value for c in book["ELECTRICIDAD"]["J"]])
+        finally:
+            book.close()
+
+    def test_historical_keeps_single_year_and_range_in_separate_columns(self):
+        from contextlib import closing
+        from openpyxl import load_workbook
+
+        community, _ = self._prepare_case()
+        with closing(gestor_bd.conectar(str(self.database))) as con:
+            con.execute("INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin) "
+                        "VALUES (?, '2027-2028', '2027-09-01', '2028-08-31')", (community,))
+            con.commit()
+        result = self._historical_export()
+        self.assertTrue(result["ok"], result)
+        book = load_workbook(result["archivo"])
+        try:
+            headers = {c.value: c.column for c in book["RESUMEN"][8] if c.value}
+            self.assertEqual(headers["2026"] + 1, headers["2027-2028"])
+            for period, name in (("2026", "ANALISIS 2026"), ("2027-2028", "ANALISIS 27-28")):
+                refs = [row[0].value for row in book["RESUMEN"].iter_rows(
+                    min_col=headers[period], max_col=headers[period])]
+                self.assertTrue(any(f"'{name}'!" in str(value) for value in refs))
+                self.assertIn(name, book.sheetnames)
+        finally:
+            book.close()
+
+    def test_historical_pipeline_skips_letters_for_pending_period_only(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        import pipeline
+
+        community, _ = self._prepare_case(period_name="2026-2026")
+        with closing(gestor_bd.conectar(str(self.database))) as con:
+            con.execute("UPDATE facturas SET proveedor=NULL WHERE tipo_suministro='ELECTRICIDAD'")
+            con.execute("INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin) "
+                        "VALUES (?, '2027-2028', '2027-09-01', '2028-08-31')", (community,))
+            con.commit()
+        routes = {key: self.root / key for key in ("logs", "entrada", "excels", "cartas")}
+        for path in routes.values():
+            path.mkdir()
+        routes.update(bd=self.database, plantilla_cartas=self.root / "plantilla.docx")
+        routes["plantilla_cartas"].touch()
+        with patch.object(pipeline, "cargar_rutas", return_value=routes), patch.object(
+            pipeline.carta_writer, "generar_todas_las_cartas", return_value={"ok": True}
+        ) as letters:
+            result = pipeline.procesar_todo("901", hacer_reparto=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("falta el proveedor", " ".join(result["errores"]))
+        self.assertEqual(["2027-2028"], [call.kwargs["nombre_periodo"] for call in letters.call_args_list])
+
+    def _export_season_pair(self, winter_end=None):
+        from excel_generator import regenerar_excel_comunidad
+        from office_recalculation import LibreOfficeRecalculator
+
+        community, case_id = self._prepare_case(period_name="2026-2026", invoice_fields={
+            "ELECTRICIDAD": {"fecha_inicio": "2026-04-25", "fecha_fin": "2026-05-05",
+                             "fecha_factura": "2026-05-07", "consumo_kwh": "100"},
+            "GAS": {"fecha_inicio": "2026-05-25", "fecha_fin": "2026-06-05",
+                    "fecha_factura": "2026-06-07"},
+        })
+        if winter_end:
+            connection = gestor_bd.conectar(str(self.database))
+            try:
+                period = expedient_service.get_case(connection, case_id).period_id
+                connection.execute(
+                    """INSERT INTO period_parameters
+                       (id_comunidad,id_periodo,parameter_key,text_value)
+                       VALUES (?,?,'winter_season_end:ELECTRICIDAD',?)""",
+                    (community, period, winter_end),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+        workflow.run_generate_excel(
+            self.database, id_case=case_id, active_community_id=community,
+            project_root=self.root, output_root=self.root / "guiado",
+        )
+        guided = next((self.root / "guiado" / "Excels_Maestros").glob("*.xlsx"))
+        result = regenerar_excel_comunidad(
+            "901", ruta_bd=str(self.database), ruta_excels=str(self.root / "historico"),
+            project_root=self.root,
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["errores"], result)
+        historical = Path(result["archivo"])
+        LibreOfficeRecalculator().recalculate(historical, self.root / "recalculo-historico")
+        return guided, historical
+
+    def _assert_invoice_season(self, path, expected):
+        from openpyxl import load_workbook
+
+        book = load_workbook(path, data_only=True)
+        try:
+            sheet = book["ELECTRICIDAD"]
+            rows = [row for row in range(1, sheet.max_row + 1)
+                    if sheet[f"E{row}"].value == 100
+                    and str(sheet[f"C{row}"].value)[:10] == "2026-04-25"
+                    and str(sheet[f"D{row}"].value)[:10] == "2026-05-05"]
+            self.assertEqual(1, len(rows), path)
+            row = rows[0]
+            self.assertEqual(expected, tuple(sheet[f"{col}{row}"].value or 0 for col in "NO"), path)
+            return row
+        finally:
+            book.close()
+
+    def test_both_exports_use_period_end_for_electricity(self):
+        from openpyxl import load_workbook
+
+        guided, historical = self._export_season_pair()
+        for path, winter, summer, consumption in ((guided, "U", "V", "J"), (historical, "T", "U", "I")):
+            with self.subTest(path=path):
+                self._assert_invoice_season(path, (0, 100))
+                book = load_workbook(path, data_only=True)
+                try:
+                    sheet = book["GAS"]
+                    # En los dos diseños la entrada de gas precede a la fila de sumas.
+                    row = next(c.row for c in sheet[consumption] if c.value == 1000)
+                    self.assertEqual((0, 1000), (sheet[f"{winter}{row}"].value or 0,
+                                                 sheet[f"{summer}{row}"].value))
+                finally:
+                    book.close()
+
+    def test_both_exports_honor_community_period_override(self):
+        for path in self._export_season_pair(winter_end="05-31"):
+            with self.subTest(path=path):
+                self._assert_invoice_season(path, (100, 0))
+
+    def test_both_exports_honor_community_profile_calendar(self):
+        profile_path = self.root / "config" / "modelo_excel" / "perfil_base.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        profile["workbook_layout"]["tables"]["ELECTRICIDAD"]["season_columns"]["winter_end"] = "05-15"
+        profile_path.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
+        for path in self._export_season_pair():
+            with self.subTest(path=path):
+                self._assert_invoice_season(path, (100, 0))
 
     def test_new_community_from_the_common_model_reaches_letters(self):
         community, case_id = self._prepare_case()
