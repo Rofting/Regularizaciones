@@ -456,7 +456,7 @@ def regenerar_excel_comunidad(codigo: str,
             _personalizar_datos(str(temporal), com, ruta_bd)
         else:
             log("  ⚠️ plantillas/Comunidad_PLANTILLA.xlsx no encontrada — "
-                "se usa plantilla básica (sin hojas ANALISIS)")
+                "se crea el histórico con resumen de gastos por ejercicio")
             excel_writer.crear_plantilla_excel(str(temporal),
                                                codigo=com["codigo"],
                                                nombre=com["nombre"] or "")

@@ -1645,6 +1645,8 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                                 col_resumen = get_column_letter(col)
                                 break
                     if col_resumen:
+                        if ws_otros[f"{col_resumen}10"].comment:
+                            ws_an["D26"] = "MANTENIMIENTO Y OTROS SERVICIOS"
                         ws_an["H26"] = (f"='OTROS GASTOS'!{col_resumen}9"
                                          f"+'OTROS GASTOS'!{col_resumen}10")
                         ws_an["H27"] = (f"='OTROS GASTOS'!{col_resumen}6"
@@ -1917,7 +1919,9 @@ def actualizar_hoja_resumen(wb, nombre_año: str,
         if _es_etiqueta_ejercicio(cell.value):
             ultima_col = col
     if ultima_col is None:
-        return
+        if ws["D8"].value != "Ejercicio":
+            return
+        ultima_col = 4
 
     # Si la última columna es el marcador de la plantilla (referencia a
     # 'ANALISIS PLANTILLA'), se sobreescribe en el sitio en lugar de añadir
@@ -2151,11 +2155,35 @@ def crear_plantilla_excel(ruta_destino: str, codigo: str = "", nombre: str = "")
     # ─────────────────────────────────────────────────────────────────────────
     # HOJA RESUMEN
     # ─────────────────────────────────────────────────────────────────────────
+    analisis = wb.create_sheet("ANALISIS PLANTILLA")
+    analisis.sheet_state = "hidden"
+    _estilo_titulo(analisis, 2, f"GASTOS DEL EJERCICIO — {nombre or codigo}")
+    conceptos = (
+        ("Combustible", "=GAS!L1"), ("Electricidad", "=ELECTRICIDAD!H1"),
+        ("Mantenimiento y otros servicios", 0), ("Lectura de contadores", 0),
+        ("Agua fría variable", "=AGUA!V1"), ("Agua fría fija", "=AGUA!W1"),
+        ("Reparaciones", 0), ("Total del ejercicio", "=SUM(H24:H30)"),
+    )
+    _cabecera_fila(analisis, 23, [("D", "Concepto"), ("H", "Importe (€)")])
+    _ancho(analisis, "D", 34)
+    _ancho(analisis, "H", 18)
+    for fila, (concepto, formula) in enumerate(conceptos, 24):
+        analisis.cell(fila, 4, concepto)
+        analisis.cell(fila, 8, formula).number_format = '#,##0.00 "€"'
+
     ws = wb.create_sheet("RESUMEN")
     _estilo_titulo(ws, 2, f"RESUMEN ANUAL — {nombre or codigo}")
     _cabecera_fila(ws, 8, [
-        ("A","Concepto"), ("B","Unidad"), ("C","Total"),
+        ("A","Concepto"), ("B","Unidad"), ("C","Total"), ("D","Ejercicio"),
     ])
+    _ancho(ws, "A", 34)
+    _ancho(ws, "C", 18)
+    _ancho(ws, "D", 24)
+    for fila, (concepto, _) in enumerate(conceptos, 9):
+        ws.cell(fila, 1, concepto)
+        ws.cell(fila, 2, "€")
+        ws.cell(fila, 3, f"=SUM(D{fila}:D{fila})").number_format = '#,##0.00'
+        ws.cell(fila, 4, f"='ANALISIS PLANTILLA'!H{fila + 15}").number_format = '#,##0.00'
 
     wb.save(ruta_destino)
     return ruta_destino

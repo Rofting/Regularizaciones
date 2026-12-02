@@ -91,6 +91,23 @@ class FacturasPublicasTest(unittest.TestCase):
         self.assertIn('155',text.text)
         self.assertIn('PMR201N0268874',text.text)
 
+    def test_historico_portable_sin_plantilla_de_despacho(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Historico.xlsx'
+            excel_writer.crear_plantilla_excel(str(path), codigo='ALBA', nombre='Prado Verde')
+            with closing(load_workbook(path)) as book:
+                for year, row in [('2024', 15), ('2025', 20)]:
+                    sums = {'elec': row}
+                    name = excel_writer.crear_hoja_analisis(book, year, sums)
+                    self.assertEqual('ANALISIS ' + year, name)
+                    excel_writer.actualizar_hoja_resumen(book, year, name, sums)
+                    self.assertEqual(f'=ELECTRICIDAD!H{row}', book[name]['H25'].value)
+                    self.assertEqual('=SUM(H24:H30)', book[name]['H31'].value)
+                summary = book['RESUMEN']
+                self.assertEqual(('2024', '2025'), (summary['D8'].value, summary['E8'].value))
+                self.assertEqual("='ANALISIS 2025'!H31", summary['E16'].value)
+                self.assertEqual('=SUM(D16:E16)', summary['C16'].value)
+
     def test_excel_con_intervalos_del_mismo_ano(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);db=root/'gestion.db';gestor_bd.crear_bd(str(db))
