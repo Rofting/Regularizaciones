@@ -4313,7 +4313,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
         messagebox.showwarning('Desglose de TotalEnergies', str(error), parent=app)
         return
 
-    dialog = _dialog(app, 'Desglose de TotalEnergies', 850, 525)
+    dialog = _dialog(app, 'Desglose de TotalEnergies', 940, 525)
     panel = ctk.CTkScrollableFrame(dialog)
     panel.pack(fill='both', expand=True, padx=14, pady=12)
     def label(parent, text):
@@ -4324,7 +4324,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
     label(panel, 'Comprueba los importes con impuestos y descuentos. Introduce las fechas en DD/MM/AAAA.').pack(anchor='w', padx=8, pady=6)
     grid = ctk.CTkFrame(panel, fg_color='transparent')
     grid.pack(fill='x', padx=6)
-    for col, title in enumerate(('Concepto', 'Importe (€)', 'Desde', 'Hasta', 'Nº factura (opc.)', 'Emisión (opc.)', 'Consumo (kWh)')):
+    for col, title in enumerate(('Concepto', 'Importe (€)', 'Desde', 'Hasta', 'Nº factura (opc.)', 'Emisión (opc.)', 'Consumo (kWh)', 'Gas (m³)')):
         label(grid, title).grid(row=0, column=col, sticky='w', padx=3)
 
     def entry(parent, row, col, value, width):
@@ -4355,6 +4355,8 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
                   ('fecha_factura', issued, 105))
         if supply in ('ELECTRICIDAD', 'GAS'):
             values += (('consumo_kwh', data.get('consumo_kwh_' + suffix), 88),)
+        if supply == 'GAS':
+            values += (('consumo_m3', data.get('consumo_m3_gas'), 76),)
         fields[supply] = {key: entry(grid, row, col, value, width)
                           for col, (key, value, width) in enumerate(values, start=1)}
         dialog.bind('<Alt-KeyPress-' + shortcut + '>', lambda event, w=fields[supply]['importe_total']: focus_amount(w))

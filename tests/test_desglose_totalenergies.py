@@ -67,6 +67,19 @@ class TotalEnergiesTest(unittest.TestCase):
         self.assertNotIn('consumo_kwh_gas', extract(gas=GAS.replace('19.06.2023 159', '18.06.2023 159')))
         self.assertNotIn('consumo_kwh_gas', extract(gas=GAS.replace('Regalo 35', '20.04.2023 - 19.06.2023 40 kWh Regalo 35')))
 
+    def test_volumen_solo_de_la_equivalencia_del_consumo_de_gas(self):
+        statement = 'El consumo ha sido 15 m³ = 159,00 kWh'
+        def extract(replacement):
+            gas = GAS.replace(statement, replacement)
+            return _mixed_energy_analysis(None, '\n'.join((COVER, ELEC, DETAIL, gas))).candidates
+        for phrase in (statement, 'El consumo ha sido: 15 m3 = 159 kWh'):
+            self.assertEqual('15', extract(phrase).get('consumo_m3_gas'))
+        for phrase in ('Factor de conversión: 10,6000 kWh/m³', 'Lectura del contador: 15 m³',
+                       'El consumo ha sido 15 m³ = 160 kWh', statement + '; El consumo ha sido 16 m³ = 159 kWh'):
+            data = extract(phrase)
+            self.assertNotIn('consumo_m3_gas', data)
+            self.assertEqual('159', data['consumo_kwh_gas'])
+
     def test_importes_propuestos_solo_si_cuadran_los_impuestos(self):
         data = _mixed_energy_analysis(None, COVER + '\n' + DETAIL).candidates
         self.assertEqual('99.80', data.get('importe_electricidad'))
@@ -98,6 +111,12 @@ class TotalEnergiesTest(unittest.TestCase):
             self.assertEqual(('215','159','99.80'), tuple(partial[k] for k in (
                 'consumo_kwh_electricidad','consumo_kwh_gas','importe_electricidad')))
             self.assertEqual(('99.80','27.98'), tuple(result.candidates[k] for k in ('importe_electricidad','importe_servicios')))
+            volume_only = Mock(return_value=GAS)
+            initial = '\n'.join((COVER,ELEC,DETAIL,GAS.replace('El consumo ha sido','Sin equivalencia')))
+            self.assertEqual('15', analyze(initial, volume_only).candidates.get('consumo_m3_gas'))
+            volume_only.assert_called_once_with(path,3,3)
+            other_bill = GAS.replace('159 kWh 0,143','158 kWh 0,143').replace('159,00 kWh','158,00 kWh')
+            self.assertNotIn('consumo_m3_gas', analyze(initial, Mock(return_value=other_bill)).candidates)
             self.assertEqual('2023-06-21', result.candidates['fecha_factura'])
             fallback = analyze(COVER, Mock(side_effect=TimeoutError('OCR agotado')))
             self.assertEqual('mixed_energy_supply', fallback.disposition)
@@ -109,7 +128,7 @@ class TotalEnergiesTest(unittest.TestCase):
 
     def test_consumos_en_desglose_nuevo_y_anterior(self):
         import mixed_energy_review as review
-        for mode in ('nuevo', 'anterior', 'corregido'):
+        for mode in ('nuevo', 'anterior', 'anterior_kwh', 'corregido', 'descartado', 'cero'):
             legacy = mode == 'anterior'
             luz, gas = (0, 27.5) if mode == 'corregido' else (215, 159)
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
@@ -126,13 +145,20 @@ class TotalEnergiesTest(unittest.TestCase):
                         return case_ingestion.add_analysed_document_to_case(con, case.id_case, source_path=pdf,
                             archive_root=root/'fuentes', analysis=_mixed_energy_analysis(None, text))
                     complete = '\n'.join((COVER, ELEC, DETAIL, GAS))
-                    ingest(COVER+'\n'+DETAIL if legacy else complete)
+                    initial = complete.replace('El consumo ha sido', 'Sin equivalencia') if mode == 'anterior_kwh' else complete
+                    ingest(COVER+'\n'+DETAIL if legacy else initial)
                     issue, = document_review.list_open_issues(con, case.id_case)
                     confirmed = parts()
                     if not legacy:
                         confirmed['ELECTRICIDAD']['consumo_kwh'] = str(luz)
                         confirmed['GAS']['consumo_kwh'] = str(gas).replace('.', ',')
-                    ids = review.resolve(con,case.id_case,issue.id_issue,parts=confirmed)
+                    if mode in ('nuevo', 'cero'):
+                        confirmed['GAS']['consumo_m3'] = '15' if mode == 'nuevo' else '0'
+                    if mode == 'cero':
+                        with self.assertRaises(review.ReviewConfirmationRequired):
+                            review.resolve(con,case.id_case,issue.id_issue,parts=confirmed)
+                    ids = review.resolve(con,case.id_case,issue.id_issue,parts=confirmed,
+                                         justification='Volumen comprobado' if mode == 'cero' else None)
                     ingest(complete)
                     self.assertEqual(ids, review.resolve(con,case.id_case,issue.id_issue,parts=confirmed))
                     rows = con.execute('SELECT tipo_suministro, consumo_total, unidad_consumo FROM facturas').fetchall()
@@ -145,7 +171,9 @@ class TotalEnergiesTest(unittest.TestCase):
                 with closing(load_workbook(result['archivo'])) as wb:
                     self.assertEqual(luz,wb['ELECTRICIDAD']['E12'].value)
                     self.assertEqual(gas,wb['GAS']['I12'].value)
-                    self.assertIsNone(wb['GAS']['H12'].value)
+                    expected_m3 = {'nuevo': 15, 'anterior': 15, 'anterior_kwh': 15, 'cero': 0}.get(mode)
+                    self.assertEqual(expected_m3, wb['GAS']['H12'].value)
+                    self.assertIn('=I12', (wb['GAS']['T12'].value, wb['GAS']['U12'].value))
 
     def test_revision_atomica_y_excel_sin_duplicar(self):
         import mixed_energy_review as review

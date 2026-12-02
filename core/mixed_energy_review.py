@@ -56,7 +56,7 @@ def _date(value):
     raise ValueError(f'Fecha no válida: {text}')
 
 
-def _kwh(value):
+def _quantity(value, unit):
     text = '' if value is None else str(value).strip()
     if not text:
         return None
@@ -64,7 +64,7 @@ def _kwh(value):
         text = text.replace('.', '')
     text = text.replace(',', '.')
     if not re.fullmatch(r'\d+(?:\.\d+)?', text) or not math.isfinite(float(text)):
-        raise ValueError('Introduce un consumo en kWh mayor o igual que cero.')
+        raise ValueError(f'Introduce un consumo en {unit} mayor o igual que cero.')
     normalized = format(Decimal(text), 'f')
     return normalized.rstrip('0').rstrip('.') if '.' in normalized else normalized
 
@@ -79,15 +79,40 @@ def _part(raw, kind):
     part = dict(importe_total=str(_money(raw.get('importe_total'))), fecha_inicio=start, fecha_fin=end,
                 fecha_factura=_date(raw['fecha_factura']) if raw.get('fecha_factura') else None,
                 num_factura=number or None)
-    quantity = _kwh(raw.get('consumo_kwh'))
+    quantity = _quantity(raw.get('consumo_kwh'), 'kWh')
     if quantity is not None:
         if kind == 'MANTENIMIENTO':
             raise ValueError('Los servicios no tienen consumo energético.')
         part['consumo_kwh'] = quantity
+    volume = _quantity(raw.get('consumo_m3'), 'm³')
+    if volume is not None:
+        if kind != 'GAS':
+            raise ValueError('El volumen de gas solo corresponde al suministro de gas.')
+        part['consumo_m3'] = volume
     return part
 
 
-def recover_missing_kwh(con, doc, values):
+def _recover_gas_volume(con, doc, marker, start, end, kwh, value):
+    try:
+        volume = _quantity(value, 'm³')
+    except ValueError:
+        return None
+    if volume is None:
+        return None
+    # La equivalencia del PDF debe coincidir también con los kWh ya confirmados.
+    inserted = con.execute('''INSERT INTO invoice_components(id_factura,component_key,amount,unit)
+        SELECT f.id_factura, 'consumo_m3', ?, 'm3' FROM facturas f
+          JOIN archivos_procesados a ON a.id_factura=f.id_factura
+         WHERE a.nombre_archivo=? AND f.tipo_suministro='GAS' AND f.fecha_inicio=? AND f.fecha_fin=?
+           AND upper(trim(f.unidad_consumo))='KWH' AND f.consumo_total=?
+           AND NOT EXISTS (SELECT 1 FROM extraction_candidates WHERE id_document=? AND field_name='consumo_m3_gas'
+               AND (validation_status IN ('validated','rejected') OR source LIKE 'manual%'))
+        ON CONFLICT(id_factura,component_key) DO NOTHING''',
+        (float(volume), marker, start, end, float(kwh), doc)).rowcount
+    return volume if inserted else None
+
+
+def recover_missing_consumption(con, doc, values):
     """Completa consumos ausentes solo para el mismo documento y el período confirmado."""
     recovered = {}
     for kind in ('ELECTRICIDAD', 'GAS'):
@@ -97,7 +122,7 @@ def recover_missing_kwh(con, doc, values):
         if len(span) != 2 or not values.get(field):
             continue
         try:
-            quantity = _kwh(values[field])
+            quantity = _quantity(values[field], 'kWh')
             if quantity is None:
                 continue
             start, end = map(_date, span)
@@ -113,6 +138,10 @@ def recover_missing_kwh(con, doc, values):
             (float(quantity), marker, kind, start, end, doc, field)).rowcount
         if changed:
             recovered[field] = quantity
+        if kind == 'GAS':
+            volume = _recover_gas_volume(con, doc, marker, start, end, quantity, values.get('consumo_m3_gas'))
+            if volume is not None:
+                recovered['consumo_m3_gas'] = volume
     if recovered:
         document_review.record_candidates(con, doc, recovered, source='analysis_recovery', validation_status='validated')
 
@@ -200,6 +229,10 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
         if not provider:
             raise ValueError('La factura conjunta necesita un proveedor identificado.')
         warnings = []
+        gas = parts['GAS']
+        if 'consumo_m3' in gas and 'consumo_kwh' in gas and current.get('consumo_m3_gas') and current.get('consumo_kwh_gas'):
+            if (gas['consumo_m3'], gas['consumo_kwh']) != (current['consumo_m3_gas'], current['consumo_kwh_gas']):
+                warnings.append(f"La factura indica {current['consumo_m3_gas']} m³ = {current['consumo_kwh_gas']} kWh. Comprueba los dos consumos de gas.")
         for kind in ('ELECTRICIDAD', 'MANTENIMIENTO'):
             suggested = current.get('importe_' + KINDS[kind])
             if suggested and _money(suggested) != _money(parts[kind]['importe_total']):
@@ -226,6 +259,10 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
             invoice_id = gestor_bd.insertar_factura(con, invoice, commit=False, preserve_missing_as_null=True)
             if invoice_id is None:
                 raise ValueError(f'No se pudo registrar el concepto {suffix}.')
+            if 'consumo_m3' in part:
+                con.execute("""INSERT INTO invoice_components(id_factura,component_key,amount,unit)
+                               VALUES (?,'consumo_m3',?,'m3')""", (invoice_id, float(part['consumo_m3'])))
+                evidence['consumo_m3_gas'] = part['consumo_m3']
             ids[kind] = invoice_id
             con.execute("INSERT INTO invoice_components(id_factura,component_key,amount,unit) VALUES (?,'total',?,'EUR')", (invoice_id, invoice['importe_total']))
             gestor_bd.marcar_archivo_procesado(con, markers[kind], hash_md5=row['sha256'], id_factura=invoice_id, notas=invoice['notas'], commit=False)

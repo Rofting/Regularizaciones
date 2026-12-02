@@ -294,11 +294,13 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
         ws[f"G{fila}"] = f.get("lec_fin")
 
     # Col H: consumo m3
-    if f.get("consumo_m3"):
+    if f.get("consumo_m3") is not None:
         ws[f"H{fila}"] = f.get("consumo_m3")
 
     # Col I: consumo kWh
-    if f.get("consumo_kwh") or (f.get("consumo_total") == 0 and (f.get("unidad_consumo") or "").upper() == "KWH"):
+    primary_kwh = (f.get("unidad_consumo") or "").upper() == "KWH"
+    has_kwh = bool(f.get("consumo_kwh")) or (primary_kwh and f.get("consumo_total") == 0)
+    if has_kwh:
         ws[f"I{fila}"] = f.get("consumo_kwh")
 
     # Col J: término fijo
@@ -330,10 +332,10 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
         ws[f"Q{fila}"] = f"=K{fila}/I{fila}"
 
     # T/U contienen el consumo de la temporada de cierre del suministro.
-    # Referencia la columna que realmente tenga dato: H (m3) si existe, si no
-    # I (kWh) — algunos proveedores/periodos solo informan uno de los dos
-    # (ej. Baser en kWh), y antes esto se quedaba en blanco si no había m3.
-    col_consumo = "H" if f.get("consumo_m3") else ("I" if f.get("consumo_kwh") else None)
+    # Con ambas unidades se utiliza el consumo primario confirmado en la factura.
+    col_consumo = "H" if f.get("consumo_m3") is not None else None
+    if has_kwh and (col_consumo is None or primary_kwh):
+        col_consumo = "I"
     if col_consumo:
         _escribir_consumo_estacional(ws, fila, col_consumo, "T", "U", f.get("fecha_fin"), temporada)
 
@@ -1206,19 +1208,24 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     gastos_extra_todos = [dict(g) for g in gastos_extra_todos]
 
     # ── Normalizar campos de consumo para los writers de Excel ──────────────
-    # La BD almacena un solo campo consumo_total + unidad_consumo.
-    # Los writers de cada pestaña esperan consumo_m3 / consumo_kwh por separado.
+    # Los desgloses de gas pueden conservar un volumen adicional al consumo facturado en kWh.
+    volumes = {}
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='invoice_components'").fetchone():
+        volumes = dict(cur.execute("""SELECT f.id_factura,c.amount FROM facturas f
+            JOIN invoice_components c ON c.id_factura=f.id_factura
+            WHERE f.id_comunidad=? AND f.id_periodo=? AND f.tipo_suministro='GAS'
+              AND c.component_key='consumo_m3' AND c.unit='m3'""", (id_comunidad, id_periodo)))
     for f in facturas:
         t = f.get("tipo_suministro", "")
         unidad = (f.get("unidad_consumo") or "").upper()
         total  = f.get("consumo_total") or 0.0
         if t == "GAS":
             if unidad == "M3":
-                f["consumo_m3"]  = total
+                f["consumo_m3"]  = f.get("consumo_total")
                 f["consumo_kwh"] = 0.0
             else:                      # kWh (ej. Baser almacena kWh como primario)
                 f["consumo_kwh"] = total
-                f["consumo_m3"]  = 0.0
+                f["consumo_m3"]  = volumes.get(f["id_factura"])
         elif t == "ELECTRICIDAD":
             f["consumo_kwh"] = total
         # AGUA: importe_total ya es el campo correcto, c_variable/c_fija no están en BD

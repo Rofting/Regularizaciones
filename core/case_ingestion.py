@@ -318,8 +318,8 @@ def _persist_analysis(
             raise LookupError("El documento no pertenece al expediente")
         if stored['eligibility_reason'] == 'mixed_energy_split':
             if analysis.disposition == 'mixed_energy_supply':
-                from mixed_energy_review import recover_missing_kwh
-                recover_missing_kwh(connection, document.id_document, candidates)
+                from mixed_energy_review import recover_missing_consumption
+                recover_missing_consumption(connection, document.id_document, candidates)
             return
         confirmed_kind = document_review.resolved_classification_kind(
             connection, document.id_document,

@@ -20,7 +20,7 @@ from document_classifier import (DocumentClassification, classify_document,
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
 from invoice_extractors import FieldEvidence
-from invoice_extractors import (extract_invoice_fields, extract_totalenergies_joint_amounts,
+from invoice_extractors import (extract_invoice_fields, extract_totalenergies_gas_m3, extract_totalenergies_joint_amounts,
                               extract_totalenergies_period_kwh, extract_totalenergies_split_amounts)
 from provider_registry import (
     ProviderMatch,
@@ -175,6 +175,10 @@ def _mixed_energy_analysis(locator: SourceLocator | None, text: str, detail_text
                 kwh = extract_totalenergies_period_kwh(source, key.upper(), span)
                 if kwh is not None:
                     values['consumo_kwh_' + key] = kwh
+                    if key == 'gas':
+                        volume = extract_totalenergies_gas_m3(source, kwh)
+                        if volume is not None:
+                            values['consumo_m3_gas'] = volume
     amounts = extract_totalenergies_joint_amounts(normalized)
     if amounts:
         values.update(amounts)
@@ -642,7 +646,7 @@ def analyse_pdf_pipeline(
 
         text = extraction.text
         for page, needed in ((2, ('importe_electricidad', 'consumo_kwh_electricidad')),
-                             (3, ('consumo_kwh_gas',))):
+                             (3, ('consumo_kwh_gas', 'consumo_m3_gas'))):
             if all(key in mixed.candidates for key in needed):
                 continue
 
@@ -658,6 +662,10 @@ def analyse_pdf_pipeline(
                                        max_pages=page, extractor=extract_page)
             if detail.text.strip():
                 updated = _mixed_energy_analysis(locator, text, detail.text)
+                previous_kwh = mixed.candidates.get('consumo_kwh_gas')
+                if (page == 3 and previous_kwh is not None and 'consumo_m3_gas' in updated.candidates
+                        and updated.candidates.get('consumo_kwh_gas') != previous_kwh):
+                    continue
                 # Una página parcial solo completa los campos que faltan.
                 mixed = replace(updated, candidates={**updated.candidates, **mixed.candidates})
                 text += '\n' + detail.text

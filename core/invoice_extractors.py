@@ -185,6 +185,23 @@ def extract_totalenergies_period_kwh(text: str, supply: str, period: str) -> str
     return _quantity(amount.group(1)) if amount else None
 
 
+def extract_totalenergies_gas_m3(text: str, kwh: str) -> str | None:
+    """Extrae el volumen del bloque de gas si la equivalencia concuerda con la fila facturada."""
+    heading = re.search(r'\bGAS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\b', text)
+    if not heading:
+        return None
+    gas = re.split(r'\b(?:IMPORTE\s+TOTAL\s+GAS|(?:ELECTRICIDAD|SERVICIOS)\s+PERIODO\b)',
+                   text[heading.end():], maxsplit=1)[0]
+    number = r'(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)'
+    pattern = rf'\bEL\s+CONSUMO\s+HA\s+SIDO\s*:?\s*{number}\s*M\s*3\s*=\s*{number}\s*KWH\b(?!\s*/)'
+    pairs = {(_quantity(volume), _quantity(energy)) for volume, energy in re.findall(pattern, gas)}
+    if len(pairs) == 1:
+        volume, energy = pairs.pop()
+        if energy == kwh:
+            return volume
+    return None
+
+
 def extract_totalenergies_split_amounts(text: str, combined: str) -> dict[str, str]:
     """Exige un subtotal y sus impuestos por bloque, y concilia con la portada."""
     money = rf'\s*[:=]?\s*({_MONEY_CORE})\s*(?:€|EUR(?:OS?)?\b)'
