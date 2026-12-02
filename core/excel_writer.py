@@ -409,7 +409,7 @@ def _escribir_fila_suma_elec(ws, fila_suma: int, fila_ini: int, fila_fin: int):
     ws[f"F{fila_suma}"] = f"=SUM(F{fila_ini}:F{fila_fin})"
     ws[f"G{fila_suma}"] = f"=SUM(G{fila_ini}:G{fila_fin})"
     ws[f"H{fila_suma}"] = f"=SUM(H{fila_ini}:H{fila_fin})"
-    ws[f"M{fila_suma}"] = f"=G{fila_suma}/E{fila_suma}"
+    ws[f'M{fila_suma}'] = f'=IF(E{fila_suma}=0,"",G{fila_suma}/E{fila_suma})'
     ws[f"M{fila_suma}"].number_format = "#,##0.0000"
     for col in ["E", "F", "G", "H"]:
         ws[f"{col}{fila_suma}"].number_format = "#,##0.00"

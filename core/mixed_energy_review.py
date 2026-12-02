@@ -1,0 +1,156 @@
+"""Revisión atómica de los conceptos de una factura conjunta de TotalEnergies."""
+import json
+import re
+from datetime import datetime
+from decimal import Decimal
+
+import document_review
+import expedient_service
+import gestor_bd
+from case_ingestion import _transaction
+
+KINDS = {'ELECTRICIDAD': 'electricidad', 'GAS': 'gas', 'MANTENIMIENTO': 'servicios'}
+
+
+def _issue(con, issue_id):
+    row = con.execute('''
+        SELECT i.id_issue, i.id_case, i.id_document, i.status AS issue_status,
+               d.archived_path, d.eligibility_reason, d.sha256, c.id_comunidad,
+               c.fecha_inicio AS case_start, c.fecha_fin AS case_end
+          FROM review_issues i
+          JOIN source_documents d ON d.id_document=i.id_document AND d.id_case=i.id_case
+          JOIN regularization_cases c ON c.id_case=i.id_case
+         WHERE i.id_issue=? AND i.code='ELIGIBILITY_REVIEW_REQUIRED'
+           AND i.field_name='document.eligibility' AND i.detected_value='mixed_energy_supply'
+    ''', (issue_id,)).fetchone()
+    if row is None:
+        raise ValueError('No se encuentra la incidencia de factura conjunta.')
+    return row
+
+
+def details(con, issue_id):
+    doc = _issue(con, issue_id)['id_document']
+    return dict(con.execute("""SELECT field_name, value FROM extraction_candidates
+                               WHERE id_document=? AND validation_status!='rejected'""", (doc,)).fetchall())
+
+
+def _money(value):
+    text = '' if value is None else str(value).strip()
+    if ',' in text:
+        if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+),\d{1,2}', text):
+            raise ValueError(f'Importe no válido: {text}')
+        text = text.replace('.', '').replace(',', '.')
+    if not re.fullmatch(r'[+-]?\d+(?:\.\d{1,2})?', text):
+        raise ValueError('Introduce un importe en euros, con un máximo de dos decimales.')
+    return Decimal(text).quantize(Decimal('0.01'))
+
+
+def _date(value):
+    text = str(value or '').strip()
+    for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d.%m.%Y', '%d-%m-%Y'):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f'Fecha no válida: {text}')
+
+
+def _part(raw):
+    start, end = _date(raw.get('fecha_inicio')), _date(raw.get('fecha_fin'))
+    if start > end:
+        raise ValueError('El inicio del periodo es posterior al final.')
+    number = str(raw.get('num_factura') or '').strip()
+    if number.startswith('='):
+        raise ValueError('El número de factura no puede empezar por =.')
+    return dict(importe_total=str(_money(raw.get('importe_total'))), fecha_inicio=start, fecha_fin=end,
+                fecha_factura=_date(raw['fecha_factura']) if raw.get('fecha_factura') else None,
+                num_factura=number or None)
+
+
+def _check_amounts(current, parts, total, electric_services, gas):
+    amounts = {kind: _money(part['importe_total']) for kind, part in parts.items()}
+    evidence = {}
+    for key, entered, expected, label in (
+        ('total_documento_conjunto', total, sum(amounts.values()), 'total del documento'),
+        ('importe_electricidad_y_servicios', electric_services, amounts['ELECTRICIDAD'] + amounts['MANTENIMIENTO'], 'subtotal de luz y servicios'),
+        ('importe_gas', gas, amounts['GAS'], 'subtotal de gas'),
+    ):
+        controls = [v for v in (current.get(key), entered) if v is not None and str(v).strip()]
+        if not controls and key == 'total_documento_conjunto':
+            raise ValueError('Indica el total impreso de la factura.')
+        if any(_money(value) != expected for value in controls):
+            raise ValueError(f'El desglose no cuadra con el {label}. Revisa los importes con impuestos.')
+        if controls:
+            evidence[key] = str(expected)
+    return evidence
+
+
+def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', total_documento=None,
+            subtotal_electricidad_servicios=None, subtotal_gas=None):
+    if set(parts) != set(KINDS) or not confirmed_by.strip():
+        raise ValueError('Se necesitan los tres conceptos y la persona que los confirma.')
+    parts = {kind: _part(parts[kind]) for kind in KINDS}
+    with _transaction(con):
+        row = _issue(con, issue_id)
+        if row['id_case'] != case_id:
+            raise ValueError('La incidencia no pertenece al expediente.')
+        doc = row['id_document']
+        base = f'source_document:{doc}'
+        markers = {kind: base if kind == 'ELECTRICIDAD' else f'{base}:{kind}' for kind in KINDS}
+        links = dict(con.execute('SELECT nombre_archivo,id_factura FROM archivos_procesados WHERE nombre_archivo IN (?,?,?)', tuple(markers.values())).fetchall())
+        current = details(con, issue_id)
+        evidence = _check_amounts(current, parts, total_documento, subtotal_electricidad_servicios, subtotal_gas)
+        audit_value = json.dumps(parts, sort_keys=True, ensure_ascii=False)
+        if row['issue_status'] == 'resolved' and row['eligibility_reason'] == 'mixed_energy_split':
+            audit = con.execute('SELECT corrected_value FROM manual_corrections WHERE id_issue=? ORDER BY rowid DESC LIMIT 1', (issue_id,)).fetchone()
+            if audit and audit[0] == audit_value and set(links) == set(markers.values()) and all(links.values()):
+                return {kind: links[marker] for kind, marker in markers.items()}
+            raise ValueError('Esta factura ya se desglosó con otros datos. Actualiza la revisión.')
+        if row['issue_status'] != 'open' or row['eligibility_reason'] != 'mixed_energy_supply' or links:
+            raise ValueError('La incidencia ya no está disponible o ya tiene un asiento asociado.')
+        if con.execute("SELECT 1 FROM review_issues WHERE id_document=? AND status='open' AND id_issue<>?", (doc, issue_id)).fetchone():
+            raise ValueError('Resuelve primero las otras incidencias de la fuente.')
+        if any(p['fecha_inicio'] > row['case_end'] or p['fecha_fin'] < row['case_start'] for p in parts.values()):
+            raise ValueError('Algún concepto pertenece a otro periodo de regularización.')
+        duplicate = con.execute('''SELECT 1 FROM source_documents d JOIN regularization_cases c USING(id_case)
+            JOIN archivos_procesados a ON a.nombre_archivo='source_document:' || d.id_document
+            WHERE c.id_comunidad=? AND d.sha256=? AND d.id_document<>? AND a.id_factura IS NOT NULL''',
+            (row['id_comunidad'], row['sha256'], doc)).fetchone()
+        if duplicate:
+            raise ValueError('Esta factura ya está contabilizada en la comunidad.')
+        provider = str(current.get('proveedor') or '').strip()
+        if not provider:
+            raise ValueError('La factura conjunta necesita un proveedor identificado.')
+        period_id = expedient_service.link_case_to_period(con, case_id)
+        ids = {}
+        for kind, suffix in KINDS.items():
+            part = parts[kind]
+            if part['num_factura'] and con.execute('''SELECT 1 FROM facturas WHERE id_comunidad=?
+                AND proveedor=? COLLATE NOCASE AND tipo_suministro=? AND num_factura=? COLLATE NOCASE''',
+                (row['id_comunidad'], provider, kind, part['num_factura'])).fetchone():
+                raise ValueError(f'Ya existe la factura de {suffix} con ese número.')
+            invoice = dict(part, id_comunidad=row['id_comunidad'], id_periodo=period_id,
+                           tipo_suministro=kind, proveedor=provider, archivo_origen=row['archived_path'],
+                           notas=f'{suffix.capitalize()} de factura conjunta', importe_total=float(part['importe_total']))
+            invoice_id = gestor_bd.insertar_factura(con, invoice, commit=False, preserve_missing_as_null=True)
+            if invoice_id is None:
+                raise ValueError(f'No se pudo registrar el concepto {suffix}.')
+            ids[kind] = invoice_id
+            con.execute("INSERT INTO invoice_components(id_factura,component_key,amount,unit) VALUES (?,'total',?,'EUR')", (invoice_id, invoice['importe_total']))
+            gestor_bd.marcar_archivo_procesado(con, markers[kind], hash_md5=row['sha256'], id_factura=invoice_id, notas=invoice['notas'], commit=False)
+            evidence['importe_' + suffix] = part['importe_total']
+            evidence['periodo_' + suffix] = ' – '.join(datetime.fromisoformat(part[key]).strftime('%d/%m/%Y') for key in ('fecha_inicio','fecha_fin'))
+            for key in ('num_factura','fecha_factura'):
+                if part[key]:
+                    evidence[key + '_' + suffix] = part[key]
+        evidence['proveedor'] = provider
+        con.execute('''INSERT INTO manual_corrections(id_issue,original_value,corrected_value,reason,resolved_by)
+                       VALUES (?,?,?,?,?)''', (issue_id, json.dumps(current, sort_keys=True, ensure_ascii=False),
+                       audit_value, 'Desglose confirmado de luz, gas y servicios', confirmed_by.strip()))
+        con.execute("UPDATE extraction_candidates SET validation_status='rejected' WHERE id_document=? AND validation_status='candidate'", (doc,))
+        document_review.record_candidates(con, doc, evidence, source='manual_mixed_energy', validation_status='validated')
+        con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?", (issue_id,))
+        con.execute("""UPDATE source_documents SET status='validated',eligibility_status='eligible',
+                    eligibility_reason='mixed_energy_split',confirmed_by=?,confirmed_at=datetime('now')
+                    WHERE id_document=? AND id_case=?""", (confirmed_by.strip(), doc, case_id))
+        return ids

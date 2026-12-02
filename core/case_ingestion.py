@@ -310,12 +310,14 @@ def _persist_analysis(
         eligibility_status, eligibility_reason = "eligible", None
     with _transaction(connection):
         stored = connection.execute(
-            """SELECT document_kind,classification_confidence,source_context
+            """SELECT document_kind,classification_confidence,source_context,eligibility_reason
                FROM source_documents WHERE id_document=? AND id_case=?""",
             (document.id_document, case_id),
         ).fetchone()
         if stored is None:
             raise LookupError("El documento no pertenece al expediente")
+        if stored['eligibility_reason'] == 'mixed_energy_split':
+            return  # El desglose validado conserva las tres partidas ante un nuevo análisis.
         confirmed_kind = document_review.resolved_classification_kind(
             connection, document.id_document,
         )
@@ -866,6 +868,8 @@ def apply_confirmed_source(
         row = connection.execute(
             'SELECT eligibility_reason FROM source_documents WHERE id_document=?', (document_id,),
         ).fetchone()
+        if row and row[0] == 'mixed_energy_split':
+            return document
         if row and row[0] == 'mixed_energy_supply':
             from document_classifier import MIXED_ENERGY_MESSAGE
             raise ValueError(MIXED_ENERGY_MESSAGE)
@@ -925,6 +929,9 @@ def confirm_source_candidates(connection: sqlite3.Connection, case_id: int,
         document = _source_document(connection, document_id)
         if document.id_case != case_id:
             raise LookupError("El documento no pertenece al expediente")
+        eligibility = connection.execute('SELECT eligibility_reason FROM source_documents WHERE id_document=?', (document_id,)).fetchone()
+        if eligibility[0] == 'mixed_energy_split':
+            return document
         if _has_open_document_issues(connection, document_id):
             raise ValueError("Resuelve las incidencias de la fuente antes de confirmarla")
         connection.execute("""UPDATE extraction_candidates SET validation_status='validated'

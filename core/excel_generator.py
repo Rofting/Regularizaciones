@@ -290,7 +290,8 @@ def _sin_documento(con):
     if len(tablas) != 2:
         return "1=1"
     return """NOT EXISTS (SELECT 1 FROM archivos_procesados a JOIN source_documents d
-              ON a.nombre_archivo = 'source_document:' || d.id_document
+              ON a.nombre_archivo IN ('source_document:' || d.id_document,
+                'source_document:' || d.id_document || ':GAS', 'source_document:' || d.id_document || ':MANTENIMIENTO')
               WHERE a.id_factura = facturas.id_factura)"""
 
 

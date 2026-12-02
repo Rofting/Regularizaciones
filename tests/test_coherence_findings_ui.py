@@ -57,6 +57,8 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         patched("case_coherence.evaluate", return_value=CoherenceReport("firma", findings, ()))
         self.accept = patched("case_coherence.accept_finding")
         self.warning = patched("expedient_ui.messagebox.showwarning")
+        patched('expedient_ui.case_ingestion.assert_case_belongs_to_community')
+        patched('expedient_ui.document_review.list_open_issues', return_value=())
         expedient_ui.open_coherence_dialog(app)
 
     def control(self, parent, **options):
@@ -97,6 +99,23 @@ class CoherenceFindingsUiTest(unittest.TestCase):
             button.options["command"]()
             self.assertFalse(any(w.options.get("text") == "Aceptar con motivo" for w in button.master.descendants()))
         self.accept.assert_not_called()
+
+    def test_selects_the_clicked_mixed_invoice(self):
+        issues = [SimpleNamespace(id_issue=i, archived_path=f'F-{i}.pdf', code='ELIGIBILITY_REVIEW_REQUIRED',
+                                  field_name='document.eligibility', detected_value='mixed_energy_supply') for i in (21, 22)]
+        parent, split = Widget(), Mock()
+        expedient_ui._coherence_findings(parent, CoherenceReport('', (), ()), self.accept, mixed=issues, split=split)
+        card = self.control(parent, text='Pendiente · Separar luz, gas y servicios · F-22.pdf')
+        selector = self.control(parent, values=['Pendientes', 'Justificados', 'Todos'])
+        selector.options['command']('Justificados')
+        self.assertFalse(card.visible)
+        selector.options['command']('Pendientes')
+        self.assertTrue(card.visible)
+        card.options['command']()
+        split.assert_called_once_with(issues[1])
+        with patch.object(expedient_ui, 'open_mixed_energy_dialog') as editor:
+            expedient_ui.open_issue_dialog('app', issues[1])
+        editor.assert_called_once_with('app', issues[1])
 
     def test_selected_historical_invoice_owns_the_provider_editor(self):
         rows = [dict(id_factura=i, id_periodo=7, ejercicio='2025', num_factura='F-7',

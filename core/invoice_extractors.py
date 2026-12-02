@@ -162,6 +162,36 @@ def extract_totalenergies_joint_amounts(normalized_text: str) -> dict[str, str]:
     return {key: format(value, ".2f") for key, value in amounts.items()}
 
 
+def extract_totalenergies_split_amounts(text: str, combined: str) -> dict[str, str]:
+    """Exige un subtotal y sus impuestos por bloque, y concilia con la portada."""
+    money = rf'\s*[:=]?\s*({_MONEY_CORE})\s*(?:€|EUR(?:OS?)?\b)'
+    endings = list(re.finditer(r'\bIMPORTE\s+TOTAL\s+(?:DE\s+)?ELECTRICIDAD\s+Y\s+SERVICIOS' + money, text))
+    expected = _decimal(combined)
+    if len(endings) != 1 or _decimal(endings[0].group(1)) != expected:
+        return {}
+    detail = text[:endings[0].start()]
+    sections = list(re.finditer(r'\bSERVICIOS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OÓE]N\b', detail))
+    if len(sections) != 1:
+        return {}
+    boundary = sections[0]
+    values = {}
+    for key, label, section in (('importe_electricidad', 'ELECTRICIDAD', detail[:boundary.start()]),
+                                ('importe_servicios', 'SERVICIOS', detail[boundary.end():])):
+        bases = list(re.finditer(r'\bTOTAL\s*' + label + money, section))
+        if len(bases) != 1:
+            return {}
+        taxes = re.findall(r'\bTOTAL\s*TASAS\s+E\s+IMPUESTOS' + money, section[bases[0].end():])
+        if len(taxes) != 1:
+            return {}
+        values[key] = _decimal(bases[0].group(1)) + _decimal(taxes[0])
+        printed = re.findall(r'\bIMPORTE\s+TOTAL\s+' + label + r'\s*\+\s*TASAS\s+E\s+IMPUESTOS' + money, section)
+        if printed and (len(printed) != 1 or _decimal(printed[0]) != values[key]):
+            return {}
+    if sum(values.values()) != expected:
+        return {}
+    return {key: format(value, '.2f') for key, value in values.items()}
+
+
 def _quantity(value: str) -> str | None:
     cleaned = value.strip().replace(" ", "")
     if "," in cleaned:

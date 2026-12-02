@@ -20,7 +20,7 @@ from document_classifier import (DocumentClassification, classify_document,
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
 from invoice_extractors import FieldEvidence
-from invoice_extractors import extract_invoice_fields, extract_totalenergies_joint_amounts
+from invoice_extractors import extract_invoice_fields, extract_totalenergies_joint_amounts, extract_totalenergies_split_amounts
 from provider_registry import (
     ProviderMatch,
     ProviderProfile,
@@ -132,17 +132,28 @@ _GENERIC_TOTAL_PATTERN = re.compile(
 )
 
 
-def _mixed_energy_analysis(locator: SourceLocator | None, text: str) -> SourceAnalysis:
+def _mixed_energy_analysis(locator: SourceLocator | None, text: str, detail_text: str = "") -> SourceAnalysis:
     import datetime
     from document_classifier import normalize_detection_text
 
-    normalized = normalize_detection_text(text)
+    normalized = normalize_detection_text(text + '\n' + detail_text)
     values = {"proveedor": "TotalEnergies"}
+    issued = set()
+    for day, month, year in re.findall(r'\bFECHA\s+(?:DE\s+)?EMISION\s*[:.]?\s*(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b', normalized):
+        try:
+            issued.add(datetime.date(int(year), int(month), int(day)).isoformat())
+        except ValueError:
+            continue
+    if len(issued) == 1:
+        values['fecha_factura'] = issued.pop()
     details = []
     for key, label, pattern in (("electricidad", "Electricidad", r"(?:ELEC(?:TRICIDAD)?|LUZ)"),
-                                ("gas", "Gas", r"GAS(?:\s+NATURAL)?")):
+                                ("gas", "Gas", r"GAS(?:\s+NATURAL)?"),
+                                ("servicios", "Servicios", r"SERV(?:ICIOS?)?")):
         date_pattern = r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})"
         heading = r"\bPERIODO\s+(?:DE\s+)?FACTURACION\s+(?:DE\s+)?" + pattern
+        if key == 'servicios':
+            heading = rf'(?:{heading}|\bSERVICIOS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N)'
         spans = set()
         for hit in re.finditer(heading + r"[.:\s-]*(?:DEL?\s+)?" + date_pattern
                                + r"\s*(?:[-–—]|AL?)\s*" + date_pattern, normalized):
@@ -162,6 +173,8 @@ def _mixed_energy_analysis(locator: SourceLocator | None, text: str) -> SourceAn
     amounts = extract_totalenergies_joint_amounts(normalized)
     if amounts:
         values.update(amounts)
+        values.update(extract_totalenergies_split_amounts(normalize_detection_text(detail_text or text),
+                                                      amounts["importe_electricidad_y_servicios"]))
         for key, label in (("importe_electricidad_y_servicios", "Electricidad y servicios"),
                            ("importe_gas", "Gas"), ("total_documento_conjunto", "Total del documento")):
             details.append(f"{label}: {amounts[key].replace('.', ',')} €.")
@@ -618,7 +631,26 @@ def analyse_pdf_pipeline(
         return replace(informational, provider_key=match.provider_key) if match else informational
 
     if is_totalenergies_dual_invoice(extraction.text):
-        return _mixed_energy_analysis(locator, extraction.text)
+        mixed = _mixed_energy_analysis(locator, extraction.text)
+        if ('importe_electricidad' in mixed.candidates or 'importe_electricidad_y_servicios' not in mixed.candidates
+                or (text_extractor is not None and provider_detail_extractor is None)):
+            return mixed
+
+        if extraction.method == 'pdf_text' and 2 in extraction.pages:
+            from document_classifier import normalize_detection_text
+            if 'IMPORTE TOTAL ELECTRICIDAD Y SERVICIOS' in normalize_detection_text(extraction.text):
+                return mixed
+
+        def extract_second_page(document_path, _max_pages):
+            import time
+            started = time.monotonic()
+            detail = (provider_detail_extractor(document_path, 2, 2) if provider_detail_extractor is not None
+                      else extract_ocr_page_with_timeout(document_path, 2, 25))
+            return TextExtraction(detail, 'invoice_page_ocr' if detail else 'no_text', (2,), {}, int((time.monotonic() - started) * 1000), False)
+
+        detail = get_document_text(connection, path, extractor_version='invoice-ocr-page:2:v1',
+                                   max_pages=2, extractor=extract_second_page)
+        return _mixed_energy_analysis(locator, extraction.text, detail.text) if detail.text.strip() else mixed
 
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)

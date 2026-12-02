@@ -1221,6 +1221,8 @@ _ISSUE_TITLES = {
 
 def issue_title(issue: ReviewIssue) -> str:
     """Título legible para la bandeja: qué pasa, no el nombre técnico del campo."""
+    if resolution_route_for_issue(issue) == 'mixed_energy_supply':
+        return 'Separar luz, gas y servicios'
     if issue.code in _ISSUE_TITLES:
         return _ISSUE_TITLES[issue.code]
     label = issue_guidance(issue.field_name)["label"]
@@ -3498,6 +3500,9 @@ def open_archived_file(app: "AppGestionFincas", issue: ReviewIssue) -> None:
 
 def resolution_route_for_issue(issue: ReviewIssue) -> str:
     """Selecciona la ruta de revisión sin crear controles de Tk."""
+    if (issue.code == 'ELIGIBILITY_REVIEW_REQUIRED' and issue.field_name == 'document.eligibility'
+            and issue.detected_value == 'mixed_energy_supply'):
+        return 'mixed_energy_supply'
     if issue.code == "COUNTER_RESET":
         return "counter_reset_estimate"
     if issue.code == "INVOICE_OUTSIDE_PERIOD":
@@ -3829,7 +3834,7 @@ def open_service_fees_dialog(
     refresh()
 
 
-def _coherence_findings(parent, report, accept, *, historical=(), correct=None):
+def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None):
     """Filtra los avisos y abre su detalle por clave, conservando los motivos escritos."""
     from textwrap import shorten
 
@@ -3899,6 +3904,12 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None):
 
         confirm = ctk.CTkButton(detail, text="Aceptar con motivo", command=submit)
         confirm.pack(anchor="w", padx=8, pady=4)
+
+    for issue in mixed:
+        text = f'Pendiente · Separar luz, gas y servicios · {source_display_name(issue.archived_path)}'
+        button = ctk.CTkButton(listing, text=text, anchor='w', command=lambda selected=issue: split(selected))
+        button.grid(row=len(cards), column=0, sticky='ew', pady=2)
+        cards[f'mixed_energy:{issue.id_issue}'] = button
 
     for row in historical:
         numero = row['num_factura'] or f"ID {row['id_factura']}"
@@ -3977,6 +3988,15 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
             child.destroy()
         with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
             historical = excel_generator.proveedores_historicos_pendientes(con, community_id)
+            mixed = ()
+            if case_id:
+                try:
+                    case_ingestion.assert_case_belongs_to_community(con, case_id, community_id)
+                except LookupError:
+                    pass
+                else:
+                    mixed = tuple(issue for issue in document_review.list_open_issues(con, case_id)
+                                  if resolution_route_for_issue(issue) == 'mixed_energy_supply')
             if profile is not None:
                 settings = case_coherence.load_settings(con, case_id)
                 report = case_coherence.evaluate(con, case_id, profile)
@@ -4002,7 +4022,12 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
             app._refrescar_expediente()
             return True
 
-        _coherence_findings(content, report, accept, historical=historical, correct=generate)
+        def split(issue):
+            dialog.destroy()
+            open_mixed_energy_dialog(app, issue, reopen_coherence=True)
+
+        _coherence_findings(content, report, accept, historical=historical, correct=generate,
+                            mixed=mixed, split=split)
         if profile is None:
             return
         for note in report.notes:
@@ -4271,8 +4296,138 @@ def _catalog_provider_labels() -> dict[str, str]:
     return labels
 
 
+def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
+    import excel_generator
+    import mixed_energy_review
+
+    case_id, community_id = issue.id_case, app.id_comunidad
+    db_path = app.ruta_bd_expedientes
+    root = ApplicationPaths.resolve().home
+    try:
+        if case_id != app.id_expediente:
+            raise ValueError('Vuelve a seleccionar el expediente de esta factura.')
+        with closing(gestor_bd.conectar(str(db_path))) as con:
+            case_ingestion.assert_case_belongs_to_community(con, case_id, community_id)
+            data = mixed_energy_review.details(con, issue.id_issue)
+    except (LookupError, ValueError, RuntimeError, sqlite3.Error) as error:
+        messagebox.showwarning('Desglose de TotalEnergies', str(error), parent=app)
+        return
+
+    dialog = _dialog(app, 'Desglose de TotalEnergies', 850, 525)
+    panel = ctk.CTkScrollableFrame(dialog)
+    panel.pack(fill='both', expand=True, padx=14, pady=12)
+    def label(parent, text):
+        return ctk.CTkLabel(parent, text=text, anchor='w')
+
+    label(panel, source_display_name(issue.archived_path)).pack(anchor='w', padx=8)
+    ctk.CTkButton(panel, text='Abrir factura original', command=lambda: open_archived_file(app, issue)).pack(anchor='w', padx=8)
+    label(panel, 'Comprueba los importes con impuestos y descuentos. Introduce las fechas en DD/MM/AAAA.').pack(anchor='w', padx=8, pady=6)
+    grid = ctk.CTkFrame(panel, fg_color='transparent')
+    grid.pack(fill='x', padx=6)
+    for col, title in enumerate(('Concepto', 'Importe (€)', 'Desde', 'Hasta', 'Nº factura (opc.)', 'Emisión (opc.)')):
+        label(grid, title).grid(row=0, column=col, sticky='w', padx=3)
+
+    def entry(parent, row, col, value, width):
+        field = ctk.CTkEntry(parent, width=width)
+        field.grid(row=row, column=col, padx=3, pady=3, sticky='ew')
+        if value is not None and str(value).strip():
+            field.insert(0, str(value))
+        return field
+
+    def focus_amount(widget):
+        widget.focus_set()
+        widget.select_range(0, 'end')
+        return 'break'
+
+    fields = {}
+    for row, (supply, title, suffix, shortcut) in enumerate((
+        ('ELECTRICIDAD', 'Luz', 'electricidad', 'l'), ('GAS', 'Gas', 'gas', 'g'),
+        ('MANTENIMIENTO', 'Servicios', 'servicios', 's'),
+    ), start=1):
+        label(grid, title).grid(row=row, column=0, padx=3, sticky='w')
+        dates = re.findall(r'\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2})\b', str(data.get('periodo_' + suffix) or ''))
+        start, end = dates if len(dates) == 2 else ('', '')
+        issued = data.get('fecha_factura_' + suffix) or data.get('fecha_factura')
+        if issued and re.fullmatch(r'\d{4}-\d{2}-\d{2}', issued):
+            issued = '-'.join(reversed(issued.split('-'))).replace('-', '/')
+        values = (('importe_total', data.get('importe_' + suffix), 86), ('fecha_inicio', start, 102),
+                  ('fecha_fin', end, 102), ('num_factura', data.get('num_factura_' + suffix), 135),
+                  ('fecha_factura', issued, 105))
+        fields[supply] = {key: entry(grid, row, col, value, width)
+                          for col, (key, value, width) in enumerate(values, start=1)}
+        dialog.bind('<Alt-KeyPress-' + shortcut + '>', lambda event, w=fields[supply]['importe_total']: focus_amount(w))
+    label(panel, 'Importes de control que figuran en la factura (€)').pack(anchor='w', padx=8, pady=(8, 0))
+    control_frame = ctk.CTkFrame(panel, fg_color='transparent')
+    control_frame.pack(anchor='w', padx=6)
+    controls = {}
+    for col, (key, title) in enumerate((('total_documento_conjunto', 'Total del documento'),
+                                        ('importe_electricidad_y_servicios', 'Subtotal luz y servicios'),
+                                        ('importe_gas', 'Subtotal gas'))):
+        label(control_frame, title).grid(row=0, column=col, sticky='w', padx=3)
+        controls[key] = entry(control_frame, 1, col, data.get(key), 155)
+        if data.get(key):
+            controls[key].configure(state='readonly')
+
+    def close():
+        dialog.destroy()
+        if reopen_coherence and (app.id_expediente, app.id_comunidad) == (case_id, community_id):
+            open_coherence_dialog(app)
+
+    dialog.protocol('WM_DELETE_WINDOW', close)
+    dialog.bind('<Escape>', lambda event: close())
+    status = label(panel, '')
+    status.pack(anchor='w', padx=8, pady=2)
+
+    def save():
+        if app._procesando:
+            return
+        parts = {supply: {field: widget.get().strip() for field, widget in row.items()} for supply, row in fields.items()}
+        try:
+            if (case_id, community_id) != (app.id_expediente, app.id_comunidad):
+                raise ValueError('Vuelve a seleccionar el expediente de esta factura.')
+            with closing(gestor_bd.conectar(str(db_path))) as con:
+                case_ingestion.assert_case_belongs_to_community(con, case_id, community_id)
+                mixed_energy_review.resolve(con, case_id, issue.id_issue, parts=parts,
+                    total_documento=controls['total_documento_conjunto'].get().strip(),
+                    subtotal_electricidad_servicios=controls['importe_electricidad_y_servicios'].get().strip(),
+                    subtotal_gas=controls['importe_gas'].get().strip())
+        except (ValueError, LookupError, RuntimeError, sqlite3.Error) as error:
+            messagebox.showwarning('Revisa el desglose', str(error), parent=dialog)
+            return
+        submit.configure(state='disabled')
+        status.configure(text='Desglose guardado. Generando Excel histórico…')
+
+        def complete(ok, text):
+            app.log(text, 'ok' if ok else 'aviso')
+            if (app.id_expediente, app.id_comunidad) == (case_id, community_id):
+                app._refrescar_expediente()
+            if dialog.winfo_exists():
+                notify = messagebox.showinfo if ok else messagebox.showwarning
+                notify('Resultado del desglose', text, parent=dialog)
+                close()
+
+        def regenerate():
+            try:
+                result = excel_generator.regenerar_historico_revisado(db_path, community_id, root)
+                ok = bool(result['ok'])
+                text = (f"Desglose guardado. Excel histórico regenerado: {result['archivo']}" if ok else
+                        'Desglose guardado. Excel histórico pendiente. ' + ' '.join(result['errores']))
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                ok, text = False, f'Desglose guardado. Excel histórico pendiente. {error}'
+            app.after(0, lambda: complete(ok, text))
+
+        app._en_hilo(regenerate)
+
+    submit = ctk.CTkButton(panel, text='Guardar y regenerar Excel', command=save)
+    submit.pack(anchor='w', padx=8, pady=4)
+    ctk.CTkButton(panel, text='Cerrar', command=close).pack(anchor='w', padx=8)
+
+
 def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
     route = resolution_route_for_issue(issue)
+    if route == 'mixed_energy_supply':
+        open_mixed_energy_dialog(app, issue)
+        return
     if route == "archived_source_duplicate":
         open_archived_path_resolution_dialog(app, issue.id_case)
         return
