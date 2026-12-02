@@ -190,7 +190,8 @@ def extract_totalenergies_gas_m3(text: str, kwh: str) -> str | None:
     heading = re.search(r'\bGAS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\b', text)
     if not heading:
         return None
-    gas = re.split(r'\b(?:IMPORTE\s+TOTAL\s+GAS|(?:ELECTRICIDAD|SERVICIOS)\s+PERIODO\b)',
+    # La información del contador puede aparecer después del subtotal con impuestos.
+    gas = re.split(r'\b(?:ELECTRICIDAD|SERVICIOS|GAS)\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\b',
                    text[heading.end():], maxsplit=1)[0]
     number = r'(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)'
     pattern = rf'\bEL\s+CONSUMO\s+HA\s+SIDO\s*:?\s*{number}\s*M\s*3\s*=\s*{number}\s*KWH\b(?!\s*/)'

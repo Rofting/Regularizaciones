@@ -43,7 +43,10 @@ Consumo Período Cantidad Precio Total sin IVA
 20.04.2023 - 19.06.2023 159 kWh 0,14300000 €/kWh
 Regalo 35 kWh -35 kWh Disponibilidad
 Impuesto sobre Hidrocarburos 159 kWh
-Lectura 32.343 m³ El consumo ha sido 15 m³ = 159,00 kWh
+IMPORTE TOTAL GAS NATURAL + TASAS E IMPUESTOS 28,59 €
+Información adicional: La lectura actual (real) a fecha 19.06.2023 ha sido: 32.343 m³;
+El consumo ha sido 15 m³ = 159,00 kWh; factor de conversión (10,6000 kWh/m³)
+IMPORTE TOTAL GAS 28,59 €
 Consumo medio del código postal 311,10 kWh'''
 
 
@@ -75,6 +78,7 @@ class TotalEnergiesTest(unittest.TestCase):
         for phrase in (statement, 'El consumo ha sido: 15 m3 = 159 kWh'):
             self.assertEqual('15', extract(phrase).get('consumo_m3_gas'))
         for phrase in ('Factor de conversión: 10,6000 kWh/m³', 'Lectura del contador: 15 m³',
+                       'SERVICIOS Periodo facturación: 20.04.2023-19.06.2023 ' + statement,
                        'El consumo ha sido 15 m³ = 160 kWh', statement + '; El consumo ha sido 16 m³ = 159 kWh'):
             data = extract(phrase)
             self.assertNotIn('consumo_m3_gas', data)
