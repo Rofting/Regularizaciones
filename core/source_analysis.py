@@ -24,6 +24,7 @@ from provider_registry import (
     ProviderMatch,
     ProviderProfile,
     find_tax_ids,
+    issuer_identity_text,
     load_provider_registry,
     profile_for_name,
     provider_registry_from_payload,
@@ -59,7 +60,7 @@ class SourceAnalysis:
     disposition: str = "operational"
     provider_key: str | None = None
     field_evidence: Mapping[str, FieldEvidence] = field(default_factory=dict)
-    analysis_version: str = "source-analysis-v2"
+    analysis_version: str = "source-analysis-v3"
 
     def __post_init__(self) -> None:
         evidence = dict(self.field_evidence)
@@ -369,8 +370,9 @@ def learn_issuer_tax_id(
     learned = load_learned_tax_ids(connection)
     owners = {tax_id: profile.key for profile in registry.values() for tax_id in profile.tax_ids}
     owners.update(learned)
+    identity, _ = issuer_identity_text(text)
     candidates = [
-        tax_id for tax_id in find_tax_ids(text)
+        tax_id for tax_id in find_tax_ids(identity)
         if not tax_id.startswith("H") and tax_id not in communities
         and owners.get(tax_id, provider_key) == provider_key
     ]

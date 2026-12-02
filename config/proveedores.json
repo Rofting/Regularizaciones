@@ -67,6 +67,13 @@
       ]
     },
     "ENDESA_LUZ_GENERAL": {
+      "issuer_tax_ids": [
+        "A81948077"
+      ],
+      "issuer_invoice_heading": "^\\s*FACTURA\\s+(?:DE\\s+)?(?:ELECTRICIDAD|LUZ)\\b",
+      "excluded_signatures": [
+        "(?:AVISO|RECORDATORIO)\\s+DE\\s+PAGO|FACTURA\\s+PENDIENTE"
+      ],
       "nombre_display": "Endesa Energía — Electricidad (formato general)",
       "tipo_suministro": "ELECTRICIDAD",
       "unidad_consumo": "kWh",
@@ -169,6 +176,9 @@
       }
     },
     "METRIGEST_ACS": {
+      "required_signatures": [
+        "\\bACS\\b"
+      ],
       "nombre_display": "Metrigest — Resumen lecturas ACS",
       "tipo_suministro": "LECTURA_ACS",
       "unidad_consumo": "m3",
@@ -185,6 +195,9 @@
       "regex_linea_vecino": "^(?P<vivienda>[A-Z]{2}\\d{2}\\s+[^-]+)\\s+-\\s+(?P<nombre>[^\\n]+)\\n(?:ACS|CALEFACCION)\\s+(?P<fecha_ant>\\d{2}/\\d{2}/\\d{4})\\s+(?P<val_ant>[\\d,\\.]+)\\s+(?P<fecha_act>\\d{2}/\\d{2}/\\d{4})\\s+(?P<val_act>[\\d,\\.]+)\\s+(?P<consumo>[\\d,\\.]+)\\s+(?P<unidad>M3|kWh)"
     },
     "METRIGEST_CALEF": {
+      "required_signatures": [
+        "\\bCALEFACCI[ÓO]N\\b"
+      ],
       "nombre_display": "Metrigest — Resumen lecturas Calefacción",
       "tipo_suministro": "LECTURA_CALEF",
       "unidad_consumo": "kWh",
@@ -343,6 +356,7 @@
       }
     },
     "NATURGY_CLIENTES_GAS": {
+      "issuer_invoice_heading": "^\\s*FACTURA\\s+(?:DE\\s+)?GAS\\b",
       "nombre_display": "Naturgy Clientes S.A.U. — Gas mercado libre",
       "tipo_suministro": "GAS",
       "unidad_consumo": "kWh",
@@ -377,6 +391,19 @@
         "consumo_kwh": "(?:Consumo\\s+gas\\s+|Consumo\\s*kWh\\s*:\\s*(?:\\d+\\s+)?)(?P<valor>[\\d.,]+)\\s*kWh",
         "importe_total": "Total\\s*a\\s*pagar\\s*(?P<valor>[\\d.,\\s]+)\\s*(?:€|�)?"
       }
+    },
+    "TOTALENERGIES_ELECTRICIDAD": {
+      "nombre_display": "TotalEnergies Electricidad y Gas España S.A.U. — Electricidad",
+      "tipo_suministro": "ELECTRICIDAD",
+      "unidad_consumo": "kWh",
+      "firmas_identificacion": [
+        "TotalEnergies",
+        "totalenergies\\.es"
+      ],
+      "firmas_requeridas": [
+        "\\bFactura\\s+(?:de\\s+)?(?:electricidad|luz)\\b"
+      ],
+      "firma_exclusion": "(?:AVISO|RECORDATORIO)\\s+DE\\s+PAGO|FACTURA\\s+PENDIENTE"
     },
     "TOTALENERGIES_GAS": {
       "nombre_display": "TotalEnergies Electricidad y Gas España S.A.U. — Gas",

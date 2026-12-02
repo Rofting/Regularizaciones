@@ -320,6 +320,26 @@ def _tax_id_in_text(tax_id: str, normalized_text: str) -> bool:
     )
 
 
+def issuer_identity_text(text: str) -> tuple[str, bool]:
+    # When a document identifies the issuer, third parties and the filename
+    # cannot supply its identity. Layout signatures still use the full text.
+    third_party = (
+        r"(?<!\w)(?:(?:empresa[ \t]+)?distribuidora?|cliente|beneficiario|"
+        r"destinatario|titular|banco)(?:[ \t]+(?:del?[ \t]+)?suministro)?[ \t]*:[^\n]*"
+        r"(?:\n[ \t]*(?:CIF|NIF)[ \t]*[:.\-]?[^\n]*)?"
+    )
+    issuer_blocks = re.findall(
+        r"(?<!\w)(?:emisor(?:a)?|emitid[ao][ \t]+por|proveedor)[ \t]*:[ \t]*(?:\r?\n[ \t]*)?([^\n]+)"
+        r"(?:\n[ \t]*((?:CIF|NIF)[ \t]*[:.\-]?[^\n]*))?",
+        text or "", re.IGNORECASE,
+    )
+    if len(set(issuer_blocks)) > 1:
+        return "", True
+    source = "\n".join(issuer_blocks[0]) if issuer_blocks else text or ""
+    identity = re.sub(third_party, "", source, flags=re.IGNORECASE).strip()
+    return identity, bool(issuer_blocks)
+
+
 def resolve_provider(
     registry: Mapping[str, ProviderProfile],
     text: str,
@@ -342,6 +362,17 @@ def resolve_provider(
             pattern, raw_document, normalized_document, compact_document
         )
 
+    identity, explicit_issuer = issuer_identity_text(text)
+    if explicit_issuer and not identity:
+        return None
+    if not explicit_issuer:
+        identity = f"{filename or ''}\n{identity}"
+    identity_normalized = _normalize_words(identity)
+    identity_compact = _compact(identity)
+
+    def identity_matches(pattern: str) -> bool:
+        return _signature_matches(pattern, identity, identity_normalized, identity_compact)
+
     compatible = [
         profile for profile in registry.values() if kind in profile.document_types
     ]
@@ -352,7 +383,10 @@ def resolve_provider(
     fiscal_matches: list[tuple[ProviderProfile, str]] = []
     for profile in compatible:
         for tax_id in (*profile.tax_ids, *learned_by_profile.get(profile.key, ())):
-            if _tax_id_in_text(tax_id, normalized_document):
+            # Shared company IDs cannot by themselves select a supply-specific layout.
+            if tax_id in profile.legacy.get("issuer_tax_ids", ()):
+                continue
+            if _tax_id_in_text(tax_id, identity_normalized):
                 fiscal_matches.append((profile, tax_id))
     # An exclusion signature ("Energía XXI") vetoes the provider even when its
     # tax id is printed, e.g. by a reseller quoting the distributor.
@@ -383,11 +417,22 @@ def resolve_provider(
         if any(matches(pattern) for pattern in profile.excluded_signatures):
             continue
 
-        aliases = tuple(alias for alias in profile.aliases if matches(alias))
+        aliases = tuple(alias for alias in profile.aliases if identity_matches(alias))
+        heading = profile.legacy.get("issuer_invoice_heading")
+        labelled_invoice = bool(
+            explicit_issuer and heading and kind in {"invoice", "credit_note"}
+            and re.search(str(heading), text, re.IGNORECASE | re.MULTILINE)
+        )
+        scoped_ids = _as_strings(profile.legacy.get("issuer_tax_ids"))
+        issuer_id = next((tax for tax in scoped_ids if _tax_id_in_text(tax, identity_normalized)), None)
+        if labelled_invoice and scoped_ids and find_tax_ids(identity) and not issuer_id:
+            continue
+        if labelled_invoice and issuer_id:
+            aliases += (issuer_id,)
         if not aliases:
             continue
 
-        required_ok = all(matches(pattern) for pattern in profile.required_signatures)
+        required_ok = labelled_invoice or all(matches(pattern) for pattern in profile.required_signatures)
         if profile.required_signatures and not required_ok:
             continue
 
@@ -397,7 +442,7 @@ def resolve_provider(
         candidates.append((score, profile, aliases, required_ok))
 
     if not candidates:
-        return _fuzzy_provider(pool, raw_document, matches)
+        return None if explicit_issuer else _fuzzy_provider(pool, identity, matches)
     candidates.sort(key=lambda item: item[0], reverse=True)
     best_score = candidates[0][0]
     winners = [item for item in candidates if item[0] == best_score]

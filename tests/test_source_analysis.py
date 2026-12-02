@@ -897,8 +897,8 @@ class SourceAnalysisTest(unittest.TestCase):
             "electricidad.pdf", providers,
         )
 
-        self.assertIsNone(key)
-        self.assertIsNone(config)
+        self.assertEqual("TOTALENERGIES_ELECTRICIDAD", key)
+        self.assertEqual("ELECTRICIDAD", config["tipo_suministro"])
 
     def test_totalenergies_profile_extracts_the_invoice_period_and_total(self):
         providers = lector_pdf.cargar_proveedores(

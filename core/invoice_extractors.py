@@ -22,7 +22,7 @@ from typing import Callable, Iterator, Mapping
 from provider_registry import ProviderProfile
 
 
-EXTRACTOR_VERSION = "invoice-fields-v2"
+EXTRACTOR_VERSION = "invoice-fields-v3"
 
 _MONTHS = {
     "enero": 1, "ene": 1, "febrero": 2, "feb": 2, "marzo": 3, "mar": 3,
@@ -216,7 +216,7 @@ _PERIOD_PATTERNS: tuple[tuple[str, str], ...] = (
 
 _INVOICE_DATE_PATTERNS: tuple[tuple[str, str], ...] = (
     (
-        rf"\b(?:fecha(?:\s+de)?|emitida(?:\s+el)?)\s+(?:emisi[oó]n|expedici[oó]n|factura(?:ci[oó]n)?)"
+        rf"\b(?:fecha(?:\s*de)?|emitida(?:\s+el)?)\s+(?:emisi[oó]n|expedici[oó]n|factura(?:ci[oó]n)?)"
         rf"(?:\s+(?:de\s+)?(?:la\s+)?factura)?\s*[:\-]?\s*(?P<value>{_DATE})",
         "high",
     ),
@@ -226,11 +226,11 @@ _INVOICE_DATE_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 _NUMBER_PATTERNS = (
-    rf"\bn[uú]mero\s+de\s+factura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
+    rf"\bn[uú]mero[^\S\r\n]*de[^\S\r\n]*factura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bn[º°o.]{{1,2}}\s*(?:de\s*)?(?:factura|fra\.?)\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bfactura\s*(?:n[º°o.]{{1,2}}|n[uú]m(?:ero)?\.?)\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bfra\.?\s*(?:n[º°o.]{{1,2}})?\s*[:\-#]?\s*(?P<value>{_TOKEN})",
-    rf"\bfactura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
+    rf"^[^\S\r\n]*factura\b[^\S\r\n]*[:\-#]?[^\S\r\n]*(?P<value>{_TOKEN})",
 )
 
 
@@ -268,6 +268,12 @@ def _extract_number(text: str, family: str, fields: dict[str, FieldEvidence]) ->
     for match in _iter_matches(_NUMBER_PATTERNS, text):
         value = match.group("value").strip(".,-/_")
         if len(value) < 2 or re.fullmatch(_DATE, value, re.IGNORECASE):
+            continue
+        # A monetary value or a truncated token cannot identify an invoice.
+        suffix = text[match.end("value"):]
+        if re.match(r"(?:[A-Z0-9/._-]|,\d|[^\S\r\n]*(?:€|EUR\b|euros?\b))", suffix, re.IGNORECASE):
+            continue
+        if re.fullmatch(r"\d+\.\d{2}", value):
             continue
         fields["num_factura"] = _evidence("num_factura", value, match, family=family)
         return
@@ -544,7 +550,14 @@ def _with_cups(bundle: ExtractionBundle, text: str, profile: ProviderProfile) ->
 
 
 def _extract_standard(profile: ProviderProfile, text: str) -> ExtractionBundle:
-    return _extract_common(profile, text)
+    bundle = _extract_common(profile, text)
+    if not profile.service_family:
+        supply = bundle.fields.get("tipo_suministro")
+        if supply and supply.value in {"ELECTRICIDAD", "GAS"}:
+            return _add_quantity(bundle, text, profile, "consumo_kwh", r"kwh")
+        if supply and supply.value == "AGUA":
+            return _add_quantity(bundle, text, profile, "consumo_m3", r"m(?:3|³)")
+    return bundle
 
 
 def _extract_electricity(profile: ProviderProfile, text: str) -> ExtractionBundle:

@@ -73,7 +73,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
         r"\bFACTURA\b",
         r"\bFACTURA\s*(?:N[OU]|NUMERO|N[º°])\b",
         r"\bN[º°]\s*FACTURA\b",
-        r"\bNUMERO DE FACTURA\b",
+        r"\bNUMERO\s*DE\s*FACTURA\b",
         r"\bFACTURA SIMPLIFICADA\b",
         r"\bINVOICE\b",
     )
@@ -83,7 +83,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
         r"\bIVA\b",
         r"\bTOTAL(?:\s+A\s+PAGAR)?\b",
         r"\bIMPORTE TOTAL\b",
-        r"\bFECHA(?:\s+DE)?\s+(?:EMISION\s+(?:DE\s+)?)?FACTURA\b",
+        r"\bFECHA(?:\s*DE)?\s*(?:EMISION\s+(?:DE\s+)?)?FACTURA\b",
         r"\bFECHA DE EMISION\b",
         r"\bPERIODO\s+(?:DE\s+)?FACTURACION\b",
         r"\bVENCIMIENTO\b",
