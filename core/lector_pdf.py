@@ -193,11 +193,14 @@ _ANCLAS_REGEX_CAPA_B: dict[str, list[str]] = {
         r"(?i)(?:importe\s+a\s+)?(?:pagar|abonar)[\s:\.•·]+(?P<valor>[\d]{1,7}(?:[.,][\d]{3})*[.,][\d]{2})",
     ],
     "consumo_kwh": [
+        r"(?i)\bconsumo\s+(?:electricidad|gas(?:\s+natural)?)\s*:\s*(?P<valor>[\d.,]+)\s*kwh\b",
+        r"(?i)\btotal\s+kwh\s*:\s*(?P<valor>[\d.,]+)",
         r"(?i)consumo\s+(?:total|activ[ao]|facturado)[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*kwh",
         r"(?i)energ[íi]a\s+(?:activa|consumida|total)[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*kwh",
         r"(?i)total\s+consumido[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*kwh",
     ],
     "consumo_m3": [
+        r"(?i)\btotal\s+m[3³]\s*:\s*(?P<valor>[\d.,]+)",
         r"(?i)consumo\s+(?:real|total|gas|agua)[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*m[3³]",
         r"(?i)total\s+consumido[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*m[3³]",
         r"(?i)gas\s+natural[\s:]*(?P<valor>[\d]{1,7}[.,]?[\d]{0,3})\s*m[3³]",
@@ -367,6 +370,9 @@ def _extraer_campo_capa_b(texto: str, campo: str) -> str | None:
                 continue
 
     # -- Fase 2: tesauro + segmentacion por lineas ----------------------------
+    # A nearby number alone gives no evidence of a physical unit.
+    if campo in {"consumo_kwh", "consumo_m3"}:
+        return None
     keywords = _TESAURO_LEGAL.get(campo, [])
     # Intentar primero las keywords mas largas (mas especificas)
     keywords_ord = sorted(keywords, key=len, reverse=True)
@@ -910,7 +916,7 @@ def identificar_proveedor(texto: str, nombre_archivo: str, proveedores: dict) ->
 
         # — Metrigest: ACS vs Calefacción —
         if "METRIGEST" in clave:
-            primera_pagina = texto_up[:700]
+            primera_pagina = unicodedata.normalize("NFKD", texto_up[:700]).encode("ascii", "ignore").decode()
             if "CALEF" in clave and "CALEFACCION" not in primera_pagina:
                 continue
             if "ACS" in clave and ("ACS" not in primera_pagina or "CALEFACCION" in primera_pagina):
@@ -1120,7 +1126,7 @@ def extraer_datos_factura(texto: str, config: dict) -> dict:
                 datos[campo_num], campo_num in campos_con_puntos_millares
             )
         else:
-            datos[campo_num] = 0.0
+            datos[campo_num] = None if campo_num in {"consumo_m3", "consumo_kwh"} else 0.0
 
     # ── Días facturados como entero ───────────────────────────────────────────
     if datos.get("dias_facturados"):
@@ -1130,8 +1136,12 @@ def extraer_datos_factura(texto: str, config: dict) -> dict:
             datos["dias_facturados"] = None
 
     # ── Campos derivados ──────────────────────────────────────────────────────
-    datos["consumo_total"] = datos.get("consumo_kwh") or datos.get("consumo_m3") or 0.0
-    datos["unidad_consumo"] = config.get("unidad_consumo")
+    quantities = [("kWh", datos["consumo_kwh"]), ("m3", datos["consumo_m3"])]
+    if str(config.get("unidad_consumo")).lower() in {"m3", "m³"}:
+        quantities.reverse()
+    unit, quantity = next(((u, q) for u, q in quantities if q is not None), (None, None))
+    datos["consumo_total"] = quantity
+    datos["unidad_consumo"] = unit or config.get("unidad_consumo")
     datos["tipo_suministro"] = config.get("tipo_suministro")
     datos["proveedor"] = config.get("nombre_display")
 
@@ -1686,7 +1696,8 @@ if __name__ == "__main__":
                 d = resultado["datos"]
                 print(f"  Factura:   {d.get('num_factura','?')}")
                 print(f"  Periodo:   {d.get('fecha_inicio','?')} → {d.get('fecha_fin','?')}")
-                print(f"  Consumo:   {d.get('consumo_total',0):,.0f} {d.get('unidad_consumo','')}")
+                if d.get("consumo_total") is not None:
+                    print(f"  Consumo:   {d['consumo_total']:,.0f} {d.get('unidad_consumo','')}")
                 print(f"  T.Fijo:    {d.get('termino_fijo',0):,.2f} €")
                 print(f"  T.Variable:{d.get('termino_variable',0):,.2f} €")
                 print(f"  IVA:       {d.get('iva',0):,.2f} €")

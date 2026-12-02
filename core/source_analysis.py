@@ -10,7 +10,7 @@ import sqlite3
 import unicodedata
 import calendar
 from datetime import date, datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
@@ -555,9 +555,22 @@ def analyse_pdf_pipeline(
         detail = str(extraction.diagnostics.get("detail") or "No se obtuvo texto legible.")
         return SourceAnalysis.unknown(detail, locator=locator)
 
+    match = None
+    if classification.kind in {"invoice", "credit_note", "reading", "bank_receipt"}:
+        if provider_registry is None:
+            if providers is not None:
+                provider_registry = provider_registry_from_payload(providers)
+            else:
+                catalog = ApplicationPaths.resolve().home / "config" / "proveedores.json"
+                provider_registry = load_provider_registry(catalog) if catalog.is_file() else {}
+        match = resolve_provider(
+            provider_registry, extraction.text, path.name, classification.kind,
+            learned_tax_ids=load_learned_tax_ids(connection),
+        )
+
     informational = _informational_classification(classification, locator)
     if informational is not None:
-        return informational
+        return replace(informational, provider_key=match.provider_key) if match else informational
 
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)
@@ -565,7 +578,7 @@ def analyse_pdf_pipeline(
     if classification.kind == "reading":
         generic = _generic_reading_from_pdf(path, extraction.text, locator, connection)
         if generic is not None:
-            return generic
+            return replace(generic, provider_key=match.provider_key) if match else generic
 
         def process_preloaded(_path, selected_community):
             from lector_pdf import procesar_archivo
@@ -584,6 +597,8 @@ def analyse_pdf_pipeline(
             community_code=community_code,
             providers=providers,
         )
+        if match and legacy.kind == "reading":
+            return replace(legacy, provider_key=match.provider_key)
         return legacy
 
     if classification.kind not in {"invoice", "credit_note"}:
@@ -593,20 +608,6 @@ def analyse_pdf_pipeline(
                 return generic
         return SourceAnalysis.unknown(locator=locator)
 
-    if provider_registry is None:
-        if providers is not None:
-            provider_registry = provider_registry_from_payload(providers)
-        else:
-            provider_registry = load_provider_registry(
-                ApplicationPaths.resolve().home / "config" / "proveedores.json"
-            )
-    match = resolve_provider(
-        provider_registry,
-        extraction.text,
-        path.name,
-        classification.kind,
-        learned_tax_ids=load_learned_tax_ids(connection),
-    )
     if match is None and forced_provider:
         confirmed = profile_for_name(provider_registry, forced_provider)
         if confirmed is not None:

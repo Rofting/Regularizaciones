@@ -223,7 +223,7 @@ class ExpedientFlowTest(unittest.TestCase):
             (result.document.id_document,),
         ).fetchone()
         self.assertEqual(
-            ("SYNTHETIC", "source-analysis-v2", "eligible"), tuple(document)
+            ("SYNTHETIC", "source-analysis-v3", "eligible"), tuple(document)
         )
         self.assertEqual(("123.45", "high", "synthetic:total:v1"), tuple(stored))
 

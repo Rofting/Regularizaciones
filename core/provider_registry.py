@@ -320,6 +320,11 @@ def _tax_id_in_text(tax_id: str, normalized_text: str) -> bool:
     )
 
 
+def _issuer_name_without_tax(block: str) -> str:
+    words = _TAX_ID_IN_TEXT.sub(" ", _normalize_words(block))
+    return _compact(re.sub(r"\b(?:CIF|NIF|VAT)\b", " ", words))
+
+
 def issuer_identity_text(text: str) -> tuple[str, bool]:
     # When a document identifies the issuer, third parties and the filename
     # cannot supply its identity. Layout signatures still use the full text.
@@ -329,14 +334,27 @@ def issuer_identity_text(text: str) -> tuple[str, bool]:
         r"(?:\n[ \t]*(?:CIF|NIF)[ \t]*[:.\-]?[^\n]*)?"
     )
     issuer_blocks = re.findall(
-        r"(?<!\w)(?:emisor(?:a)?|emitid[ao][ \t]+por|proveedor)[ \t]*:[ \t]*(?:\r?\n[ \t]*)?([^\n]+)"
+        r"^[ \t]*(?:emisor(?:a)?|emitid[ao][ \t]+por|proveedor|(?:CIF|NIF)[ \t]+del[ \t]+emisor)"
+        r"[ \t]*:[ \t]*(?:\r?\n[ \t]*)?([^\n]+)"
         r"(?:\n[ \t]*((?:CIF|NIF)[ \t]*[:.\-]?[^\n]*))?",
-        text or "", re.IGNORECASE,
+        text or "", re.IGNORECASE | re.MULTILINE,
     )
-    if len(set(issuer_blocks)) > 1:
-        return "", True
-    source = "\n".join(issuer_blocks[0]) if issuer_blocks else text or ""
-    identity = re.sub(third_party, "", source, flags=re.IGNORECASE).strip()
+    if issuer_blocks:
+        names = set()
+        ids = set()
+        blocks = []
+        for name, tax_line in issuer_blocks:
+            block = re.sub(third_party, "", f"{name}\n{tax_line}", flags=re.IGNORECASE).strip()
+            ids.update(find_tax_ids(block))
+            name_words = _issuer_name_without_tax(block)
+            if name_words:
+                names.add(name_words)
+            blocks.append(block)
+        if len(names) > 1 or len(ids) > 1:
+            return "", True
+        identity = "\n".join(blocks)
+    else:
+        identity = re.sub(third_party, "", text or "", flags=re.IGNORECASE).strip()
     return identity, bool(issuer_blocks)
 
 
@@ -380,6 +398,16 @@ def resolve_provider(
     learned_by_profile: dict[str, list[str]] = {}
     for tax_id, key in (learned_tax_ids or {}).items():
         learned_by_profile.setdefault(key, []).append(tax_id)
+    if explicit_issuer and _issuer_name_without_tax(identity):
+        # A known tax ID and an explicitly different legal name require review,
+        # even when the named company normally invoices a different service.
+        for profile in registry.values():
+            ids = (*profile.tax_ids, *profile.legacy.get("issuer_tax_ids", ()),
+                   *learned_by_profile.get(profile.key, ()))
+            if any(_tax_id_in_text(tax, identity_normalized) for tax in ids):
+                names = (profile.display_name, *profile.aliases)
+                if not any(identity_matches(name) for name in names if not find_tax_ids(name)):
+                    return None
     fiscal_matches: list[tuple[ProviderProfile, str]] = []
     for profile in compatible:
         for tax_id in (*profile.tax_ids, *learned_by_profile.get(profile.key, ())):

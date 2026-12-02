@@ -53,7 +53,10 @@ def sample(key, number, *, third_party=False):
         identity = f"Emisor: Servicios de Prueba SL\nCliente: {issuer}"
     content = [HEADINGS.get(key, "FACTURA"), identity]
     if key.startswith("METRIGEST_"):
-        content += ["Vivienda 1 A. Lectura anterior 10. Lectura actual 15."]
+        service, unit = ("ACS", "M3") if key.endswith("ACS") else ("CALEFACCION", "kWh")
+        content += ["C.P. Prado Verde", "Periodo: 01/03/2026 - 31/03/2026",
+                    "Vivienda. Lectura anterior. Lectura actual.", "BL01 1 A - PRUEBA 6,00 €",
+                    f"{service} 01/03/2026 10,00 31/03/2026 15,00 5,00 {unit}"]
         kind = "reading"
     elif key == "BANKINTER_TRANSFERENCIA":
         content += ["Importe 121,00 EUR. Referencia de pago 20260101"]
@@ -87,11 +90,16 @@ class CatalogueAndNumbersTest(unittest.TestCase):
     def test_scoped_identity_and_supply(self):
         cases = [
             ("FACTURA DE ELECTRICIDAD\nEmisor: Endesa Energia\nCIF: A81948077", "ENDESA_LUZ_GENERAL"),
-            ("FACTURA DE ELECTRICIDAD\nEmisor: Empresa de prueba\nCIF: A81948077", "ENDESA_LUZ_GENERAL"),
+            ("FACTURA DE ELECTRICIDAD\nEmisor: CIF A81948077", "ENDESA_LUZ_GENERAL"),
             ("FACTURA DE ELECTRICIDAD\nEmisor: Otro SL\nEmpresa distribuidora: Endesa Energia CIF A81948077", None),
             ("FACTURA DE ELECTRICIDAD\nEmisor: Endesa Energia\nCIF: A95758389", None),
             ("FACTURA DE ELECTRICIDAD\nEmisor: Otro SL Cliente: Endesa Energia CIF A81948077", None),
             ("FACTURA DE ELECTRICIDAD\nEmisor: Otro SL\nCliente: Endesa Energia\nCIF: A81948077", None),
+            ("FACTURA DE ELECTRICIDAD\nCIF del emisor: A81948077", "ENDESA_LUZ_GENERAL"),
+            ("FACTURA DE ELECTRICIDAD\nEmisor: Naturgy Clientes SAU\nCIF: A81948077", None),
+            ("FACTURA DE ELECTRICIDAD\nEmisor: Calor Horizonte SL\nCIF: A81948077", None),
+            ("FACTURA DE ELECTRICIDAD\nEmisor: Endesa Energía\nEmisor: ENDESA ENERGIA\nCIF: A81948077", "ENDESA_LUZ_GENERAL"),
+            ("Factura Ríos Renovables\nCódigo proveedor: 4711", "RIOS_RENOVABLES"),
             ("FACTURA DE GAS\nEmisor: Endesa Energia\nCIF: A81948077", None),
             ("FACTURA\nEmisor: TotalEnergies Electricidad y Gas España SAU", None),
             ("FACTURA DE GAS\nEmisor: Naturgy Clientes\nAVISO DE PAGO", None),
@@ -100,6 +108,19 @@ class CatalogueAndNumbersTest(unittest.TestCase):
             with self.subTest(text=text):
                 match = resolve_provider(self.registry, text, "documento.pdf", "invoice")
                 self.assertEqual(match.provider_key if match else None, expected)
+
+    def test_consumption_unit_and_missing_value_survive_legacy_extraction(self):
+        from lector_pdf import extraer_datos_factura
+        for key, label, expected in (
+            ("ENDESA_LUZ_GENERAL", "Consumo Electricidad: 450 kWh", (450, None, 450, "kWh")),
+            ("NATURGY_CLIENTES_GAS", "Consumo Gas natural: 850 kWh", (850, None, 850, "kWh")),
+            ("NATURGY_CLIENTES_GAS", "Consumo gas: 25 m3", (None, 25, 25, "m3")),
+            ("ENDESA_LUZ_GENERAL", "Consumo Electricidad: 0 kWh", (0, None, 0, "kWh")),
+            ("ENDESA_LUZ_GENERAL", "Número de factura: EN42", (None, None, None, "kWh")),
+        ):
+            with self.subTest(key=key, label=label):
+                values = extraer_datos_factura(label, self.registry[key].legacy)
+                self.assertEqual(tuple(values[k] for k in ("consumo_kwh", "consumo_m3", "consumo_total", "unidad_consumo")), expected)
 
     def test_number_never_comes_from_total(self):
         profile = self.registry["ENDESA_LUZ_GENERAL"]
