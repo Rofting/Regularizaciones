@@ -1415,6 +1415,13 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
                 "nombre_archivo": nombre, "hash_md5": hash_md5,
                 "requiere_ocr": True}
 
+    from document_classifier import MIXED_ENERGY_MESSAGE, classify_document, is_totalenergies_dual_invoice
+    if is_totalenergies_dual_invoice(texto) and classify_document(texto, nombre).kind not in {
+        'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'
+    }:
+        return {'ok': False, 'motivo': 'FACTURA_VARIOS_SUMINISTROS',
+                'detalle': MIXED_ENERGY_MESSAGE, 'nombre_archivo': nombre, 'hash_md5': hash_md5}
+
     # 2. Cargar proveedores e identificar proveedor
     proveedores = proveedores if proveedores is not None else cargar_proveedores(ruta_proveedores)
     clave_prov, config_prov = identificar_proveedor(texto, nombre, proveedores)

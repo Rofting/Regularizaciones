@@ -31,6 +31,7 @@ from typing import Optional
 
 import openpyxl
 from openpyxl import load_workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
 from openpyxl.utils import get_column_letter
 
@@ -214,11 +215,29 @@ def _siguiente_fila_libre_bloque(ws, fila_suma: int) -> int:
     return fila_suma  # insertamos antes de la fila Suma
 
 
+_EJERCICIO = r"(?:[0-9]{4}(?:-[0-9]{4})?|[0-9]{2}-[0-9]{2})"
+_INTERVALO = r"P[0-9]{8}-(?:[0-9]{8}|abierto)"
+
+
+def _etiqueta_historica(periodo) -> str:
+    nombre = str(periodo["nombre"]).strip()
+    if re.fullmatch(_EJERCICIO, nombre):
+        return nombre
+    inicio = date.fromisoformat(periodo["fecha_inicio"])
+    fin = date.fromisoformat(periodo["fecha_fin"]) if periodo["fecha_fin"] else None
+    if fin and inicio == date(inicio.year, 1, 1) and fin == date(inicio.year, 12, 31):
+        return str(inicio.year)
+    hasta = fin.strftime('%Y%m%d') if fin else 'abierto'
+    return f'P{inicio:%Y%m%d}-{hasta}'
+
+
 def _es_etiqueta_ejercicio(valor) -> bool:
-    return re.fullmatch(r"(?:[0-9]{4}(?:-[0-9]{4})?|[0-9]{2}-[0-9]{2})", str(valor).strip()) is not None
+    return re.fullmatch(rf"(?:{_EJERCICIO}|{_INTERVALO})", str(valor).strip()) is not None
 
 
 def _nombre_hoja_analisis(ejercicio: str) -> str:
+    if re.fullmatch(_INTERVALO, ejercicio):
+        return f"ANALISIS {ejercicio}"
     inicio, separador, fin = ejercicio.partition("-")
     etiqueta = f"{inicio[-2:]}-{fin[-2:]}" if separador else inicio
     return f"ANALISIS {etiqueta}"
@@ -656,7 +675,7 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
     """
     # Buscar la columna del año en la fila de cabecera (fila 5)
     col_año = None
-    for col in range(1, 15):
+    for col in range(1, ws.max_column + 1):
         cell = ws.cell(row=OTROS_FILA_CABECERA_RESUMEN, column=col)
         if str(cell.value or "").strip() == nombre_año:
             col_año = col
@@ -666,7 +685,7 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
     if col_año is None:
         # Encontrar la última columna con año
         ultima_col = 5
-        for col in range(5, 15):
+        for col in range(5, ws.max_column + 1):
             cell = ws.cell(row=OTROS_FILA_CABECERA_RESUMEN, column=col)
             if _es_etiqueta_ejercicio(cell.value):
                 ultima_col = col
@@ -682,6 +701,28 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
                                if "SOLAR" in (f.get("notas") or "").upper())
     total_mto_calderas  = sum(f["importe_total"] for f in facturas_mto
                                if "CALDERA" in (f.get("notas") or "").upper())
+
+    otros = []
+    for factura in facturas_mto:
+        notas = (factura.get('notas') or '').upper()
+        if any(marca in notas for marca in ('ACS', 'CALEF', 'SOLAR', 'CALDERA')):
+            continue
+        numero = (factura.get('num_factura') or '').strip()
+        if numero and any(
+            round(g['importe_total'], 2) == round(factura['importe_total'], 2)
+            and re.search(rf'(?<!\w){re.escape(numero)}(?!\w)', g.get('descripcion') or '', re.I)
+            for g in gastos_extra
+        ):
+            continue
+        otros.append(factura)
+    if otros:
+        ws['A10'] = 'OTROS MANTENIMIENTOS'
+        celda = ws[f'{col_letra}10']
+        celda.value = round(sum(f['importe_total'] for f in otros), 2)
+        celda.comment = Comment('\n'.join(
+            f"{f.get('proveedor') or ''} · {f.get('num_factura') or ''} · {f['importe_total']:.2f} €"
+            for f in otros
+        ), 'Regularizaciones')
 
     if total_lecturas_acs:
         ws[f"{col_letra}6"] = round(total_lecturas_acs, 2)
@@ -716,9 +757,9 @@ def _listar_bloques_reparaciones(ws) -> list[dict]:
     while fila <= max_fila:
         val = ws.cell(row=fila, column=4).value  # columna D
         if isinstance(val, str):
-            m = _re.fullmatch(r"EJERCICIO\s+(\d{4})(?:-\d{4})?", val.strip())
+            m = _re.fullmatch(r"EJERCICIO\s+((\d{4})(?:-\d{4})?|P(\d{4})\d{4}-(?:\d{8}|abierto))", val.strip())
             if m:
-                año_ini = int(m.group(1))
+                año_ini = int(m.group(2) or m.group(3))
                 fila_datos_ini = fila + 2   # fila+1 = cabecera de columnas
                 fila_total = None
                 f = fila_datos_ini
@@ -733,6 +774,7 @@ def _listar_bloques_reparaciones(ws) -> list[dict]:
                     f += 1
                 bloques.append({
                     "año_inicio":     año_ini,
+                    "etiqueta":       m.group(1),
                     "fila_cabecera":  fila,
                     "fila_datos_ini": fila_datos_ini,
                     "fila_total":     fila_total,
@@ -770,10 +812,10 @@ def _escribir_bloque_reparaciones(ws, nombre_año: str,
         return None
 
     bloques = _listar_bloques_reparaciones(ws)
-    año_inicio = int(nombre_año.split("-")[0])
+    año_inicio = int(nombre_año.removeprefix("P").split("-")[0][:4])
 
     for b in bloques:
-        if b["año_inicio"] == año_inicio:
+        if b["etiqueta"] == nombre_año:
             return None   # ya escrito
 
     años_existentes = [b["año_inicio"] for b in bloques] + [año_inicio]
@@ -1124,7 +1166,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     periodo = cur.execute(
         "SELECT * FROM periodos WHERE id_periodo=?", (id_periodo,)
     ).fetchone()
-    nombre_año = periodo["nombre"]  # ej: "2025-2026"
+    nombre_año = _etiqueta_historica(periodo)
 
     facturas = cur.execute("""
         SELECT id_factura, num_factura, tipo_suministro, proveedor, fecha_factura, fecha_inicio, fecha_fin,
@@ -1516,7 +1558,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
     # PESTAÑA OTROS GASTOS
     # ------------------------------------------------------------------
     facturas_mto = [f for f in facturas if f["tipo_suministro"] == "MANTENIMIENTO"]
-    año_inicio_periodo = int(nombre_año.split("-")[0])
+    año_inicio_periodo = date.fromisoformat(periodo["fecha_inicio"]).year
     fecha_ini_periodo = periodo["fecha_inicio"] or ""
     fecha_fin_periodo = periodo["fecha_fin"] or "9999-12-31"
     gastos_reparacion_periodo = [
@@ -1530,7 +1572,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
         try:
             ws = wb["OTROS GASTOS"]
             col_otros_resumen = _actualizar_otros_gastos(
-                ws, nombre_año, facturas_mto, []
+                ws, nombre_año, facturas_mto, gastos_reparacion_periodo
             )
             if gastos_reparacion_periodo:
                 _escribir_bloque_reparaciones(ws, nombre_año, gastos_reparacion_periodo)
@@ -1597,7 +1639,8 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                                 col_resumen = get_column_letter(col)
                                 break
                     if col_resumen:
-                        ws_an["H26"] = f"='OTROS GASTOS'!{col_resumen}9"
+                        ws_an["H26"] = (f"='OTROS GASTOS'!{col_resumen}9"
+                                         f"+'OTROS GASTOS'!{col_resumen}10")
                         ws_an["H27"] = (f"='OTROS GASTOS'!{col_resumen}6"
                                         f"+'OTROS GASTOS'!{col_resumen}7")
 

@@ -164,6 +164,13 @@ def _normalised_analysis(analysis: SourceAnalysis) -> SourceAnalysis:
     return analysis
 
 
+def _required_invoice_values(connection: sqlite3.Connection, document_id: int) -> tuple[str, ...]:
+    row = connection.execute(
+        "SELECT provider_key FROM source_documents WHERE id_document=?", (document_id,),
+    ).fetchone()
+    return ("tipo_suministro", *SourceAnalysis.invoice_required_fields(row[0]))
+
+
 def _required_fields_for_kind(analysis: SourceAnalysis, document_kind: str) -> tuple[str, ...]:
     """Uses the effective classification, not a conflicting automatic guess."""
     if document_kind == analysis.kind:
@@ -280,7 +287,9 @@ def _persist_analysis(
         if field not in analysis.field_evidence
         or analysis.field_evidence[field].confidence.lower() != "low"
     }
-    if analysis.disposition == "non_operational":
+    if analysis.disposition == 'mixed_energy_supply':
+        eligibility_status, eligibility_reason = 'review_required', 'mixed_energy_supply'
+    elif analysis.disposition == "non_operational":
         eligibility_status, eligibility_reason = "not_applicable", "non_operational"
     elif analysis.kind == "unknown":
         eligibility_status, eligibility_reason = "review_required", "document_unknown"
@@ -452,6 +461,7 @@ def _persist_analysis(
             and effective_kind == "invoice"
         ):
             messages = {
+                'mixed_energy_supply': analysis.review_message,
                 "period_outside_case": (
                     "La factura pertenece a otro período. Confirma el expediente correcto "
                     "antes de incorporarla al reparto."
@@ -575,7 +585,7 @@ def _auto_apply_clean_analysis(
     if _has_open_document_issues(connection, document.id_document):
         return document
     required_by_kind = {
-        "invoice": ("tipo_suministro", "fecha_inicio", "fecha_fin", "importe_total"),
+        "invoice": _required_invoice_values(connection, document.id_document) if document.document_kind == "invoice" else (),
         "owners": ("propietarios",),
         "reading": ("tipo", "fecha_inicio", "fecha_fin", "vecinos"),
     }
@@ -773,7 +783,7 @@ def ensure_pending_source_issues(connection: sqlite3.Connection, case_id: int) -
             )
             continue
         if document.document_kind == "invoice":
-            required = ("tipo_suministro", "fecha_inicio", "fecha_fin", "importe_total")
+            required = _required_invoice_values(connection, document.id_document)
         elif document.document_kind == "owners":
             required = ("propietarios",)
         elif document.document_kind == "reading":
@@ -853,6 +863,13 @@ def apply_confirmed_source(
         if document.id_case != case_id:
             raise LookupError("El documento no pertenece al expediente")
 
+        row = connection.execute(
+            'SELECT eligibility_reason FROM source_documents WHERE id_document=?', (document_id,),
+        ).fetchone()
+        if row and row[0] == 'mixed_energy_supply':
+            from document_classifier import MIXED_ENERGY_MESSAGE
+            raise ValueError(MIXED_ENERGY_MESSAGE)
+
         case = expedient_service.get_case(connection, case_id)
         period_id = expedient_service.link_case_to_period(connection, case_id)
         values = _confirmed_candidate_values(connection, document_id)
@@ -915,7 +932,7 @@ def confirm_source_candidates(connection: sqlite3.Connection, case_id: int,
               AND value IS NOT NULL AND trim(value)<>''""", (document_id,))
         if document.document_kind == "invoice":
             _required_confirmed(_confirmed_candidate_values(connection, document_id),
-                                "tipo_suministro", "fecha_inicio", "fecha_fin", "importe_total")
+                                *_required_invoice_values(connection, document_id))
         result = apply_confirmed_source(connection, case_id, document_id)
         if (document.document_kind == "reading" and result.status == "validated"
                 and confirmed_by.strip() != "deteccion_automatica"):
@@ -1094,9 +1111,7 @@ def _apply_confirmed_invoice(
     values: Mapping[str, str],
     already_applied: sqlite3.Row | None,
 ) -> int | None:
-    _required_confirmed(
-        values, "tipo_suministro", "fecha_inicio", "fecha_fin", "importe_total",
-    )
+    _required_confirmed(values, *_required_invoice_values(connection, document.id_document))
     values = _with_invoice_aliases(connection, document, values)
     assert_supply_point_compatible(
         connection, values.get("cups_o_referencia", ""), case.community_id,

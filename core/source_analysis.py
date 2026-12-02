@@ -15,7 +15,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from document_classifier import DocumentClassification, classify_document
+from document_classifier import (DocumentClassification, classify_document,
+                                 MIXED_ENERGY_MESSAGE, is_totalenergies_dual_invoice)
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
 from invoice_extractors import FieldEvidence
@@ -71,12 +72,16 @@ class SourceAnalysis:
         object.__setattr__(self, "required_fields", tuple(self.required_fields))
         object.__setattr__(self, "field_evidence", MappingProxyType(evidence))
 
+    @staticmethod
+    def invoice_required_fields(provider_key: str | None) -> tuple[str, ...]:
+        return (*INVOICE_FIELDS, "num_factura") if provider_key == "AGUA_ZARAGOZA" else INVOICE_FIELDS
+
     @classmethod
     def invoice(cls, candidates: Mapping[str, str | None] | None = None, *, locator=None,
                 confidence: str = "high", provider_key: str | None = None,
                 field_evidence: Mapping[str, FieldEvidence] | None = None) -> "SourceAnalysis":
         return cls(
-            "invoice", confidence, candidates or {}, INVOICE_FIELDS, locator,
+            "invoice", confidence, candidates or {}, cls.invoice_required_fields(provider_key), locator,
             provider_key=provider_key, field_evidence=field_evidence or {},
         )
 
@@ -125,6 +130,11 @@ _GENERIC_TOTAL_PATTERN = re.compile(
     r"(?P<valor>\d{1,3}(?:\.\d{3})*,\d{2}|\d+\.\d{2})",
     re.IGNORECASE,
 )
+
+
+def _mixed_energy_analysis(locator: SourceLocator | None) -> SourceAnalysis:
+    return SourceAnalysis('invoice', 'medium', locator=locator,
+                          review_message=MIXED_ENERGY_MESSAGE, disposition='mixed_energy_supply')
 
 
 def classify_generic_invoice_text(text: str, *, locator: SourceLocator | None = None) -> SourceAnalysis | None:
@@ -194,6 +204,8 @@ def analyse_pdf(path: Path, *, pdf_processor=None, community_code: str | None = 
         locator = _locator_from_mapping(result, {})
         reason = _string_value(result.get("motivo"))
         detail = _string_value(result.get("detalle"))
+        if reason == "FACTURA_VARIOS_SUMINISTROS":
+            return _mixed_energy_analysis(locator)
         if reason == "COMUNIDAD_NO_COINCIDE":
             detected = _string_value(result.get("codigo_comunidad_detectado"))
             return SourceAnalysis.informational(
@@ -572,6 +584,9 @@ def analyse_pdf_pipeline(
     if informational is not None:
         return replace(informational, provider_key=match.provider_key) if match else informational
 
+    if is_totalenergies_dual_invoice(extraction.text):
+        return _mixed_energy_analysis(locator)
+
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)
 
@@ -619,6 +634,8 @@ def analyse_pdf_pipeline(
             start_page=2, include_detail=False,
             page_extractor=provider_detail_extractor,
         )
+        if is_totalenergies_dual_invoice(generic_text):
+            return _mixed_energy_analysis(locator)
         bundle = extract_invoice_fields(generic_profile, generic_text)
         return SourceAnalysis.invoice(
             {"proveedor": forced_provider} if forced_provider else None,
@@ -681,6 +698,8 @@ def analyse_pdf_pipeline(
         page_extractor=provider_detail_extractor,
     )
 
+    if is_totalenergies_dual_invoice(provider_text):
+        return _mixed_energy_analysis(locator)
     bundle = extract_invoice_fields(profile, provider_text)
     candidates = {name: item.value for name, item in bundle.fields.items()}
     evidence = dict(bundle.fields)
@@ -688,6 +707,11 @@ def analyse_pdf_pipeline(
         profile, provider_text, locator,
     )
     specialised = profile.key in {"AGUA_ZARAGOZA", "NATURGY_CLIENTES_GAS"}
+    if profile.key in {"ENDESA_LUZ_GENERAL", "ENDESA_LUZ_COMUNIDAD"} and legacy_candidates.get("consumo_kwh"):
+        # The period total is labelled explicitly. A later chart shows the annual consumption.
+        candidates["consumo_kwh"] = legacy_candidates["consumo_kwh"]
+        if "consumo_kwh" in legacy_evidence:
+            evidence["consumo_kwh"] = legacy_evidence["consumo_kwh"]
     for name, value in legacy_candidates.items():
         if specialised and value not in (None, ""):
             candidates[name] = value
@@ -698,6 +722,9 @@ def analyse_pdf_pipeline(
             evidence[name] = item
         else:
             evidence.setdefault(name, item)
+    if profile.key == "AGUA_ZARAGOZA" and not legacy_candidates.get("num_factura"):
+        candidates["num_factura"] = None
+        evidence.pop("num_factura", None)
     return SourceAnalysis.invoice(
         candidates,
         locator=locator,

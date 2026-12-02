@@ -19,7 +19,7 @@ from typing import Callable, Mapping
 # v2 invalidated early cached failures created before the bundled OCR path was
 # available. A document is re-read once and subsequent reanalyses reuse the
 # successful text instead of falling back to the slow legacy reader forever.
-TEXT_EXTRACTOR_VERSION = "document-text-v4"  # v4: preparación de escaneos
+TEXT_EXTRACTOR_VERSION = "document-text-v5"  # v4: preparación de escaneos
 _TEXT_PDF_MAX_PAGES = 6
 
 
@@ -147,57 +147,57 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
     if zipfile.is_zipfile(path):
         return _extract_zip_text(path, max_pages)
 
-    text_parts: list[str] = []
-    pages: list[int] = []
+    parts: dict[int, str] = {}
+    raster_pages: list[int] = []
+    diagnostics: dict[str, object] = {}
     try:
         import pdfplumber
-
         with pdfplumber.open(path) as pdf:
-            # Embedded text is cheap to read, and totals often sit on a later
-            # page; only the slow OCR path is limited to ``max_pages``.
-            for number, page in enumerate(pdf.pages[:max(max_pages, _TEXT_PDF_MAX_PAGES)], start=1):
-                page_text = page.extract_text() or ""
-                if page_text.strip():
-                    text_parts.append(page_text)
-                    pages.append(number)
+            for number, page in enumerate(pdf.pages[:max(max_pages, _TEXT_PDF_MAX_PAGES)], 1):
+                native = (page.extract_text() or '').strip()
+                if native:
+                    parts[number] = native
+                if number > max_pages or len(' '.join(native.split())) >= 350:
+                    continue
+                area = page.width * page.height
+                if area > 0 and any(
+                    im['width'] * im['height'] >= 0.35 * area for im in page.images
+                ):
+                    raster_pages.append(number)
     except Exception as error:
-        text_error = str(error)
+        diagnostics['pdf_text_error'] = str(error)
+
+    native_text = '\n'.join(parts.values())
+    if raster_pages or not _text_is_sufficient(native_text):
+        import lector_pdf
+        scanned_pages = []
+        ocr_status = 'no_text'
+        targets = raster_pages if native_text and raster_pages else [1]
+        for number in targets:
+            if number == 1:
+                result = lector_pdf.extraer_texto_ocr_con_diagnostico(str(path))
+                scan = result.text.strip()
+                ocr_status = result.status
+                diagnostics.update(ocr_status=result.status, ocr_detail=result.detail)
+                if getattr(result, 'preprocessing', ()):
+                    diagnostics['ocr_preprocessing'] = list(result.preprocessing)
+            else:
+                scan = lector_pdf.extraer_texto_paginas_ocr(str(path), number, number).strip()
+            if scan:
+                native = parts.get(number, '')
+                parts[number] = scan if native in scan else scan + '\n' + native
+                scanned_pages.append(number)
+        if scanned_pages:
+            diagnostics['ocr_pages'] = scanned_pages
+            method = 'pdf_text_ocr' if native_text else ocr_status
+        else:
+            method = 'pdf_text' if native_text else 'no_text'
     else:
-        text_error = ""
-
-    text = "\n".join(text_parts)
-    if _text_is_sufficient(text):
-        return TextExtraction(
-            text,
-            "pdf_text",
-            tuple(pages),
-            {},
-            int((time.monotonic() - started) * 1000),
-            False,
-        )
-
-    # Import lazily to keep the service independently testable and avoid a
-    # circular dependency: lector_pdf does not import this module.
-    import lector_pdf
-
-    ocr = lector_pdf.extraer_texto_ocr_con_diagnostico(str(path))
-    combined = ocr.text.strip() or text
-    diagnostics: dict[str, object] = {
-        "ocr_status": ocr.status,
-        "ocr_detail": ocr.detail,
-    }
-    if getattr(ocr, "preprocessing", ()):
-        diagnostics["ocr_preprocessing"] = list(ocr.preprocessing)
-    if text_error:
-        diagnostics["pdf_text_error"] = text_error
-    method = ocr.status if ocr.text.strip() else ("pdf_text" if text.strip() else "no_text")
+        method = 'pdf_text'
+    pages = tuple(sorted(parts))
     return TextExtraction(
-        combined,
-        method,
-        (1,) if ocr.text.strip() else tuple(pages),
-        diagnostics,
-        int((time.monotonic() - started) * 1000),
-        False,
+        '\n'.join(parts[n] for n in pages), method, pages, diagnostics,
+        int((time.monotonic() - started) * 1000), False,
     )
 
 

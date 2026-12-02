@@ -830,6 +830,9 @@ def resolve_issue(connection: sqlite3.Connection, issue_id: int, *, value: str,
         if issue is None or issue["status"] != "open":
             raise LookupError("Incidencia no encontrada")
         normalized_value = _validate_issue_value(str(issue["field_name"]), normalized_value)
+        if issue['field_name'] == 'document.eligibility' and issue['detected_value'] == 'mixed_energy_supply':
+            from document_classifier import MIXED_ENERGY_MESSAGE
+            raise ValueError(MIXED_ENERGY_MESSAGE)
         if issue["code"] == "manual_community_assignment":
             destination = connection.execute(
                 """SELECT c.codigo FROM regularization_cases r
