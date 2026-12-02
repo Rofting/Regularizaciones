@@ -46,6 +46,24 @@ class FacturasPublicasTest(unittest.TestCase):
         from document_classifier import is_totalenergies_dual_invoice
         self.assertFalse(is_totalenergies_dual_invoice('TotalEnergies Electricidad y Gas España\nFactura de electricidad\nEmergencias gas natural'))
 
+    def test_importes_duales_solo_informativos_y_conciliados(self):
+        portada = (
+            'TotalEnergies\n¿Cuánto tengo que pagar?\n156,37 €\n'
+            'Factura electricidad y servicios nº XX12 por valor de 127.78 euros\n'
+            'Factura gas nº XX13 por valor de 28,59 euros'
+        )
+        analisis = self.analyze(portada)
+        self.assertEqual('mixed_energy_supply', analisis.disposition)
+        self.assertEqual('127.78', analisis.candidates['importe_electricidad_y_servicios'])
+        self.assertEqual('28.59', analisis.candidates['importe_gas'])
+        self.assertEqual('156.37', analisis.candidates['total_documento_conjunto'])
+        self.assertIn('127,78 €', analisis.review_message)
+        self.assertNotIn('importe_total', analisis.candidates)
+        for texto in (portada.replace('156,37', '165,37'),
+                      portada.replace('por valor de 28,59', 'base imponible 28,59')):
+            with self.subTest(texto=texto):
+                self.assertNotIn('importe_gas', self.analyze(texto).candidates)
+
     def test_agua_con_numero_tachado(self):
         result=self.analyze('OFICINA MUNICIPAL DEL AGUA\nAyuntamiento de Zaragoza\nFACTURA Nº\nen su cuenta el 15-04-2014\nTOTAL RECIBO AYUNTAMIENTO 38,74\nTOTAL A PAGAR AYUNTAMIENTO 38,74\nECOCIUDAD ZARAGOZA\nTOTAL RECIBO E.Z. 22,77\nTOTAL A PAGAR E.Z. 22,77\nTOTAL A PAGAR 61,51\nConsumo (m³) 36\nLectura anterior (m²)\n170\n03-10-13\nÜltima lectura (m²)\n206\n09-01-14')
         self.assertEqual('AGUA_ZARAGOZA',result.provider_key)

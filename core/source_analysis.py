@@ -20,7 +20,7 @@ from document_classifier import (DocumentClassification, classify_document,
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
 from invoice_extractors import FieldEvidence
-from invoice_extractors import extract_invoice_fields
+from invoice_extractors import extract_invoice_fields, extract_totalenergies_joint_amounts
 from provider_registry import (
     ProviderMatch,
     ProviderProfile,
@@ -159,6 +159,12 @@ def _mixed_energy_analysis(locator: SourceLocator | None, text: str) -> SourceAn
             span = f"{start:%d/%m/%Y} – {end:%d/%m/%Y}"
             values['periodo_' + key] = span
             details.append(f"{label}: {span}.")
+    amounts = extract_totalenergies_joint_amounts(normalized)
+    if amounts:
+        values.update(amounts)
+        for key, label in (("importe_electricidad_y_servicios", "Electricidad y servicios"),
+                           ("importe_gas", "Gas"), ("total_documento_conjunto", "Total del documento")):
+            details.append(f"{label}: {amounts[key].replace('.', ',')} €.")
     message = ' '.join(('TotalEnergies.', *details, MIXED_ENERGY_MESSAGE))
     return SourceAnalysis('invoice', 'medium', values, locator=locator,
                           review_message=message, disposition='mixed_energy_supply')

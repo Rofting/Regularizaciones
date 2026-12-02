@@ -142,6 +142,26 @@ def _decimal(value: str) -> Decimal | None:
     return -number if negative else number
 
 
+def extract_totalenergies_joint_amounts(normalized_text: str) -> dict[str, str]:
+    """Keep the joint bill amounts for review when both subtotals reconcile."""
+    amount = r"(-?\d+(?:[.,]\d{3})*[.,]\d{2})\s*(?:€|EUROS?\b)"
+    reference = r"\s+N[Oº°.][.:\s]*[A-Z0-9][A-Z0-9/.-]*\s+POR\s+VALOR\s+DE\s+"
+    labels = {
+        "importe_electricidad_y_servicios": r"\bFACTURA\s+(?:DE\s+)?(?:ELECTRICIDAD|LUZ)\s+Y\s+SERVICIOS" + reference,
+        "importe_gas": r"\bFACTURA\s+(?:DE\s+)?GAS(?:\s+NATURAL)?" + reference,
+        "total_documento_conjunto": r"\bCUANTO\s+TENGO\s+QUE\s+PAGAR[?\s:]+",
+    }
+    amounts = {}
+    for key, label in labels.items():
+        matches = {_decimal(value) for value in re.findall(label + amount, normalized_text)}
+        if len(matches) != 1 or None in matches:
+            return {}
+        amounts[key] = matches.pop()
+    if amounts["importe_electricidad_y_servicios"] + amounts["importe_gas"] != amounts["total_documento_conjunto"]:
+        return {}
+    return {key: format(value, ".2f") for key, value in amounts.items()}
+
+
 def _quantity(value: str) -> str | None:
     cleaned = value.strip().replace(" ", "")
     if "," in cleaned:
