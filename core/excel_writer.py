@@ -298,7 +298,7 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
         ws[f"H{fila}"] = f.get("consumo_m3")
 
     # Col I: consumo kWh
-    if f.get("consumo_kwh"):
+    if f.get("consumo_kwh") or (f.get("consumo_total") == 0 and (f.get("unidad_consumo") or "").upper() == "KWH"):
         ws[f"I{fila}"] = f.get("consumo_kwh")
 
     # Col J: término fijo
@@ -374,7 +374,7 @@ def _escribir_fila_elec(ws, fila: int, factura: dict, temporada):
     ws[f"D{fila}"] = _fecha_excel(f.get("fecha_fin"))
     ws[f"D{fila}"].number_format = "DD/MM/YYYY"
 
-    if f.get("consumo_total"):
+    if f.get("consumo_total") or (f.get("consumo_total") == 0 and (f.get("unidad_consumo") or "").upper() == "KWH"):
         ws[f"E{fila}"] = f.get("consumo_total")
 
     if f.get("termino_fijo"):

@@ -317,7 +317,10 @@ def _persist_analysis(
         if stored is None:
             raise LookupError("El documento no pertenece al expediente")
         if stored['eligibility_reason'] == 'mixed_energy_split':
-            return  # El desglose validado conserva las tres partidas ante un nuevo análisis.
+            if analysis.disposition == 'mixed_energy_supply':
+                from mixed_energy_review import recover_missing_kwh
+                recover_missing_kwh(connection, document.id_document, candidates)
+            return
         confirmed_kind = document_review.resolved_classification_kind(
             connection, document.id_document,
         )

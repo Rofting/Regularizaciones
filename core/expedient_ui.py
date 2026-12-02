@@ -4324,7 +4324,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
     label(panel, 'Comprueba los importes con impuestos y descuentos. Introduce las fechas en DD/MM/AAAA.').pack(anchor='w', padx=8, pady=6)
     grid = ctk.CTkFrame(panel, fg_color='transparent')
     grid.pack(fill='x', padx=6)
-    for col, title in enumerate(('Concepto', 'Importe (€)', 'Desde', 'Hasta', 'Nº factura (opc.)', 'Emisión (opc.)')):
+    for col, title in enumerate(('Concepto', 'Importe (€)', 'Desde', 'Hasta', 'Nº factura (opc.)', 'Emisión (opc.)', 'Consumo (kWh)')):
         label(grid, title).grid(row=0, column=col, sticky='w', padx=3)
 
     def entry(parent, row, col, value, width):
@@ -4353,6 +4353,8 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
         values = (('importe_total', data.get('importe_' + suffix), 86), ('fecha_inicio', start, 102),
                   ('fecha_fin', end, 102), ('num_factura', data.get('num_factura_' + suffix), 135),
                   ('fecha_factura', issued, 105))
+        if supply in ('ELECTRICIDAD', 'GAS'):
+            values += (('consumo_kwh', data.get('consumo_kwh_' + suffix), 88),)
         fields[supply] = {key: entry(grid, row, col, value, width)
                           for col, (key, value, width) in enumerate(values, start=1)}
         dialog.bind('<Alt-KeyPress-' + shortcut + '>', lambda event, w=fields[supply]['importe_total']: focus_amount(w))

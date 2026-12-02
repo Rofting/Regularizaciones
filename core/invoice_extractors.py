@@ -162,6 +162,29 @@ def extract_totalenergies_joint_amounts(normalized_text: str) -> dict[str, str]:
     return {key: format(value, ".2f") for key, value in amounts.items()}
 
 
+def extract_totalenergies_period_kwh(text: str, supply: str, period: str) -> str | None:
+    """Lee la cantidad de la fila de consumo del período, antes de descuentos e impuestos."""
+    day = r'\d{1,2}[./-]\d{1,2}[./-]\d{4}'
+    span = rf'({day})\s*(?:[-–—]|AL?)\s*({day})'
+    heading = rf'\b{supply}\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\s*[:.]?\s*{span}\s+CONSUMO\b'
+    headings = list(re.finditer(heading, text))
+    if len(headings) != 1:
+        return None
+    header = headings[0]
+    block = re.split(r'\b(?:POTENCIA|DISPONIBILIDAD|TOTAL\s+(?:ELECTRICIDAD|GAS)|TASAS|SERVICIOS)\b',
+                     text[header.end():], maxsplit=1)[0]
+    rows = list(re.finditer(span, block))
+    if len(rows) != 1:
+        return None
+    def dates(match):
+        return tuple(tuple(map(int, re.split(r'[./-]', part))) for part in match.groups())
+    expected = tuple(tuple(map(int, part.split('/'))) for part in period.split(' – '))
+    if dates(header) != expected or dates(rows[0]) != expected:
+        return None
+    amount = re.match(r'\s*\(?\s*(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)\s*KWH\b(?!\s*/)', block[rows[0].end():])
+    return _quantity(amount.group(1)) if amount else None
+
+
 def extract_totalenergies_split_amounts(text: str, combined: str) -> dict[str, str]:
     """Exige un subtotal y sus impuestos por bloque, y concilia con la portada."""
     money = rf'\s*[:=]?\s*({_MONEY_CORE})\s*(?:€|EUR(?:OS?)?\b)'

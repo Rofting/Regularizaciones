@@ -1,5 +1,6 @@
 """Revisión atómica de los conceptos de una factura conjunta de TotalEnergies."""
 import json
+import math
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -55,16 +56,65 @@ def _date(value):
     raise ValueError(f'Fecha no válida: {text}')
 
 
-def _part(raw):
+def _kwh(value):
+    text = '' if value is None else str(value).strip()
+    if not text:
+        return None
+    if ',' in text and re.fullmatch(r'\d{1,3}(?:\.\d{3})+,\d+', text):
+        text = text.replace('.', '')
+    text = text.replace(',', '.')
+    if not re.fullmatch(r'\d+(?:\.\d+)?', text) or not math.isfinite(float(text)):
+        raise ValueError('Introduce un consumo en kWh mayor o igual que cero.')
+    normalized = format(Decimal(text), 'f')
+    return normalized.rstrip('0').rstrip('.') if '.' in normalized else normalized
+
+
+def _part(raw, kind):
     start, end = _date(raw.get('fecha_inicio')), _date(raw.get('fecha_fin'))
     if start > end:
         raise ValueError('El inicio del periodo es posterior al final.')
     number = str(raw.get('num_factura') or '').strip()
     if number.startswith('='):
         raise ValueError('El número de factura no puede empezar por =.')
-    return dict(importe_total=str(_money(raw.get('importe_total'))), fecha_inicio=start, fecha_fin=end,
+    part = dict(importe_total=str(_money(raw.get('importe_total'))), fecha_inicio=start, fecha_fin=end,
                 fecha_factura=_date(raw['fecha_factura']) if raw.get('fecha_factura') else None,
                 num_factura=number or None)
+    quantity = _kwh(raw.get('consumo_kwh'))
+    if quantity is not None:
+        if kind == 'MANTENIMIENTO':
+            raise ValueError('Los servicios no tienen consumo energético.')
+        part['consumo_kwh'] = quantity
+    return part
+
+
+def recover_missing_kwh(con, doc, values):
+    """Completa consumos ausentes solo para el mismo documento y el período confirmado."""
+    recovered = {}
+    for kind in ('ELECTRICIDAD', 'GAS'):
+        suffix = KINDS[kind]
+        field = 'consumo_kwh_' + suffix
+        span = str(values.get('periodo_' + suffix, '')).split(' – ')
+        if len(span) != 2 or not values.get(field):
+            continue
+        try:
+            quantity = _kwh(values[field])
+            if quantity is None:
+                continue
+            start, end = map(_date, span)
+        except ValueError:
+            continue
+        marker = f'source_document:{doc}' + (':GAS' if kind == 'GAS' else '')
+        changed = con.execute('''UPDATE facturas SET consumo_total=?, unidad_consumo='kWh'
+            WHERE id_factura=(SELECT id_factura FROM archivos_procesados WHERE nombre_archivo=?)
+              AND tipo_suministro=? AND fecha_inicio=? AND fecha_fin=? AND consumo_total IS NULL
+              AND upper(trim(coalesce(unidad_consumo,''))) IN ('','KWH')
+              AND NOT EXISTS (SELECT 1 FROM extraction_candidates WHERE id_document=? AND field_name=?
+                  AND (validation_status IN ('validated','rejected') OR source LIKE 'manual%'))''',
+            (float(quantity), marker, kind, start, end, doc, field)).rowcount
+        if changed:
+            recovered[field] = quantity
+    if recovered:
+        document_review.record_candidates(con, doc, recovered, source='analysis_recovery', validation_status='validated')
 
 
 def _check_amounts(current, parts, total, electric_services, gas):
@@ -117,7 +167,7 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
             subtotal_electricidad_servicios=None, subtotal_gas=None, justification=None):
     if set(parts) != set(KINDS) or not confirmed_by.strip():
         raise ValueError('Se necesitan los tres conceptos y la persona que los confirma.')
-    parts = {kind: _part(parts[kind]) for kind in KINDS}
+    parts = {kind: _part(parts[kind], kind) for kind in KINDS}
     with _transaction(con):
         row = _issue(con, issue_id)
         if row['id_case'] != case_id:
@@ -170,6 +220,9 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
             invoice = dict(part, id_comunidad=row['id_comunidad'], id_periodo=period_id,
                            tipo_suministro=kind, proveedor=provider, archivo_origen=row['archived_path'],
                            notas=f'{suffix.capitalize()} de factura conjunta', importe_total=float(part['importe_total']))
+            if 'consumo_kwh' in part:
+                invoice.update(consumo_total=float(part['consumo_kwh']), unidad_consumo='kWh')
+                evidence['consumo_kwh_' + suffix] = part['consumo_kwh']
             invoice_id = gestor_bd.insertar_factura(con, invoice, commit=False, preserve_missing_as_null=True)
             if invoice_id is None:
                 raise ValueError(f'No se pudo registrar el concepto {suffix}.')
