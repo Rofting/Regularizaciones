@@ -1420,7 +1420,7 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
         'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'
     }:
         return {'ok': False, 'motivo': 'FACTURA_VARIOS_SUMINISTROS',
-                'detalle': MIXED_ENERGY_MESSAGE, 'nombre_archivo': nombre, 'hash_md5': hash_md5}
+                'detalle': MIXED_ENERGY_MESSAGE, 'fragment': texto, 'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     # 2. Cargar proveedores e identificar proveedor
     proveedores = proveedores if proveedores is not None else cargar_proveedores(ruta_proveedores)

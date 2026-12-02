@@ -385,10 +385,11 @@ def _escribir_fila_elec(ws, fila: int, factura: dict, temporada):
         ws[f"G{fila}"] = f.get("termino_variable")
         ws[f"G{fila}"].number_format = "#,##0.00"
 
-    if f.get("termino_fijo") and f.get("termino_variable"):
+    # The supplier total includes taxes and any adjustments outside the fixed and variable terms.
+    if f.get("importe_total") is not None:
+        ws[f"H{fila}"] = f["importe_total"]
+    elif f.get("termino_fijo") is not None and f.get("termino_variable") is not None:
         ws[f"H{fila}"] = f"=F{fila}+G{fila}"
-    else:
-        ws[f"H{fila}"] = f.get("importe_total", 0)
     ws[f"H{fila}"].number_format = "#,##0.00"
 
     ws[f"J{fila}"] = _abreviar_proveedor(f.get("proveedor", ""))
@@ -1574,6 +1575,11 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
             col_otros_resumen = _actualizar_otros_gastos(
                 ws, nombre_año, facturas_mto, gastos_reparacion_periodo
             )
+            if facturas_mto:
+                filas_escritas += sum(
+                    1 for fila in range(6, 11)
+                    if ws[f"{col_otros_resumen}{fila}"].value not in (None, 0, "")
+                )
             if gastos_reparacion_periodo:
                 _escribir_bloque_reparaciones(ws, nombre_año, gastos_reparacion_periodo)
             pestañas_actualizadas.append("OTROS GASTOS")

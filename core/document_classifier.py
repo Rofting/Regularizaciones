@@ -35,8 +35,6 @@ def is_totalenergies_dual_invoice(text: str) -> bool:
     value = normalize_detection_text(text)
     if not re.search(r'\bTOTAL\s*ENERGIES\b', value):
         return False
-    if re.search(r'\bFACTURA\s+(?:DE\s+)?(?:ELECTRICIDAD|LUZ)\s*(?:,\s*|Y\s+)GAS\b', value):
-        return True
     electric = r'\bFACTURA\s+(?:DE\s+)?(?:ELECTRICIDAD|LUZ)(?:\s+Y\s+SERVICIOS)?\s+N[Oº°.]'
     gas = r'\bFACTURA\s+(?:DE\s+)?GAS(?:\s+NATURAL)?\s+N[Oº°.]'
     if re.search(electric,value) and re.search(gas,value):

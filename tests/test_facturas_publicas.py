@@ -39,6 +39,9 @@ class FacturasPublicasTest(unittest.TestCase):
     def test_factura_con_dos_periodos_queda_en_revision(self):
         result=self.analyze('TotalEnergies\nTu factura de energía y servicios\nFactura electricidad y servicios nº XX123\nFactura gas natural nº XX124\nPeriodo facturación elec.: 15.03.2023-15.05.2023\nPeriodo facturación gas: 20.04.2023-19.06.2023\nTotal factura 156,37 €')
         self.assertEqual('mixed_energy_supply',result.disposition)
+        self.assertEqual('TotalEnergies',result.candidates['proveedor'])
+        self.assertEqual('15/03/2023 – 15/05/2023',result.candidates['periodo_electricidad'])
+        self.assertEqual('20/04/2023 – 19/06/2023',result.candidates['periodo_gas'])
         self.assertNotIn('importe_total',result.candidates)
         from document_classifier import is_totalenergies_dual_invoice
         self.assertFalse(is_totalenergies_dual_invoice('TotalEnergies Electricidad y Gas España\nFactura de electricidad\nEmergencias gas natural'))
@@ -77,11 +80,12 @@ class FacturasPublicasTest(unittest.TestCase):
                 cd=con.execute("INSERT INTO comunidades(codigo,nombre,num_viviendas) VALUES ('ALBA','Prado Verde',4)").lastrowid
                 for name,start,end,total in [('Enero 2022','2022-01-01','2022-01-31',11),('Febrero 2022','2022-02-01','2022-02-28',22)]:
                     period=con.execute('INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin) VALUES(?,?,?,?)',(cd,name,start,end)).lastrowid
-                    con.execute('INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,fecha_factura,fecha_inicio,fecha_fin,importe_total,consumo_total,unidad_consumo) VALUES(?,?,?,?,?,?,?,?,?,?)',(cd,period,'ELECTRICIDAD','Endesa',end,start,end,total,55,'kWh'))
+                    con.execute('INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,fecha_factura,fecha_inicio,fecha_fin,importe_total,consumo_total,unidad_consumo,termino_fijo,termino_variable) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(cd,period,'ELECTRICIDAD','Endesa',end,start,end,total,55,'kWh',2,3))
                 con.execute('INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,num_factura,fecha_factura,fecha_inicio,fecha_fin,importe_total) VALUES(?,?,?,?,?,?,?,?,?)',(cd,period,'MANTENIMIENTO','Envac','CAT/133',end,start,end,16575.57))
                 con.commit()
             result=excel_generator.regenerar_excel_comunidad('ALBA',ruta_bd=str(db),ruta_excels=str(root/'excel'),project_root=ROOT)
             self.assertTrue(result['ok'],result['errores'])
+            self.assertEqual(3,result['filas_escritas'])
             with closing(load_workbook(result['archivo'])) as wb:
                 for key,amount in [('P20220101-20220131',11),('P20220201-20220228',22)]:
                     row=excel_writer._encontrar_bloque_año(wb['ELECTRICIDAD'],key)

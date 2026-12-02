@@ -132,9 +132,36 @@ _GENERIC_TOTAL_PATTERN = re.compile(
 )
 
 
-def _mixed_energy_analysis(locator: SourceLocator | None) -> SourceAnalysis:
-    return SourceAnalysis('invoice', 'medium', locator=locator,
-                          review_message=MIXED_ENERGY_MESSAGE, disposition='mixed_energy_supply')
+def _mixed_energy_analysis(locator: SourceLocator | None, text: str) -> SourceAnalysis:
+    import datetime
+    from document_classifier import normalize_detection_text
+
+    normalized = normalize_detection_text(text)
+    values = {"proveedor": "TotalEnergies"}
+    details = []
+    for key, label, pattern in (("electricidad", "Electricidad", r"(?:ELEC(?:TRICIDAD)?|LUZ)"),
+                                ("gas", "Gas", r"GAS(?:\s+NATURAL)?")):
+        date_pattern = r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})"
+        heading = r"\bPERIODO\s+(?:DE\s+)?FACTURACION\s+(?:DE\s+)?" + pattern
+        spans = set()
+        for hit in re.finditer(heading + r"[.:\s-]*(?:DEL?\s+)?" + date_pattern
+                               + r"\s*(?:[-–—]|AL?)\s*" + date_pattern, normalized):
+            d1,m1,y1,d2,m2,y2 = map(int,hit.groups())
+            try:
+                start = datetime.date(y1,m1,d1)
+                end = datetime.date(y2,m2,d2)
+            except ValueError:
+                continue
+            if end >= start:
+                spans.add((start,end))
+        if len(spans) == 1:
+            start,end = spans.pop()
+            span = f"{start:%d/%m/%Y} – {end:%d/%m/%Y}"
+            values['periodo_' + key] = span
+            details.append(f"{label}: {span}.")
+    message = ' '.join(('TotalEnergies.', *details, MIXED_ENERGY_MESSAGE))
+    return SourceAnalysis('invoice', 'medium', values, locator=locator,
+                          review_message=message, disposition='mixed_energy_supply')
 
 
 def classify_generic_invoice_text(text: str, *, locator: SourceLocator | None = None) -> SourceAnalysis | None:
@@ -205,7 +232,7 @@ def analyse_pdf(path: Path, *, pdf_processor=None, community_code: str | None = 
         reason = _string_value(result.get("motivo"))
         detail = _string_value(result.get("detalle"))
         if reason == "FACTURA_VARIOS_SUMINISTROS":
-            return _mixed_energy_analysis(locator)
+            return _mixed_energy_analysis(locator, str(result.get("fragment") or ""))
         if reason == "COMUNIDAD_NO_COINCIDE":
             detected = _string_value(result.get("codigo_comunidad_detectado"))
             return SourceAnalysis.informational(
@@ -585,7 +612,7 @@ def analyse_pdf_pipeline(
         return replace(informational, provider_key=match.provider_key) if match else informational
 
     if is_totalenergies_dual_invoice(extraction.text):
-        return _mixed_energy_analysis(locator)
+        return _mixed_energy_analysis(locator, extraction.text)
 
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)
@@ -635,7 +662,7 @@ def analyse_pdf_pipeline(
             page_extractor=provider_detail_extractor,
         )
         if is_totalenergies_dual_invoice(generic_text):
-            return _mixed_energy_analysis(locator)
+            return _mixed_energy_analysis(locator, generic_text)
         bundle = extract_invoice_fields(generic_profile, generic_text)
         return SourceAnalysis.invoice(
             {"proveedor": forced_provider} if forced_provider else None,
@@ -699,7 +726,7 @@ def analyse_pdf_pipeline(
     )
 
     if is_totalenergies_dual_invoice(provider_text):
-        return _mixed_energy_analysis(locator)
+        return _mixed_energy_analysis(locator, provider_text)
     bundle = extract_invoice_fields(profile, provider_text)
     candidates = {name: item.value for name, item in bundle.fields.items()}
     evidence = dict(bundle.fields)
