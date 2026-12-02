@@ -2,6 +2,7 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,30 @@ class TotalEnergiesTest(unittest.TestCase):
         for bad in (DETAIL.replace('5,22','5,21'), DETAIL.replace('5,22 €','5,22 € IMPORTE TOTAL ELECTRICIDAD + TASAS E IMPUESTOS 98,80 €'), DETAIL.replace('4,86 €','4,86 € Total tasas e impuestos 0,00 €')):
             self.assertNotIn('importe_servicios', _mixed_energy_analysis(None, COVER + '\n' + bad).candidates)
 
+    def test_detalle_en_segunda_pagina_y_fallo_de_ocr(self):
+        from document_text_service import TextExtraction
+        from source_analysis import analyse_pdf_pipeline
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'dual.pdf'
+            path.write_bytes(b'prueba de portada')
+            def analyze(text, detail_reader):
+                return analyse_pdf_pipeline(path, connection=None, community_code='ALBA', providers={},
+                    text_extractor=lambda *_: TextExtraction(text, 'pdf_text', (1,), {}, 0, False),
+                    provider_detail_extractor=detail_reader)
+            reader = Mock(return_value=DETAIL)
+            result = analyze(COVER, reader)
+            reader.assert_called_once_with(path, 2, 2)
+            self.assertEqual(('99.80','27.98'), tuple(result.candidates[k] for k in ('importe_electricidad','importe_servicios')))
+            self.assertEqual('2023-06-21', result.candidates['fecha_factura'])
+            fallback = analyze(COVER, Mock(side_effect=TimeoutError('OCR agotado')))
+            self.assertEqual('mixed_energy_supply', fallback.disposition)
+            self.assertEqual('28.59', fallback.candidates['importe_gas'])
+            self.assertNotIn('importe_electricidad', fallback.candidates)
+            already_read = Mock(side_effect=AssertionError('El detalle ya consta en el documento'))
+            self.assertEqual('27.98', analyze(COVER+'\n'+DETAIL, already_read).candidates['importe_servicios'])
+            already_read.assert_not_called()
+
     def test_revision_atomica_y_excel_sin_duplicar(self):
         import mixed_energy_review as review
         with tempfile.TemporaryDirectory() as folder:
@@ -75,11 +100,30 @@ class TotalEnergiesTest(unittest.TestCase):
                     resolve(bad)
                 self.assertEqual(0, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
                 self.assertEqual(1, len(document_review.list_open_issues(con, case.id_case)))
+                swapped = parts()
+                swapped['ELECTRICIDAD']['importe_total'], swapped['MANTENIMIENTO']['importe_total'] = '27,98', '99,80'
+                with self.assertRaises(review.ReviewConfirmationRequired):
+                    resolve(swapped)
+                # El fallo del tercer concepto revierte también las dos primeras filas y sus vínculos.
+                con.execute("""CREATE TEMP TRIGGER fail_third BEFORE INSERT ON facturas
+                    WHEN NEW.tipo_suministro='MANTENIMIENTO' BEGIN SELECT RAISE(FAIL,'prueba de escritura'); END""")
+                with self.assertRaises((ValueError, sqlite3.Error)):
+                    resolve(parts())
+                self.assertEqual(0, con.execute('SELECT COUNT(*) FROM archivos_procesados').fetchone()[0])
+                self.assertEqual(0, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+                con.execute('DROP TRIGGER fail_third')
                 resolve(parts())
                 resolve(parts())
                 ingest()
                 self.assertFalse(document_review.list_open_issues(con, case.id_case))
                 self.assertFalse(case_ingestion.list_pending_sources(con, case.id_case))
+                self.assertEqual(3, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+                # Una segunda digitalización puede tener otra huella y el mismo contenido.
+                pdf.write_bytes(b'otra digitalizacion del mismo documento')
+                ingest()
+                other, = document_review.list_open_issues(con, case.id_case)
+                with self.assertRaises(review.ReviewConfirmationRequired):
+                    review.resolve(con, case.id_case, other.id_issue, parts=parts())
                 self.assertEqual(3, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
             with patch.object(excel_generator, 'BASE_DIR', root):
                 result = excel_generator.regenerar_historico_revisado(db, cd, root)

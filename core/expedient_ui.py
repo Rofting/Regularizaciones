@@ -4349,7 +4349,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
         start, end = dates if len(dates) == 2 else ('', '')
         issued = data.get('fecha_factura_' + suffix) or data.get('fecha_factura')
         if issued and re.fullmatch(r'\d{4}-\d{2}-\d{2}', issued):
-            issued = '-'.join(reversed(issued.split('-'))).replace('-', '/')
+            issued = '/'.join(reversed(issued.split('-')))
         values = (('importe_total', data.get('importe_' + suffix), 86), ('fecha_inicio', start, 102),
                   ('fecha_fin', end, 102), ('num_factura', data.get('num_factura_' + suffix), 135),
                   ('fecha_factura', issued, 105))
@@ -4378,7 +4378,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
     status = label(panel, '')
     status.pack(anchor='w', padx=8, pady=2)
 
-    def save():
+    def save(justification=None):
         if app._procesando:
             return
         parts = {supply: {field: widget.get().strip() for field, widget in row.items()} for supply, row in fields.items()}
@@ -4390,7 +4390,14 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
                 mixed_energy_review.resolve(con, case_id, issue.id_issue, parts=parts,
                     total_documento=controls['total_documento_conjunto'].get().strip(),
                     subtotal_electricidad_servicios=controls['importe_electricidad_y_servicios'].get().strip(),
-                    subtotal_gas=controls['importe_gas'].get().strip())
+                    subtotal_gas=controls['importe_gas'].get().strip(), justification=justification)
+        except mixed_energy_review.ReviewConfirmationRequired as error:
+            from tkinter import simpledialog
+            note = simpledialog.askstring('Revisa la factura original',
+                str(error) + '\n\nSi has comprobado el original, indica el motivo para continuar.', parent=dialog)
+            if note and note.strip():
+                save(note.strip())
+            return
         except (ValueError, LookupError, RuntimeError, sqlite3.Error) as error:
             messagebox.showwarning('Revisa el desglose', str(error), parent=dialog)
             return

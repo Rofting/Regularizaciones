@@ -85,8 +85,36 @@ def _check_amounts(current, parts, total, electric_services, gas):
     return evidence
 
 
+class ReviewConfirmationRequired(ValueError):
+    """El documento necesita que el usuario compruebe y justifique la diferencia."""
+
+
+def _similar_documents(con, community, provider, parts):
+    rows = con.execute('''SELECT d.id_document, d.original_name, f.tipo_suministro, f.fecha_inicio,
+                                 f.fecha_fin, f.importe_total, f.num_factura, f.fecha_factura
+        FROM source_documents d JOIN regularization_cases c USING(id_case)
+        JOIN archivos_procesados a ON a.nombre_archivo IN ('source_document:' || d.id_document,
+          'source_document:' || d.id_document || ':GAS', 'source_document:' || d.id_document || ':MANTENIMIENTO')
+        JOIN facturas f ON f.id_factura=a.id_factura
+        WHERE c.id_comunidad=? AND f.proveedor=? COLLATE NOCASE AND d.eligibility_reason='mixed_energy_split'
+        ORDER BY d.id_document''', (community, provider))
+    matches = {}
+    for row in rows:
+        kind = row['tipo_suministro']
+        part = parts.get(kind)
+        if part is None or any(part[k] != row[k] for k in ('fecha_inicio','fecha_fin')):
+            continue
+        if _money(row['importe_total']) != _money(part['importe_total']):
+            continue
+        if any(part[k] and row[k] and str(part[k]).casefold() != str(row[k]).casefold()
+               for k in ('num_factura','fecha_factura')):
+            continue
+        matches.setdefault((row['id_document'], row['original_name']), set()).add(kind)
+    return [name for (_, name), kinds in matches.items() if kinds == set(KINDS)]
+
+
 def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', total_documento=None,
-            subtotal_electricidad_servicios=None, subtotal_gas=None):
+            subtotal_electricidad_servicios=None, subtotal_gas=None, justification=None):
     if set(parts) != set(KINDS) or not confirmed_by.strip():
         raise ValueError('Se necesitan los tres conceptos y la persona que los confirma.')
     parts = {kind: _part(parts[kind]) for kind in KINDS}
@@ -121,6 +149,16 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
         provider = str(current.get('proveedor') or '').strip()
         if not provider:
             raise ValueError('La factura conjunta necesita un proveedor identificado.')
+        warnings = []
+        for kind in ('ELECTRICIDAD', 'MANTENIMIENTO'):
+            suggested = current.get('importe_' + KINDS[kind])
+            if suggested and _money(suggested) != _money(parts[kind]['importe_total']):
+                warnings.append(f"{KINDS[kind].capitalize()}: la factura indica {suggested} € y has escrito {parts[kind]['importe_total']} €.")
+        similar = _similar_documents(con, row['id_comunidad'], provider, parts)
+        if similar:
+            warnings.append('Estos tres importes y periodos ya figuran en: ' + ', '.join(similar) + '. Comprueba que sea otra factura.')
+        if warnings and not str(justification or '').strip():
+            raise ReviewConfirmationRequired('\n'.join(warnings))
         period_id = expedient_service.link_case_to_period(con, case_id)
         ids = {}
         for kind, suffix in KINDS.items():
@@ -144,9 +182,12 @@ def resolve(con, case_id, issue_id, *, parts, confirmed_by='usuario_local', tota
                 if part[key]:
                     evidence[key + '_' + suffix] = part[key]
         evidence['proveedor'] = provider
+        reason = 'Desglose confirmado de luz, gas y servicios'
+        if warnings:
+            reason += '. ' + ' '.join(warnings) + ' Motivo: ' + justification.strip()
         con.execute('''INSERT INTO manual_corrections(id_issue,original_value,corrected_value,reason,resolved_by)
                        VALUES (?,?,?,?,?)''', (issue_id, json.dumps(current, sort_keys=True, ensure_ascii=False),
-                       audit_value, 'Desglose confirmado de luz, gas y servicios', confirmed_by.strip()))
+                       audit_value, reason, confirmed_by.strip()))
         con.execute("UPDATE extraction_candidates SET validation_status='rejected' WHERE id_document=? AND validation_status='candidate'", (doc,))
         document_review.record_candidates(con, doc, evidence, source='manual_mixed_energy', validation_status='validated')
         con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?", (issue_id,))
