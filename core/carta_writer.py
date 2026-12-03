@@ -445,8 +445,105 @@ def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> None:
                     alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
     _escribir_celda(row.cells[3], sign + _fmt_euros(abs(total_difference)), negrita=True,
                     tamaño=9, color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
+    _grafica_importes(doc, total_billed, total_actual)
+    _tarta_costes(doc, [(c["label"], float(c.get("importe_real") or 0)) for c in conceptos])
+
+
+def _grafica_importes(doc: Document, cobrado: float, coste: float) -> None:
+    """Compara los dos totales de esta vivienda, con escala común y origen en cero."""
+    if not _HAS_MPL:
+        return
+    from io import BytesIO
+    from matplotlib.figure import Figure
+
+    valores = (round(cobrado, 2), round(coste, 2))
+    etiquetas = ("Cobrado a cuenta", "Coste real")
+    figura = Figure(figsize=(6.3, 0.66), facecolor="white")
+    eje = figura.add_axes((0.26, 0.07, 0.53, 0.86))
+    inferior = min(0, *valores)
+    superior = max(0, *valores)
+    eje.set_xlim(inferior, superior if superior > inferior else 1)
+    eje.set_ylim(-0.5, 1.5)
+    eje.set_axis_off()
+    eje.barh([1, 0], valores, height=0.46, color=[C_BARRA_COB, C_BARRA_REAL])
+    eje.axvline(0, color=C_GRIS_ETQ, linewidth=0.7, clip_on=False)
+    for etiqueta, valor, altura in zip(etiquetas, valores, (0.715, 0.285)):
+        figura.text(0.01, altura, etiqueta, va="center", fontsize=9, color=C_DARK)
+        figura.text(0.99, altura, _fmt_euros(valor), ha="right", va="center",
+                    fontsize=9, fontweight="bold", color=C_DARK)
+    titulo = _parrafo(doc, "COBRADO Y COSTE DE SU VIVIENDA", tam=9, negrita=True,
+                      color=C_PRIMARIO, despues=1)
+    titulo.paragraph_format.keep_with_next = True
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, 3)
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    with BytesIO() as grafica:
+        figura.savefig(grafica, format="png", dpi=180)
+        grafica.seek(0)
+        imagen = p.add_run().add_picture(grafica, width=Cm(16))
+    imagen._inline.docPr.set("descr", f"Cobrado a cuenta {_fmt_euros(cobrado)}. Coste real {_fmt_euros(coste)}.")
+
+
+def _tarta_costes(doc: Document, conceptos: list[tuple[str, float]]) -> None:
+    """Representa los costes positivos y presenta aparte los abonos del periodo."""
+    if not _HAS_MPL:
+        return
+    from io import BytesIO
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+    from matplotlib.figure import Figure
+
+    centimos = [(nombre, round(importe * 100)) for nombre, importe in conceptos]
+    costes = [(nombre, valor) for nombre, valor in centimos if valor > 0]
+    abonos = sum(valor for _, valor in centimos if valor < 0)
+    if not costes:
+        texto = (f"Solo hay abonos por {_fmt_euros(abs(abonos) / 100)} en este periodo."
+                 if abonos else "Sin costes que distribuir en este periodo.")
+        _parrafo(doc, texto, tam=9, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=3)
+        return
+    if len(costes) > 4:
+        costes.sort(key=lambda item: item[1], reverse=True)
+        costes = costes[:3] + [("Otros costes", sum(valor for _, valor in costes[3:]))]
+    total = sum(valor for _, valor in costes)
+    colores = ("#24507A", "#087E80", "#8E5039", "#674D84")
+    titulo = "COSTES ANTES DE ABONOS" if abonos else "DISTRIBUCIÓN DEL COSTE REAL"
+    _parrafo(doc, titulo, tam=9, negrita=True, color=C_PRIMARIO, despues=1).paragraph_format.keep_with_next = True
+    tabla = doc.add_table(rows=1, cols=2)
+    tabla.autofit = False
+    _sin_borde_tabla(tabla)
+    for i, ancho in enumerate((2.7, 13.3)):
+        tabla.columns[i].width = Cm(ancho)
+        _set_ancho_col(tabla, i, ancho)
+    tabla.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+    dibujo, leyenda = tabla.rows[0].cells
+    leyenda.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+    figura = Figure(figsize=(1, 1), facecolor="white")
+    eje = figura.add_axes((0, 0, 1, 1))
+    valores = [valor for _, valor in costes]
+    numeros = [str(i) if valor / total >= 0.1 else "" for i, valor in enumerate(valores, 1)]
+    eje.pie(valores, labels=numeros, colors=colores[:len(costes)], startangle=90,
+            counterclock=False, labeldistance=0.56, textprops={"fontsize": 9, "color": "white"},
+            wedgeprops={"edgecolor": "white", "linewidth": 0.8})
+    p = dibujo.paragraphs[0]
+    _quitar_margen_parrafo(p, 0)
+    with BytesIO() as grafica:
+        figura.savefig(grafica, format="png", dpi=200)
+        grafica.seek(0)
+        imagen = p.add_run().add_picture(grafica, width=Cm(2.35))
+    lineas = []
+    for i, (nombre, valor) in enumerate(costes):
+        porcentaje = f"{100 * valor / total:.1f}".removesuffix(".0").replace(".", ",")
+        linea = f"{i + 1}. {nombre}   {_fmt_euros(valor / 100)}   ({porcentaje} %)"
+        lineas.append(linea)
+        p = leyenda.paragraphs[0] if i == 0 else leyenda.add_paragraph()
+        _quitar_margen_parrafo(p, 2)
+        run = p.add_run(linea)
+        run.font.name = FUENTE_CARTA
+        run.font.size = Pt(9)
+        run.font.color.rgb = _rgb(C_DARK)
+    imagen._inline.docPr.set("descr", titulo + ". " + ". ".join(lineas))
+    if abonos:
+        _parrafo(doc, f"Abonos incluidos en el saldo: {_fmt_euros(abonos / 100)}.",
+                 tam=9, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=3)
 
 
 def _limpiar_identidad_plantilla(doc: Document, identity: dict) -> None:
@@ -1102,6 +1199,17 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
                        dif_calef = calef.get("diferencia", 0.0) if calef else 0.0,
                        dif_acs   = acs.get("diferencia", 0.0) if acs else 0.0,
                        total_general = total_general)
+        if total.get("cobrado") is not None and total.get("real") is not None:
+            cobrado = total["cobrado"] + sum(cf["cobrado"] for cf in cuota_fija.values())
+            coste = total["real"] + sum(cf["real"] for cf in cuota_fija.values())
+            _grafica_importes(doc, cobrado, coste)
+            partidas = [(nombre, float(datos_servicio.get("importe_real") or 0))
+                        for nombre, datos_servicio in (("Calefacción", calef), ("ACS", acs)) if datos_servicio]
+            partidas.append(("Cuota fija", sum(cf["real"] for cf in cuota_fija.values())))
+            resto = round(coste - sum(importe for _, importe in partidas), 2)
+            if resto:
+                partidas.append(("Otros conceptos", resto))
+            _tarta_costes(doc, partidas)
 
     # 6. COMPARATIVA DE CONSUMO (franjas de vecinos + histórico propio)
     grafica = datos.get("consumo_grafica") or {}

@@ -411,7 +411,7 @@ def _letter_input_hash(
     ]
     payload = json.dumps(
         {
-            "letter_layout_version": 2,
+            "letter_layout_version": 3,
             "excel_input": export["input_sha256"],
             "profile_sha256": export["profile_sha256"],
             "selected_concepts": list(active_keys),
