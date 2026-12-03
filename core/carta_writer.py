@@ -478,28 +478,28 @@ def _limpiar_identidad_plantilla(doc: Document, identity: dict) -> None:
         run.font.color.rgb = _rgb(C_GRIS_ETQ)
 
 
-def _caja_resultado(doc: Document, diferencia_total: float) -> None:
+def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> None:
     """
     Caja de RESULTADO al principio: lo primero que ve el cliente.
     Explica en una frase qué significa el número.
     """
     if diferencia_total > 0.005:
         fondo, color_v = C_FONDO_PAGAR, C_ROJO
-        titulo  = "RESULTADO: IMPORTE A PAGAR"
-        importe = f"+ {_fmt_euros(abs(diferencia_total))}"
+        titulo = "Importe a pagar"
+        importe = _fmt_euros(abs(diferencia_total))
         explica = ("El importe que le corresponde por los gastos reales de la comunidad "
                    "ha sido superior a lo cobrado a cuenta durante el año. "
                    "La diferencia se cargará en su próximo recibo de comunidad.")
     elif diferencia_total < -0.005:
         fondo, color_v = C_FONDO_DEVOLVER, C_VERDE
-        titulo  = "RESULTADO: IMPORTE A SU FAVOR"
-        importe = f"− {_fmt_euros(abs(diferencia_total))}"
+        titulo = "Importe a su favor"
+        importe = _fmt_euros(abs(diferencia_total))
         explica = ("El importe que le corresponde por los gastos reales de la comunidad "
                    "ha sido inferior a lo cobrado a cuenta durante el año. "
                    "La diferencia se abonará en su próximo recibo de comunidad.")
     else:
         fondo, color_v = C_FONDO_CERO, C_PRIMARIO
-        titulo  = "RESULTADO: SIN DIFERENCIA"
+        titulo = "Sin diferencia"
         importe = _fmt_euros(0)
         explica = ("El importe que le corresponde por los gastos reales de la comunidad "
                    "coincide con lo cobrado a cuenta durante el año. No hay regularización.")
@@ -511,19 +511,19 @@ def _caja_resultado(doc: Document, diferencia_total: float) -> None:
 
     c_tit = tabla.rows[0].cells[0]
     _set_color_celda(c_tit, fondo)
-    _escribir_celda(c_tit, titulo, negrita=True, tamaño=11,
+    _escribir_celda(c_tit, f"Vivienda {vivienda}\n{titulo}", negrita=True, tamaño=12,
                     color_hex=C_DARK, despues=0)
 
     c_imp = tabla.rows[0].cells[1]
     _set_color_celda(c_imp, fondo)
-    _escribir_celda(c_imp, importe, negrita=True, tamaño=14,
+    _escribir_celda(c_imp, importe, negrita=True, tamaño=18,
                     color_hex=color_v,
                     alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
 
     c_exp = tabla.rows[1].cells[0].merge(tabla.rows[1].cells[1])
     _set_color_celda(c_exp, fondo)
-    _escribir_celda(c_exp, explica, negrita=False, tamaño=8,
-                    color_hex=C_GRIS_ETQ, despues=1)
+    _escribir_celda(c_exp, explica, negrita=False, tamaño=10,
+                    color_hex=C_DARK, despues=2)
 
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, 3)
@@ -1065,7 +1065,7 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     )
 
     # 2. RESULTADO DESTACADO (lo más importante, primero)
-    _caja_resultado(doc, total_general)
+    _caja_resultado(doc, total_general, vecino["vivienda"])
 
     # 3. FICHA DEL PROPIETARIO
     _bloque_info(doc,
