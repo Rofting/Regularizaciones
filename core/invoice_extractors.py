@@ -377,6 +377,22 @@ def invoice_header_numbers(text: str) -> tuple[str, ...]:
     return tuple(numbers.values())
 
 
+def batched_invoice_numbers(text: str) -> tuple[str, ...]:
+    """Distingue facturas independientes de los dos conceptos de una portada conjunta."""
+    numbers = invoice_header_numbers(text)
+    if not numbers:
+        return ()
+    from document_classifier import is_totalenergies_dual_invoice
+    if not is_totalenergies_dual_invoice(text):
+        return numbers if len(numbers) > 1 else ()
+    declared = re.findall(r'(?im)^\s*factura\s+(?:electricidad(?:\s+y\s+servicios)?|gas(?:\s+natural)?)'
+                          r'\s+n[úu]?(?:mero|[º°.o?])?\s*[:.]?\s*([\w./-]+)', text)
+    declared = {value.casefold() for value in declared if any(c.isdigit() for c in value)}
+    if declared and any(number.casefold() not in declared for number in numbers):
+        return numbers
+    return numbers if len(numbers) > 2 else ()
+
+
 def _extract_invoice_date(text: str, family: str, fields: dict[str, FieldEvidence]) -> None:
     for pattern, confidence in _INVOICE_DATE_PATTERNS:
         for match in re.finditer(pattern, text, _FLAGS):
@@ -676,11 +692,33 @@ _CONSUMPTION = re.compile(r'\b(?:consumo|volumen|energia (?:activa|consumida|fac
 _CURRENT_PERIOD = re.compile(r'\b(?:periodo|facturad[oa]|este mes|actual)\b')
 
 
+def _meter_volume_rows(text):
+    """Volumen de una tabla cuando ambas lecturas confirman la diferencia impresa."""
+    lines = text.splitlines()
+    row = re.compile(r'^\s*' + _QUANTITY + r'\s*m(?:3|³|\*)\s*$', re.I)
+    results = []
+    for index in range(len(lines) - 2):
+        headings = [_strip_accents(line).lower().strip(' :\t') for line in lines[index:index+3]]
+        if headings != ['lectura actual', 'lectura anterior', 'consumo']:
+            continue
+        start = index + 3
+        if start < len(lines) and lines[start].strip().lower().startswith('lectura facilitad'):
+            start += 1
+        data = lines[start:start+3]
+        numbers = [row.fullmatch(line) for line in data]
+        if len(data) != 3 or not all(numbers) or not re.search(r'm[3³]\s*$', data[-1], re.I):
+            continue
+        current, previous, used = (Decimal(_quantity(hit.group('value'))) for hit in numbers)
+        if current >= previous and current - previous == used:
+            results.append((2, _quantity(numbers[-1].group('value')), '\n'.join(lines[index:start+3])))
+    return results
+
+
 def period_consumption(text: str, field_name: str):
     """Clasifica cantidades por unidad, concepto y periodo sin escoger un gráfico."""
     unit = {'consumo_kwh': r'kwh', 'consumo_m3': r'm(?:3|³)'}[field_name]
     pattern = re.compile(rf'(?<![\d.,]){_QUANTITY}\s*{unit}(?![\w³])')
-    candidates = []
+    candidates = _meter_volume_rows(text) if field_name == 'consumo_m3' else []
     excluded = False
     previous = ''
     history_section = False

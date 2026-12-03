@@ -273,6 +273,8 @@ def _line_parts(recognition, width, height):
 
 def inspect_invoice_regions(image, recognition, page, reread):
     """Contrasta hasta tres cifras dudosas sobre el mismo render usado para localizarlas."""
+    if recognition is None or getattr(recognition, 'boxes', None) is None:
+        return []
     width, height = image.size
     parts = _line_parts(recognition, width, height)
     regions = []

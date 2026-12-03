@@ -19,7 +19,7 @@ from document_classifier import (DocumentClassification, classify_document,
                                  MIXED_ENERGY_MESSAGE, is_totalenergies_dual_invoice)
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, extract_page_result, get_document_text
-from invoice_extractors import FieldEvidence, invoice_header_numbers, invoice_supply_conflict, period_consumption
+from invoice_extractors import FieldEvidence, batched_invoice_numbers, invoice_supply_conflict, period_consumption
 from invoice_extractors import (extract_invoice_fields, extract_totalenergies_gas_m3, extract_totalenergies_joint_amounts,
                               extract_totalenergies_period_kwh, extract_totalenergies_split_amounts)
 from provider_registry import (
@@ -663,8 +663,8 @@ def _mixed_scan_evidence(analysis, regions):
 
 
 def _multiple_invoice_analysis(text, locator):
-    numbers = invoice_header_numbers(text)
-    if len(numbers) < 2:
+    numbers = batched_invoice_numbers(text)
+    if not numbers:
         return None
     message = 'Hay varias facturas en el PDF (' + ', '.join(numbers[:6]) + '). Sepáralas y vuelve a escanearlas.'
     return replace(SourceAnalysis.unknown(message, locator=locator), disposition='multiple_invoices')
@@ -728,7 +728,7 @@ def analyse_pdf_pipeline(
     if informational is not None:
         return replace(informational, provider_key=match.provider_key) if match else informational
 
-    if classification.kind in {'invoice', 'credit_note'} and not is_totalenergies_dual_invoice(extraction.text):
+    if classification.kind in {'invoice', 'credit_note'} or is_totalenergies_dual_invoice(extraction.text):
         multiple = _multiple_invoice_analysis(extraction.text, locator)
         if multiple:
             return multiple

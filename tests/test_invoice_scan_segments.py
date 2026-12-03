@@ -45,3 +45,13 @@ class ScanSegmentsTest(unittest.TestCase):
         page = 'Consumo P1\n0 kWh\nConsumo P4\n2.600 kWh\nConsumo total\n5.804 kWh\nConsumo último año 71.612 kWh'
         self.assertEqual(invoice.period_consumption(page, 'consumo_kwh')[:2], ('found', '5804'))
         self.assertEqual(invoice.period_consumption('Consumo P4\n2.600 kWh', 'consumo_kwh')[0], 'excluded')
+
+    def test_meter_volume_must_equal_the_printed_difference(self):
+        rows = 'Lectura Actual:\nLectura Anterior:\nConsumo:\nLectura Facilitada\n2.453,00 m*\n2.412,00 m*\n41,00 m3'
+        self.assertEqual(invoice.period_consumption(rows, 'consumo_m3')[:2], ('found', '41'))
+        self.assertIsNone(invoice.period_consumption(rows.replace('2.453','2.500'),'consumo_m3')[1])
+
+    def test_dual_cover_does_not_hide_an_attached_invoice(self):
+        dual = 'TotalEnergies\nTu factura de energía y servicios\nFactura electricidad y servicios nº XX123\nFactura gas natural nº XX124\n'
+        self.assertFalse(invoice.batched_invoice_numbers(dual + 'Número de factura: XX123\nNúmero de factura: XX124'))
+        self.assertEqual(invoice.batched_invoice_numbers(dual + 'Número de factura: EN20260043'), ('EN20260043',))

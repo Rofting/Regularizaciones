@@ -1455,17 +1455,17 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
                 "requiere_ocr": True}
 
     from document_classifier import MIXED_ENERGY_MESSAGE, classify_document, is_totalenergies_dual_invoice
-    if is_totalenergies_dual_invoice(texto) and classify_document(texto, nombre).kind not in {
-        'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'
-    }:
+    from invoice_extractors import batched_invoice_numbers, period_consumption
+    kind = classify_document(texto, nombre).kind
+    dual = is_totalenergies_dual_invoice(texto)
+    if kind in {'invoice', 'credit_note'} or dual:
+        numbers = batched_invoice_numbers(texto)
+        if numbers:
+            return {'ok': False, 'motivo': 'VARIAS_FACTURAS', 'detalle': 'Separa los documentos: ' + ', '.join(numbers[:6]),
+                    'nombre_archivo': nombre, 'hash_md5': hash_md5}
+    if dual and kind not in {'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'}:
         return {'ok': False, 'motivo': 'FACTURA_VARIOS_SUMINISTROS',
                 'detalle': MIXED_ENERGY_MESSAGE, 'fragment': texto, 'nombre_archivo': nombre, 'hash_md5': hash_md5}
-
-    from invoice_extractors import invoice_header_numbers, period_consumption
-    kind = classify_document(texto, nombre).kind
-    if kind in {'invoice', 'credit_note'} and len(numbers := invoice_header_numbers(texto)) > 1:
-        return {'ok': False, 'motivo': 'VARIAS_FACTURAS', 'detalle': 'Separa los documentos: ' + ', '.join(numbers[:6]),
-                'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     # 2. Cargar proveedores e identificar proveedor
     proveedores = proveedores if proveedores is not None else cargar_proveedores(ruta_proveedores)
