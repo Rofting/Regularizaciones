@@ -58,6 +58,15 @@ class ConsumptionChartsTest(unittest.TestCase):
             self.assertEqual(target, result)
             self.assertGreater(target.stat().st_size, 1000)
 
+    def test_history_panel_requires_two_valid_exercises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "historico.png"
+            args = dict(owner_consumption=30, neighbor_consumptions=[10, 30],
+                        current_label="2026", panel="history")
+            self.assertIsNone(render_consumption_charts(path, history=[("2025", None)], **args))
+            self.assertFalse(path.exists())
+            self.assertEqual(path, render_consumption_charts(path, history=[("2025", 20)], **args))
+
     def test_renders_two_panel_png(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "consumo.png"

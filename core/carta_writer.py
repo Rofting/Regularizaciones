@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional
 
 try:
-    from consumption_charts import household_bands, render_consumption_charts
+    from consumption_charts import BAND_COLORS, household_bands, render_consumption_charts
 except ImportError:
     render_consumption_charts = None
 
@@ -369,8 +369,7 @@ def _parrafo(doc, texto: str, tam: float = 9, color: str = C_DARK,
 # BLOQUES DE DISEÑO
 # ---------------------------------------------------------------------------
 
-def _bloque_cabecera(doc: Document, nombre_comunidad: str,
-                     nombre_periodo: str, oficina: str = "Administración de fincas") -> None:
+def _bloque_cabecera(doc: Document, nombre_comunidad: str, nombre_periodo: str) -> None:
     """Cabecera índigo: título + comunidad + periodo."""
     tabla = doc.add_table(rows=2, cols=1)
     _sin_borde_tabla(tabla)
@@ -385,7 +384,7 @@ def _bloque_cabecera(doc: Document, nombre_comunidad: str,
     c2 = tabla.rows[1].cells[0]
     _set_color_celda(c2, C_PRIMARIO_MED)
     _escribir_celda(c2,
-                    f"{nombre_comunidad.upper()}   ·   PERIODO {nombre_periodo}   ·   {oficina}",
+                    f"{nombre_comunidad.upper()}   ·   PERIODO {nombre_periodo}",
                     negrita=False, tamaño=8, color_hex=C_TEXTO_HEADER,
                     alineacion=WD_ALIGN_PARAGRAPH.CENTER, despues=1)
 
@@ -521,22 +520,17 @@ def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> No
         fondo, color_v = C_FONDO_PAGAR, C_ROJO
         titulo = "Importe a pagar"
         importe = _fmt_euros(abs(diferencia_total))
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "ha sido superior a lo cobrado a cuenta durante el año. "
-                   "La diferencia se cargará en su próximo recibo de comunidad.")
+        explica = "Se cargará en su próximo recibo de comunidad."
     elif diferencia_total < -0.005:
         fondo, color_v = C_FONDO_DEVOLVER, C_VERDE
         titulo = "Importe a su favor"
         importe = _fmt_euros(abs(diferencia_total))
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "ha sido inferior a lo cobrado a cuenta durante el año. "
-                   "La diferencia se abonará en su próximo recibo de comunidad.")
+        explica = "Se abonará en su próximo recibo de comunidad."
     else:
         fondo, color_v = C_FONDO_CERO, C_PRIMARIO
         titulo = "Sin diferencia"
         importe = _fmt_euros(0)
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "coincide con lo cobrado a cuenta durante el año. No hay regularización.")
+        explica = "Lo cobrado coincide con el coste real."
 
     tabla = doc.add_table(rows=2, cols=2)
     _sin_borde_tabla(tabla)
@@ -550,7 +544,7 @@ def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> No
 
     c_imp = tabla.rows[0].cells[1]
     _set_color_celda(c_imp, fondo)
-    _escribir_celda(c_imp, importe, negrita=True, tamaño=18,
+    _escribir_celda(c_imp, importe, negrita=True, tamaño=24,
                     color_hex=color_v,
                     alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
 
@@ -563,10 +557,8 @@ def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> No
     _quitar_margen_parrafo(p, 3)
 
 
-def _bloque_info(doc: Document, fecha_str: str, vivienda: str,
-                 propietario: str, participacion_registral,
-                 coeficiente_aplicado, periodo: str,
-                 fecha_ini: str, fecha_fin: str, n_vecinos: int) -> None:
+def _bloque_info(doc: Document, fecha_str: str, propietario: str, participacion_registral,
+                 coeficiente_aplicado, fecha_ini: str, fecha_fin: str) -> None:
     """Ficha del propietario en dos columnas de etiqueta|valor."""
     registral_txt = (
         f"{participacion_registral:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
@@ -578,7 +570,6 @@ def _bloque_info(doc: Document, fecha_str: str, vivienda: str,
     )
     pares = [
         ("Propietario/a", propietario,             "Fecha",   fecha_str),
-        ("Vivienda",      vivienda,                "Periodo", periodo),
         ("Participación registral", registral_txt, "Coeficiente aplicado", aplicado_txt),
         ("Desde", _fmt_fecha_es(fecha_ini), "Hasta", _fmt_fecha_es(fecha_fin)),
     ]
@@ -907,6 +898,68 @@ def _insertar_imagen(doc: Document, ruta_png: str, ancho_cm: float = 16.0):
     return False
 
 
+def _panel_consumo(doc: Document, item: dict, *, compact: bool) -> None:
+    """Una cifra de consumo y una leyenda seleccionable junto al sector marcado."""
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+
+    unit = item.get("unit", "m³")
+    service = item.get("title") or ("Agua caliente sanitaria" if unit == "m³" else "Calefacción")
+    owner = item.get("owner_consumption")
+    neighbors = item.get("neighbor_consumptions", [])
+    comparison = household_bands(owner, neighbors)
+    heading = _parrafo(doc, service, tam=11, negrita=True, color=C_PRIMARIO, despues=2)
+    heading.paragraph_format.keep_with_next = True
+    value = _fmt_consumo(comparison.owner, unit) if comparison.owner is not None else "Sin lectura propia"
+    run = heading.add_run("   ·   " + value)
+    run.bold = True
+    run.font.name = FUENTE_CARTA
+    run.font.size = Pt(15)
+    run.font.color.rgb = _rgb(C_PRIMARIO)
+
+    args = dict(owner_consumption=owner, neighbor_consumptions=neighbors, comparison=comparison,
+                history=item.get("history", []), unit=unit, current_label=item.get("current_label"))
+    with tempfile.TemporaryDirectory() as folder:
+        rows = comparison.legend_rows(unit)
+        if rows:
+            table = doc.add_table(rows=len(rows), cols=6)
+            table.autofit = False
+            _sin_borde_tabla(table)
+            for i, width in enumerate((3.9, 0.26, 2.2, 2.0, 3.98, 3.66)):
+                table.columns[i].width = Cm(width)
+                _set_ancho_col(table, i, width)
+            drawing = table.cell(0, 0).merge(table.cell(len(rows) - 1, 0))
+            drawing.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            png = render_consumption_charts(Path(folder) / "franjas.png", panel="pie", **args)
+            if png:
+                p = drawing.paragraphs[0]
+                _quitar_margen_parrafo(p, 0)
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                image = p.add_run().add_picture(str(png), width=Cm(2.35 if compact else 3.3))
+                image._inline.docPr.set("descr", f"{service}. {comparison.owner_label(unit)}. {comparison.legend(unit)}")
+            for i, (name, percentage, interval) in enumerate(rows):
+                row = table.rows[i]
+                selected = i == comparison.owner_index
+                row.height = Cm(0.86 if compact else 1.20)
+                row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+                cells = row.cells
+                _set_color_celda(cells[1], BAND_COLORS[i])
+                for cell, text in zip(cells[2:], (name, percentage, interval, "Su vivienda" if selected else "")):
+                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                    if selected:
+                        _set_color_celda(cell, C_PRIMARIO_SUAVE)
+                    _escribir_celda(cell, text, negrita=selected, tamaño=10 if compact else 11,
+                                    color_hex=C_PRIMARIO if selected else C_DARK, despues=2)
+            total = sum(comparison.counts)
+            count = "1 vivienda" if total == 1 else f"{total} viviendas"
+            note = f"{count} con lectura  ·  Media: {_fmt_consumo(comparison.average, unit)}"
+        else:
+            note = "Sin lecturas comparables en este periodo."
+        _parrafo(doc, note, tam=8.5, color=C_GRIS_ETQ, despues=3)
+        history = render_consumption_charts(Path(folder) / "historico.png", panel="history", **args)
+        if history:
+            _insertar_imagen(doc, history, 15.0)
+
+
 def _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real):
     """Tabla resumen si matplotlib no está disponible."""
     tabla = doc.add_table(rows=3, cols=4)
@@ -1093,10 +1146,7 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     fecha_str = f"{city}, {fecha_text}" if city else fecha_text
 
     # 1. CABECERA
-    _bloque_cabecera(
-        doc, nombre_comunidad, nombre_periodo,
-        identity.get("office_name", "Administración de fincas"),
-    )
+    _bloque_cabecera(doc, nombre_comunidad, nombre_periodo)
 
     # 2. RESULTADO DESTACADO (lo más importante, primero)
     _caja_resultado(doc, total_general, vecino["vivienda"])
@@ -1104,24 +1154,14 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     # 3. FICHA DEL PROPIETARIO
     _bloque_info(doc,
                  fecha_str   = fecha_str,
-                 vivienda    = vecino["vivienda"],
                  propietario = vecino["nombre"],
                  participacion_registral = vecino.get("participacion_registral", vecino.get("coeficiente")),
                  coeficiente_aplicado = vecino.get("coeficiente_aplicado"),
-                 periodo     = nombre_periodo,
                  fecha_ini   = periodo.get("fecha_inicio") or "",
-                 fecha_fin   = periodo.get("fecha_fin") or "",
-                 n_vecinos   = medias.get("n_vecinos", 0))
+                 fecha_fin   = periodo.get("fecha_fin") or "")
 
-    # 4. INTRO BREVE (una línea)
-    intro = (
-        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
-        f"del periodo {nombre_periodo} con los conceptos detallados a continuación."
-        if conceptos_activos else
-        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
-        f"de Calefacción y ACS del periodo {nombre_periodo} según las lecturas de su contador individual."
-    )
-    _parrafo(doc, intro, tam=8.5, despues=6)
+    _parrafo(doc, "Regularización según el acuerdo de la última Junta General.",
+             tam=8.5, color=C_GRIS_ETQ, despues=5)
 
     # 5. DETALLE COMBINADO (una sola tabla: calefacción + ACS)
     if conceptos_activos:
@@ -1145,24 +1185,8 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     grafica = datos.get("consumo_grafica") or {}
     series = list(grafica.get("series", [grafica] if grafica else []))
     if series and render_consumption_charts:
-        _parrafo(doc, "COMPARATIVA DE CONSUMO", tam=9, negrita=True, color=C_PRIMARIO, despues=2)
         for item in series:
-            unit = item.get("unit", "m³")
-            service = item.get("title") or ("Agua caliente sanitaria" if unit == "m³" else "Calefacción")
-            owner = item.get("owner_consumption")
-            neighbors = item.get("neighbor_consumptions", [])
-            comparison = household_bands(owner, neighbors)
-            heading = f"{service} · {comparison.owner_label(unit)}"
-            _parrafo(doc, heading, tam=9, negrita=True, color=C_PRIMARIO, despues=1).paragraph_format.keep_with_next = True
-            _parrafo(doc, comparison.legend(unit), tam=8, despues=1).paragraph_format.keep_with_next = True
-            with tempfile.TemporaryDirectory() as chart_directory:
-                png = render_consumption_charts(
-                    Path(chart_directory) / "consumo.png", owner_consumption=owner,
-                    neighbor_consumptions=neighbors, history=item.get("history", []),
-                    unit=unit, current_label=item.get("current_label"), comparison=comparison,
-                )
-                if png:
-                    _insertar_imagen(doc, png, 16.2 if len(series) == 1 else 15.0)
+            _panel_consumo(doc, item, compact=len(series) > 1)
     elif not conceptos_activos:
         png = _grafica_unica(calef, acs, medias)
         if png:
@@ -1174,8 +1198,7 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
 
     # 7. CIERRE Y FIRMA (compacto)
     _parrafo(doc,
-             "Puede verificar los datos con sus recibos y comunicarnos cualquier discrepancia "
-             "en un plazo de 30 días. Quedamos a su disposición. Reciba un cordial saludo.",
+             "Revise sus recibos y comuníquenos cualquier discrepancia en un plazo de 30 días.",
              tam=8.5, despues=4)
     _parrafo(doc, identity.get("signature", "La Administración"),
              tam=8.5, negrita=True, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)

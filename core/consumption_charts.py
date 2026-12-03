@@ -83,7 +83,7 @@ def _fmt_edge(value: float) -> str:
 
 
 BAND_LABELS = ("Bajo", "Medio", "Alto")
-_BAND_COLORS = ("#087E80", "#BA8A36", "#24507A")
+BAND_COLORS = ("#087E80", "#BA8A36", "#24507A")
 
 
 @dataclass(frozen=True)
@@ -101,16 +101,18 @@ class HouseholdBands:
             return f"Su consumo: {_fmt(self.owner)} {unit} · Sin referencia comunitaria"
         return f"Su vivienda: {BAND_LABELS[self.owner_index]} ({_fmt(self.owner)} {unit})"
 
-    def legend(self, unit: str) -> str:
+    def legend_rows(self, unit: str) -> list[tuple[str, str, str]]:
         total = sum(self.counts)
         if not total:
-            return "Sin lecturas comparables en este periodo."
+            return []
         low, high = (f"{v:.12g}".replace(".", ",") for v in self.limits)
         ranges = (f"< {low}", f"{low} a < {high}", f"≥ {high}")
-        return "   ·   ".join(
-            f"{label}: {_fmt(100 * count / total)} % ({interval} {unit})"
-            for label, count, interval in zip(BAND_LABELS, self.counts, ranges)
-        )
+        return [(label, f"{_fmt(100 * count / total)} %", f"{interval} {unit}")
+                for label, count, interval in zip(BAND_LABELS, self.counts, ranges)]
+
+    def legend(self, unit: str) -> str:
+        return "   ·   ".join(f"{name}: {percentage} ({interval})"
+                             for name, percentage, interval in self.legend_rows(unit)) or "Sin lecturas comparables en este periodo."
 
 
 def household_bands(owner: float | None, neighbors: Sequence[float], *, step: float | None = None) -> HouseholdBands:
@@ -143,6 +145,7 @@ def render_consumption_charts(
     title: str | None = None,
     comparison: HouseholdBands | None = None,
     current_label: str | None = None,
+    panel: str = "both",
 ) -> Path | None:
     """Genera una imagen de dos paneles: vecinos por franjas e histórico propio.
 
@@ -160,43 +163,6 @@ def render_consumption_charts(
     has_owner = comparison.owner is not None
     owner_value = comparison.owner if has_owner else 0.0
     average = comparison.average
-    fig, axes = plt.subplots(1, 2, figsize=(7.2, 1.95), dpi=180,
-                             gridspec_kw={"width_ratios": (1.3, 1)})
-    fig.patch.set_facecolor("#FFFFFF")
-    if title:
-        fig.suptitle(title, x=0.01, ha="left", fontsize=9, color=_TITLE, fontweight="bold")
-
-    ax = axes[0]
-    total = sum(comparison.counts)
-    if total:
-        nonempty = [i for i, count in enumerate(comparison.counts) if count]
-        wedges, _ = ax.pie(
-            [comparison.counts[i] for i in nonempty], colors=[_BAND_COLORS[i] for i in nonempty],
-            explode=[0.06 if i == comparison.owner_index else 0 for i in nonempty],
-            startangle=90, counterclock=False,
-            wedgeprops={"edgecolor": "white", "linewidth": 1.0},
-        )
-        for i, wedge in zip(nonempty, wedges):
-            if i == comparison.owner_index:
-                wedge.set_edgecolor(_TITLE)
-                wedge.set_linewidth(2.2)
-        from matplotlib.patches import Patch
-        handles = [Patch(facecolor=color) for color in _BAND_COLORS]
-        labels = [label + ("  ◀ Su vivienda" if i == comparison.owner_index else "")
-                  for i, label in enumerate(BAND_LABELS)]
-        legend = ax.legend(handles, labels, loc="center left", bbox_to_anchor=(0.61, 0.50),
-                           frameon=False, handlelength=0.9, fontsize=8, labelspacing=0.7)
-        if comparison.owner_index is not None:
-            legend.get_texts()[comparison.owner_index].set_weight("bold")
-        ax.set_xlim(-1.15, 2.45)
-        caption = f"{total} vivienda{'s' if total != 1 else ''} con lectura"
-    else:
-        ax.text(0.5, 0.5, "Sin datos comparables", ha="center", va="center", transform=ax.transAxes)
-        caption = "Sin viviendas con lectura"
-    ax.set_axis_off()
-    ax.set_title(f"Viviendas por franja de consumo\n{caption}", fontsize=8, color=_TITLE, loc="left")
-
-    ax = axes[1]
     series = [(str(label), float(value)) for label, value in history
               if value is not None and math.isfinite(value) and value >= 0]
     highlight = None
@@ -206,34 +172,81 @@ def render_consumption_charts(
     series = series[-5:]
     if highlight is not None:
         highlight = len(series) - 1
-    if series:
-        labels = [label for label, _ in series]
-        values = [value for _, value in series]
-        colors = [_PRIMARY if index == highlight else _HISTORY for index in range(len(series))]
-        bars = ax.bar(range(len(labels)), values, color=colors, width=0.6)
-        ax.set_xticks(range(len(labels)), labels, fontsize=6.2)
-        top = max(values + ([average] if average else [])) or 1
-        ax.set_ylim(0, top * 1.22)
-        for bar, value in zip(bars, values):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + top * 0.02, _fmt(value),
-                    ha="center", va="bottom", fontsize=6, color=_MUTED)
-        if average is not None and highlight is not None:
-            ax.axhline(average, color=_AVERAGE, linewidth=0.8, linestyle=(0, (4, 3)))
-            ax.text(len(labels) - 0.5, average, " media\n comunidad", fontsize=5.5, color=_AVERAGE,
-                    va="center", ha="left", clip_on=False)
+    if panel not in ("both", "pie", "history"):
+        raise ValueError(f"Panel de consumo desconocido: {panel}")
+    total = sum(comparison.counts)
+    if (panel == "history" and len(series) < 2) or (panel == "pie" and not total):
+        return None
+    if panel == "both":
+        fig, (pie_axis, history_axis) = plt.subplots(1, 2, figsize=(7.2, 1.95), dpi=180,
+                                                    gridspec_kw={"width_ratios": (1.3, 1)})
+    elif panel == "pie":
+        fig, pie_axis = plt.subplots(figsize=(1.8, 1.8), dpi=180)
+        history_axis = None
     else:
-        ax.text(0.5, 0.5, "Sin histórico disponible", ha="center", va="center",
-                transform=ax.transAxes, fontsize=7.5, color=_FAINT)
-        ax.set_xticks([])
-    ax.set_title("Su consumo por ejercicio\n ", fontsize=7.5, loc="left", color=_TITLE, pad=6,
-                 fontweight="bold", linespacing=1.5)
-    ax.set_ylabel(unit, fontsize=6.5, color=_MUTED)
-    ax.grid(axis="y", color=_GRID, linewidth=0.7)
-    ax.set_axisbelow(True)
-    ax.spines[:].set_visible(False)
-    ax.tick_params(axis="y", labelsize=6, colors=_FAINT)
-    ax.tick_params(axis="x", length=0)
-    fig.tight_layout(pad=0.6, w_pad=2.0)
+        fig, history_axis = plt.subplots(figsize=(6.1, 1.35), dpi=180)
+        pie_axis = None
+    fig.patch.set_facecolor("#FFFFFF")
+    if title:
+        fig.suptitle(title, x=0.01, ha="left", fontsize=9, color=_TITLE, fontweight="bold")
+    if pie_axis is not None:
+        ax = pie_axis
+        if total:
+            nonempty = [i for i, count in enumerate(comparison.counts) if count]
+            wedges, _ = ax.pie(
+                [comparison.counts[i] for i in nonempty], colors=[BAND_COLORS[i] for i in nonempty],
+                explode=[0.06 if i == comparison.owner_index else 0 for i in nonempty],
+                startangle=90, counterclock=False,
+                wedgeprops={"edgecolor": "white", "linewidth": 1.0},
+            )
+            for i, wedge in zip(nonempty, wedges):
+                if i == comparison.owner_index:
+                    wedge.set_edgecolor(_TITLE)
+                    wedge.set_linewidth(2.3)
+            if panel == "both":
+                from matplotlib.patches import Patch
+                handles = [Patch(facecolor=color) for color in BAND_COLORS]
+                labels = [label + ("  ◀ Su vivienda" if i == comparison.owner_index else "")
+                          for i, label in enumerate(BAND_LABELS)]
+                ax.legend(handles, labels, loc="center left", bbox_to_anchor=(0.61, 0.50),
+                          frameon=False, handlelength=0.9, fontsize=8, labelspacing=0.7)
+                ax.set_xlim(-1.15, 2.45)
+        else:
+            ax.text(0.5, 0.5, "Sin datos comparables", ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+        if panel == "both":
+            caption = f"{total} vivienda{'s' if total != 1 else ''} con lectura"
+            ax.set_title(f"Viviendas por franja de consumo\n{caption}", fontsize=8, color=_TITLE, loc="left")
+    if history_axis is not None:
+        ax = history_axis
+        if series:
+            labels = [label for label, _ in series]
+            values = [value for _, value in series]
+            colors = [_PRIMARY if index == highlight else _HISTORY for index in range(len(series))]
+            bars = ax.bar(range(len(labels)), values, color=colors, width=0.6)
+            ax.set_xticks(range(len(labels)), labels, fontsize=6.2)
+            top = max(values + ([average] if average else [])) or 1
+            ax.set_ylim(0, top * 1.22)
+            for bar, value in zip(bars, values):
+                ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + top * 0.02, _fmt(value),
+                        ha="center", va="bottom", fontsize=6, color=_MUTED)
+            if average is not None and highlight is not None:
+                ax.axhline(average, color=_AVERAGE, linewidth=0.8, linestyle=(0, (4, 3)))
+                ax.text(len(labels) - 0.5, average, " media\n comunidad", fontsize=5.5, color=_AVERAGE,
+                        va="center", ha="left", clip_on=False)
+        else:
+            ax.text(0.5, 0.5, "Sin histórico disponible", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=7.5, color=_FAINT)
+            ax.set_xticks([])
+        ax.set_title("Su consumo por ejercicio\n ", fontsize=7.5, loc="left", color=_TITLE, pad=6,
+                     fontweight="bold", linespacing=1.5)
+        ax.set_ylabel(unit, fontsize=6.5, color=_MUTED)
+        ax.grid(axis="y", color=_GRID, linewidth=0.7)
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(axis="y", labelsize=6, colors=_FAINT)
+        ax.tick_params(axis="x", length=0)
+    fig.tight_layout(pad=0.05 if panel == "pie" else 0.6, w_pad=2.0)
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(destination, facecolor=fig.get_facecolor(), bbox_inches="tight")

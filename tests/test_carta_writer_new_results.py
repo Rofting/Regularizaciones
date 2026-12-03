@@ -80,15 +80,21 @@ class CartaChartsTest(unittest.TestCase):
             output = Path(directory) / "carta.docx"
             generar_carta(data, str(PROJECT_ROOT / "plantillas" / "Plantilla_Cartas.docx"), str(output))
             document = Document(str(output))
-            self.assertEqual(3, len(document.inline_shapes))
+            self.assertEqual(4, len(document.inline_shapes))  # importes, dos tartas y un histórico real
             paragraphs = "\n".join(p.text for p in document.paragraphs)
             self.assertIn("Agua caliente sanitaria", paragraphs)
             self.assertIn("Calefacción", paragraphs)
-            self.assertIn("Su vivienda: Alto (3.120 kWh)", paragraphs)
-            self.assertIn("%", paragraphs)
+            self.assertIn("3.120 kWh", paragraphs)
+            band_tables = [t for t in document.tables if any("Su vivienda" in c.text for r in t.rows for c in r.cells)]
+            self.assertEqual(2, len(band_tables))
+            for table, expected in zip(band_tables, ("Medio", "Alto")):
+                rows = [[c.text for c in r.cells] for r in table.rows]
+                marked = [row for row in rows if "Su vivienda" in row]
+                self.assertEqual(1, len(marked))
+                self.assertIn(expected, marked[0])
             self.assertEqual("Cobrado a cuenta 10,00 €. Coste real 12,00 €.",
                              document.inline_shapes[0]._inline.docPr.get("descr"))
-            self.assertIn("COMPARATIVA DE CONSUMO", "\n".join(p.text for p in document.paragraphs))
+            self.assertIn("30 días", paragraphs)
 
 if __name__ == "__main__":
     unittest.main()
