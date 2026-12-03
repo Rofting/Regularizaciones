@@ -463,7 +463,7 @@ def _normalizar_decimales_ocr(texto: str) -> str:
     ``6.279 49€``. No se alteran espacios normales ni escalas de gráficas.
     """
     return re.sub(
-        r"(\d{1,3}(?:\.\d{3})*)\s+(\d{2}\s*(?:€|�))",
+        r"(\d{1,3}(?:\.\d{3})*)[ \u00a0\u202f](\d{2}[ \u00a0\u202f]*(?:€|�))",
         r"\1,\2",
         texto,
     )
@@ -547,7 +547,8 @@ class OCRResult:
     status: str
     detail: str
     language: str | None = None
-    preprocessing: tuple[str, ...] = ()   # pasos aplicados a la imagen (mejora 2)
+    preprocessing: tuple[str, ...] = ()
+    field_regions: tuple[dict, ...] = ()
 
 
 def _tesseract_executable() -> str | None:
@@ -631,7 +632,32 @@ def diagnostico_poppler() -> str:
 @lru_cache(maxsize=1)
 def _rapidocr_engine():
     from rapidocr import RapidOCR
-    return RapidOCR()
+    # Varios lectores pueden coincidir al importar un lote. Cada uno comparte dos hilos de inferencia.
+    return RapidOCR(params={"EngineConfig.onnxruntime.intra_op_num_threads": 2,
+                            "EngineConfig.onnxruntime.inter_op_num_threads": 1})
+
+
+class _RapidText(str):
+    def __new__(cls, text, recognition):
+        value = super().__new__(cls, text)
+        value.recognition = recognition
+        return value
+
+
+def _read_scanned_page(path, image, page):
+    from scan_preprocessing import best_ocr, inspect_invoice_regions
+    originals = []
+
+    def read(candidate):
+        text = _rapidocr_text(path, candidate)
+        if candidate is image:
+            originals.append(getattr(text, 'recognition', None))
+        return text
+
+    choice = best_ocr(image, read)
+    regions = inspect_invoice_regions(image, originals[0] if originals else None, page,
+                                      lambda crop: _rapidocr_text(path, crop))
+    return choice, tuple(regions)
 
 
 def _rapidocr_text(ruta_archivo: str, source: object | None = None) -> str:
@@ -639,7 +665,7 @@ def _rapidocr_text(ruta_archivo: str, source: object | None = None) -> str:
     try:
         result = _rapidocr_engine()(source if source is not None else ruta_archivo)
         lines = getattr(result, "txts", ()) or ()
-        return "\n".join(str(line).strip() for line in lines if str(line).strip())
+        return _RapidText("\n".join(str(line).strip() for line in lines if str(line).strip()), result)
     except Exception:
         return ""
 
@@ -679,21 +705,21 @@ def extraer_texto_ocr_con_diagnostico(ruta_archivo: str) -> OCRResult:
             cover_render_error = exc
 
     choice = None
+    regions = ()
     if cover_render_error:
         rapidocr_text = ""
     elif cover_images:
         # Se compara el original con la imagen enderezada/limpiada y se usa la
         # que da más fechas, importes y CIF: una portada legible no empeora.
-        from scan_preprocessing import best_ocr
-        choice = best_ocr(cover_images[0], lambda image: _rapidocr_text(ruta_archivo, image))
-        rapidocr_text = choice.text
+        choice, regions = _read_scanned_page(ruta_archivo, cover_images[0], 1)
+        rapidocr_text = str(choice.text)
     else:
         rapidocr_text = _rapidocr_text(ruta_archivo, None)
     if rapidocr_text.strip():
         return OCRResult(
             text=_normalizar_decimales_ocr(rapidocr_text), status="rapidocr",
             detail="OCR integrado aplicado a la portada." + (f" {choice.summary}" if choice else ""),
-            preprocessing=choice.steps if choice else (),
+            preprocessing=choice.steps if choice else (), field_regions=regions,
         )
 
     try:
@@ -775,6 +801,19 @@ def extraer_texto_ocr_con_diagnostico(ruta_archivo: str) -> OCRResult:
 def extraer_texto_ocr(ruta_archivo: str) -> str:
     """Compatibilidad: devuelve sólo el texto del OCR de portada."""
     return extraer_texto_ocr_con_diagnostico(ruta_archivo).text
+
+
+def extraer_detalle_pagina_ocr(path, page, *, dpi=300):
+    from pdf2image import convert_from_path
+    try:
+        images = convert_from_path(str(path), dpi=dpi, poppler_path=_poppler_path(), first_page=page, last_page=page)
+    except Exception as error:
+        return OCRResult('', 'render_or_ocr_failed', _detalle_render(error))
+    if not images:
+        return OCRResult('', 'no_text', 'Página sin imagen')
+    choice, regions = _read_scanned_page(str(path), images[0], page)
+    text = _normalizar_decimales_ocr(str(choice.text))
+    return OCRResult(text, 'rapidocr' if text.strip() else 'no_text', choice.summary, preprocessing=choice.steps, field_regions=regions)
 
 
 def extraer_texto_paginas_ocr(
@@ -1416,15 +1455,29 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
                 "requiere_ocr": True}
 
     from document_classifier import MIXED_ENERGY_MESSAGE, classify_document, is_totalenergies_dual_invoice
-    if is_totalenergies_dual_invoice(texto) and classify_document(texto, nombre).kind not in {
-        'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'
-    }:
+    from invoice_extractors import batched_invoice_numbers, period_consumption
+    kind = classify_document(texto, nombre).kind
+    dual = is_totalenergies_dual_invoice(texto)
+    if kind in {'invoice', 'credit_note'} or dual:
+        numbers = batched_invoice_numbers(texto)
+        if numbers:
+            return {'ok': False, 'motivo': 'VARIAS_FACTURAS', 'detalle': 'Separa los documentos: ' + ', '.join(numbers[:6]),
+                    'nombre_archivo': nombre, 'hash_md5': hash_md5}
+    if dual and kind not in {'bank_receipt', 'quote', 'delivery_note', 'report', 'other', 'owners'}:
         return {'ok': False, 'motivo': 'FACTURA_VARIOS_SUMINISTROS',
                 'detalle': MIXED_ENERGY_MESSAGE, 'fragment': texto, 'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     # 2. Cargar proveedores e identificar proveedor
     proveedores = proveedores if proveedores is not None else cargar_proveedores(ruta_proveedores)
     clave_prov, config_prov = identificar_proveedor(texto, nombre, proveedores)
+
+    if kind in {'invoice', 'credit_note'}:
+        from provider_registry import provider_needs_confirmation, provider_registry_from_payload, resolve_provider
+        registry = provider_registry_from_payload(proveedores)
+        match = resolve_provider(registry, texto, nombre, kind)
+        if provider_needs_confirmation(match, registry, texto, kind):
+            return {'ok': False, 'motivo': 'PROVEEDOR_DUDOSO', 'detalle': registry[match.provider_key].display_name,
+                    'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     if not clave_prov:
         return {"ok": False, "motivo": "PROVEEDOR_NO_IDENTIFICADO",
@@ -1655,6 +1708,21 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
 
     datos["cups_o_referencia"] = cups_esperado or datos.get("cups")
     datos["archivo_origen"] = nombre
+
+    needs_review = []
+    for key in ('consumo_kwh', 'consumo_m3'):
+        state, amount, _ = period_consumption(texto, key)
+        if state == 'found':
+            datos[key] = float(amount)
+        elif state in {'ambiguous', 'excluded'}:
+            datos[key] = None
+            needs_review.append(key)
+        if key == 'consumo_' + str(datos.get('unidad_consumo', '')).lower().replace('³', '3') and state != 'none':
+            datos['consumo_total'] = datos.get(key)
+    if needs_review:
+        return {'ok': False, 'motivo': 'CONSUMO_DUDOSO', 'detalle': 'Confirma el consumo facturado del periodo.',
+                'campos': needs_review, 'datos_parciales': datos, 'proveedor_clave': clave_prov,
+                'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     from invoice_extractors import invoice_supply_conflict
     conflict = invoice_supply_conflict(texto, config_prov.get('service_family') or tipo_suministro)

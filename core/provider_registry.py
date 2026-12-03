@@ -487,6 +487,15 @@ def resolve_provider(
     )
 
 
+def provider_needs_confirmation(match, registry, text, kind, learned_tax_ids=None):
+    if match is None or match.confidence == 'high':
+        return False
+    if match.rule_id == 'provider:fuzzy:v1':
+        return True
+    identified = resolve_provider(registry, text, '', kind, learned_tax_ids=learned_tax_ids)
+    return identified is None or identified.provider_key != match.provider_key
+
+
 _FUZZY_THRESHOLD = 90.0
 _FUZZY_MARGIN = 4.0
 

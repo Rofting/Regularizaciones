@@ -18,8 +18,8 @@ from typing import Callable, Mapping
 from document_classifier import (DocumentClassification, classify_document,
                                  MIXED_ENERGY_MESSAGE, is_totalenergies_dual_invoice)
 from app_paths import ApplicationPaths
-from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
-from invoice_extractors import FieldEvidence, invoice_supply_conflict
+from document_text_service import TextExtraction, extract_ocr_page_with_timeout, extract_page_result, get_document_text
+from invoice_extractors import FieldEvidence, batched_invoice_numbers, invoice_supply_conflict, period_consumption
 from invoice_extractors import (extract_invoice_fields, extract_totalenergies_gas_m3, extract_totalenergies_joint_amounts,
                               extract_totalenergies_period_kwh, extract_totalenergies_split_amounts)
 from provider_registry import (
@@ -29,6 +29,7 @@ from provider_registry import (
     issuer_identity_text,
     load_provider_registry,
     profile_for_name,
+    provider_needs_confirmation,
     provider_registry_from_payload,
     resolve_provider,
 )
@@ -268,6 +269,15 @@ def analyse_pdf(path: Path, *, pdf_processor=None, community_code: str | None = 
         locator = _locator_from_mapping(result, {})
         reason = _string_value(result.get("motivo"))
         detail = _string_value(result.get("detalle"))
+        if reason == 'VARIAS_FACTURAS':
+            return replace(SourceAnalysis.unknown(detail, locator=locator), disposition='multiple_invoices')
+        if reason == 'PROVEEDOR_DUDOSO':
+            return replace(SourceAnalysis.invoice({'proveedor': detail}, confidence='medium', locator=locator),
+                           disposition='provider_uncertain', review_message=f'Confirma el emisor sugerido: {detail}.')
+        if reason == 'CONSUMO_DUDOSO':
+            data = {k: _string_value(v) for k, v in result['datos_parciales'].items()}
+            invoice = SourceAnalysis.invoice(data, locator=locator, provider_key=result['proveedor_clave'])
+            return replace(invoice, required_fields=(*invoice.required_fields, *result['campos']))
         if reason == "FACTURA_VARIOS_SUMINISTROS":
             return _mixed_energy_analysis(locator, str(result.get("fragment") or ""))
         if reason == "SUMINISTRO_NO_COINCIDE":
@@ -547,8 +557,10 @@ def _missing_invoice_evidence(
         regex = profile.legacy.get("regex")
         if isinstance(regex, Mapping):
             expected.update(name for name in ("termino_fijo", "termino_variable") if name in regex)
-    if "consumo_total" in values:
-        values.update({"consumo_kwh", "consumo_m3"})
+    if 'consumo_total' in values:
+        unit = str(legacy.get('unidad_consumo', '')).lower().replace('³', '3')
+        if unit in {'kwh', 'm3'}:
+            values.add('consumo_' + unit)
     return expected - values
 
 
@@ -601,6 +613,63 @@ def _recover_missing_invoice_pages(
     return text
 
 
+def _complete_image_pages(path, connection, extraction, page_extractor):
+    """Lee una sola vez cada página de imagen. Conserva su procedencia y el estado de las pendientes."""
+    import time
+    image_pages = list(extraction.diagnostics.get('image_pages', ()))
+    if not image_pages:
+        return extraction
+    pages = set(extraction.pages)
+    regions = list(extraction.diagnostics.get('field_regions', ()))
+    parts = [extraction.text] if extraction.text else []
+    pending = []
+    stop_at = time.monotonic() + 180
+    for page in image_pages:
+        if page == 1 and extraction.diagnostics.get('ocr_status') in {'rapidocr', 'tesseract', 'ok'}:
+            continue
+        remaining = int(stop_at - time.monotonic())
+        if remaining <= 0:
+            pending.append(page)
+            continue
+
+        def read(document, _limit):
+            if page_extractor is None:
+                return extract_page_result(document, page, min(75, remaining))
+            text = page_extractor(document, page, page)
+            return TextExtraction(text, 'invoice_page_ocr', (page,), {}, 0, False)
+
+        detail = get_document_text(connection, path, extractor_version=f'invoice-image:{page}:v2', extractor=read)
+        if detail.text.strip():
+            parts.append(detail.text)
+            pages.add(page)
+            regions.extend(detail.diagnostics.get('field_regions', ()))
+        else:
+            pending.append(page)
+    diagnostics = {**extraction.diagnostics, 'field_regions': regions, 'unread_pages': pending}
+    return replace(extraction, text='\n'.join(parts), pages=tuple(sorted(pages)), diagnostics=diagnostics)
+
+
+def _mixed_scan_evidence(analysis, regions):
+    from scan_preprocessing import apply_scan_evidence
+    evidence = {}
+    for field_name, value in analysis.candidates.items():
+        if not field_name.startswith('consumo_'):
+            continue
+        candidate = FieldEvidence(value, 'high', 'ocr', {}, 'mixed-period-consumption:v1')
+        located = apply_scan_evidence({field_name: candidate}, regions)[field_name]
+        if 'bbox_norm' in located.locator:
+            evidence[field_name] = located
+    return replace(analysis, field_evidence=evidence)
+
+
+def _multiple_invoice_analysis(text, locator):
+    numbers = batched_invoice_numbers(text)
+    if not numbers:
+        return None
+    message = 'Hay varias facturas en el PDF (' + ', '.join(numbers[:6]) + '). Sepáralas y vuelve a escanearlas.'
+    return replace(SourceAnalysis.unknown(message, locator=locator), disposition='multiple_invoices')
+
+
 def analyse_pdf_pipeline(
     path: Path,
     *,
@@ -618,9 +687,16 @@ def analyse_pdf_pipeline(
     documento: se usa cuando la detección automática no encuentra ninguno.
     """
     extraction = get_document_text(connection, path, extractor=text_extractor)
+    extraction = _complete_image_pages(path, connection, extraction, provider_detail_extractor)
     classification = classify_document(extraction.text, path.name)
     locator = _classification_locator(extraction)
 
+    unread = extraction.diagnostics.get('unread_pages', ())
+    if unread and classification.kind in {'invoice', 'credit_note', 'unknown'}:
+        return SourceAnalysis.unknown('Hay páginas escaneadas sin lectura: ' + ', '.join(map(str, unread)) + '. Reanaliza el documento.', locator=locator)
+    if not extraction.text.strip() and extraction.method in {'timeout', 'error'}:
+        detail = extraction.diagnostics.get('detail') or 'No se pudo completar la lectura.'
+        return SourceAnalysis.unknown(f'{detail} Reanaliza el documento.', locator=locator)
     if not extraction.text.strip():
         # Keep the mature reader as a recovery adapter for formats that the
         # cached text service cannot decode yet.  This path is exceptional;
@@ -652,10 +728,15 @@ def analyse_pdf_pipeline(
     if informational is not None:
         return replace(informational, provider_key=match.provider_key) if match else informational
 
+    if classification.kind in {'invoice', 'credit_note'} or is_totalenergies_dual_invoice(extraction.text):
+        multiple = _multiple_invoice_analysis(extraction.text, locator)
+        if multiple:
+            return multiple
     if is_totalenergies_dual_invoice(extraction.text):
+        regions = list(extraction.diagnostics.get('field_regions', ()))
         mixed = _mixed_energy_analysis(locator, extraction.text)
         if text_extractor is not None and provider_detail_extractor is None:
-            return mixed
+            return _mixed_scan_evidence(mixed, regions)
 
         text = extraction.text
         for page, needed in ((2, ('importe_electricidad', 'consumo_kwh_electricidad')),
@@ -674,6 +755,7 @@ def analyse_pdf_pipeline(
             detail = get_document_text(connection, path, extractor_version=f'invoice-ocr-page:{page}:v1',
                                        max_pages=page, extractor=extract_page)
             if detail.text.strip():
+                regions.extend(detail.diagnostics.get('field_regions', ()))
                 updated = _mixed_energy_analysis(locator, text, detail.text)
                 previous_kwh = mixed.candidates.get('consumo_kwh_gas')
                 if (page == 3 and previous_kwh is not None and 'consumo_m3_gas' in updated.candidates
@@ -682,7 +764,7 @@ def analyse_pdf_pipeline(
                 # Una página parcial solo completa los campos que faltan.
                 mixed = replace(updated, candidates={**updated.candidates, **mixed.candidates})
                 text += '\n' + detail.text
-        return mixed
+        return _mixed_scan_evidence(mixed, regions)
 
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)
@@ -720,10 +802,18 @@ def analyse_pdf_pipeline(
                 return generic
         return SourceAnalysis.unknown(locator=locator)
 
-    if match is None and forced_provider:
+    uncertain = provider_needs_confirmation(match, provider_registry, extraction.text, classification.kind,
+                                             load_learned_tax_ids(connection))
+    if (match is None or uncertain) and forced_provider:
         confirmed = profile_for_name(provider_registry, forced_provider)
         if confirmed is not None:
             match = ProviderMatch(confirmed.key, "high", "provider:manual:v1", (forced_provider,))
+            uncertain = False
+    if uncertain:
+        suggested = provider_registry[match.provider_key].display_name
+        message = f'El lector propone {suggested}, pero el emisor solo tiene una coincidencia aproximada o depende del nombre del archivo. Confirma el proveedor.'
+        return replace(SourceAnalysis.invoice({'proveedor': suggested}, confidence='medium', locator=locator),
+                       disposition='provider_uncertain', review_message=message)
     if match is None:
         generic_profile = _generic_invoice_profile()
         generic_text = _recover_missing_invoice_pages(
@@ -749,7 +839,9 @@ def analyse_pdf_pipeline(
     profile = provider_registry[match.provider_key]
     provider_text = extraction.text
     detail_last_page = int(profile.legacy.get("ocr_detail_last_page") or 1)
-    if detail_last_page > 1:
+    image_pages = set(extraction.diagnostics.get('image_pages', ()))
+    profile_pages = range(int(profile.legacy.get('ocr_detail_first_page') or 2), detail_last_page + 1)
+    if detail_last_page > 1 and not (image_pages and all(page in image_pages for page in profile_pages)):
         detail_first_page = int(profile.legacy.get("ocr_detail_first_page") or 2)
 
         def extract_detail(document_path: Path, _max_pages: int) -> TextExtraction:
@@ -797,6 +889,9 @@ def analyse_pdf_pipeline(
 
     if is_totalenergies_dual_invoice(provider_text):
         return _mixed_energy_analysis(locator, provider_text)
+    multiple = _multiple_invoice_analysis(provider_text, locator)
+    if multiple:
+        return multiple
     bundle = extract_invoice_fields(profile, provider_text)
     candidates = {name: item.value for name, item in bundle.fields.items()}
     evidence = dict(bundle.fields)
@@ -822,7 +917,35 @@ def analyse_pdf_pipeline(
     if profile.key == "AGUA_ZARAGOZA" and not legacy_candidates.get("num_factura"):
         candidates["num_factura"] = None
         evidence.pop("num_factura", None)
-    return SourceAnalysis.invoice(
+    review_fields = set()
+    unit = str(candidates.get('unidad_consumo') or '').lower().replace('³', '3')
+    for key in ('consumo_kwh', 'consumo_m3'):
+        outcome, value, fragment = period_consumption(provider_text, key)
+        if outcome == 'found':
+            candidates[key] = value
+            evidence[key] = FieldEvidence(value, 'high', 'text', {'fragment': fragment}, 'period-consumption:v1')
+            if key == 'consumo_' + unit:
+                candidates['consumo_total'] = value
+                evidence['consumo_total'] = evidence[key]
+        elif outcome in {'excluded', 'ambiguous'}:
+            candidates.pop(key, None)
+            evidence.pop(key, None)
+            if key == 'consumo_' + unit:
+                candidates.pop('consumo_total', None)
+                evidence.pop('consumo_total', None)
+            if outcome == 'ambiguous' or (key == 'consumo_kwh' and profile.service_family in {'ELECTRICIDAD', 'GAS'}):
+                review_fields.add(key)
+    if image_pages and profile.service_family in {'ELECTRICIDAD', 'GAS', 'AGUA'}:
+        key = 'consumo_m3' if profile.service_family == 'AGUA' else 'consumo_kwh'
+        if not candidates.get(key):
+            review_fields.add(key)
+    from scan_preprocessing import apply_scan_evidence
+    evidence = apply_scan_evidence(evidence, extraction.diagnostics.get('field_regions', ()))
+    measured = evidence.get('consumo_' + unit)
+    if measured is not None and 'recheck' in measured.locator:
+        evidence['consumo_total'] = measured
+    review_fields.update(k for k, item in evidence.items() if 'recheck' in item.locator and k != 'consumo_total')
+    invoice = SourceAnalysis.invoice(
         candidates,
         locator=locator,
         # Provider resolution only returns a unique winner.  Combined with a
@@ -832,6 +955,7 @@ def analyse_pdf_pipeline(
         provider_key=match.provider_key,
         field_evidence=evidence,
     ).with_supply_review(invoice_supply_conflict(provider_text, profile.service_family))
+    return replace(invoice, required_fields=tuple(dict.fromkeys((*invoice.required_fields, *sorted(review_fields)))))
 
 
 def classify_headers(

@@ -287,7 +287,18 @@ def _persist_analysis(
         if field not in analysis.field_evidence
         or analysis.field_evidence[field].confidence.lower() != "low"
     }
-    if analysis.disposition == 'mixed_energy_supply':
+    # Una segunda lectura puede invalidar un dato automático anterior. record_candidates conserva los manuales.
+    for name in analysis.required_fields:
+        if name not in candidates:
+            candidates[name] = None
+    for name, item in analysis.field_evidence.items():
+        if item.confidence.lower() == 'low':
+            candidates[name] = None
+    if analysis.disposition == 'provider_uncertain':
+        eligibility_status, eligibility_reason = 'review_required', 'provider_unknown'
+    elif analysis.disposition == 'multiple_invoices':
+        eligibility_status, eligibility_reason = 'review_required', 'multiple_invoices'
+    elif analysis.disposition == 'mixed_energy_supply':
         eligibility_status, eligibility_reason = 'review_required', 'mixed_energy_supply'
     elif analysis.disposition == "non_operational":
         eligibility_status, eligibility_reason = "not_applicable", "non_operational"
@@ -396,6 +407,11 @@ def _persist_analysis(
                 document.id_document, case_id,
             ),
         )
+        if reanalysis:
+            connection.executemany(
+                "DELETE FROM source_field_evidence WHERE id_document=? AND field_name=?",
+                [(document.id_document, name) for name in analysis.field_evidence],
+            )
         for field_name, evidence in analysis.field_evidence.items():
             connection.execute(
                 """INSERT INTO source_field_evidence (
@@ -444,6 +460,11 @@ def _persist_analysis(
                                   'INVOICE_OUTSIDE_PERIOD')""",
                 (case_id, document.id_document),
             )
+        if eligibility_reason == 'multiple_invoices':
+            document_review.create_review_issue(connection, case_id, document.id_document,
+                code='MULTIPLE_INVOICES', field_name='document_kind', detected_value=None,
+                message=analysis.review_message)
+            return
         if eligibility_reason == "provider_unknown":
             document_review.create_review_issue(
                 connection,
@@ -451,8 +472,8 @@ def _persist_analysis(
                 document.id_document,
                 code="PROVIDER_UNKNOWN",
                 field_name="document.provider",
-                detected_value=None,
-                message=(
+                detected_value=candidates.get('proveedor') if analysis.disposition == 'provider_uncertain' else None,
+                message=analysis.review_message or (
                     "No se ha identificado con seguridad el emisor. Confirma el proveedor "
                     "una sola vez; después se reanalizarán sus fechas e importes."
                 ),

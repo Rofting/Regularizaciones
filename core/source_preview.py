@@ -30,6 +30,7 @@ class Evidence:
     sheet: str | None = None
     cell: str | None = None
     confidence: str | None = None
+    bbox_norm: tuple[float, float, float, float] | None = None
 
     @property
     def empty(self) -> bool:
@@ -105,6 +106,7 @@ def evidence_for_issue(
 ) -> Evidence:
     """Reúne la mejor evidencia guardada para el campo de una incidencia."""
     value, fragment, page, sheet, cell, confidence = detected_value, None, None, None, None, None
+    bbox_norm = None
     rows = connection.execute(
         """SELECT value, confidence, locator_json FROM source_field_evidence
            WHERE id_document=? AND field_name=?""",
@@ -113,6 +115,7 @@ def evidence_for_issue(
     if rows:
         best = min(rows, key=lambda row: _CONFIDENCE_RANK.get(row[1], 3))
         locator = _context(best[2])
+        bbox_norm = _normalised_box(locator.get("bbox_norm"))
         value = value or best[0]
         confidence = best[1]
         fragment = locator.get("fragment")
@@ -148,7 +151,7 @@ def evidence_for_issue(
         value=str(value).strip() if value not in (None, "") else None,
         fragment=" ".join(str(fragment).split()) if fragment else None,
         page=page, sheet=str(sheet) if sheet else None, cell=str(cell) if cell else None,
-        confidence=confidence,
+        confidence=confidence, bbox_norm=bbox_norm,
     )
 
 
@@ -361,6 +364,26 @@ def sheet_window(path: Path, sheet: str | None, cell: str | None, *, rows: int =
 
 # ── Entrada principal ───────────────────────────────────────────────────
 
+def _normalised_box(raw):
+    if not isinstance(raw, (tuple, list)) or len(raw) != 4:
+        return None
+    try:
+        left, top, right, bottom = map(float, raw)
+    except (TypeError, ValueError):
+        return None
+    return (left, top, right, bottom) if 0 <= left < right <= 1 and 0 <= top < bottom <= 1 else None
+
+
+def scanned_pdf_match(evidence, width, height, origin=(0, 0)):
+    box = _normalised_box(evidence.bbox_norm)
+    if not box or not evidence.page or width <= 0 or height <= 0:
+        return None
+    x, y = origin
+    left, top, right, bottom = box
+    bounds = (x + left*width, y + top*height, x + right*width, y + bottom*height)
+    return PdfMatch(evidence.page, (bounds,), 'fragment', evidence.fragment or evidence.value or '')
+
+
 def build_preview(path: Path, evidence: Evidence) -> Preview:
     path = Path(path)
     suffix = path.suffix.lower()
@@ -372,7 +395,13 @@ def build_preview(path: Path, evidence: Evidence) -> Preview:
             preview.notes.append(f"No se pudo abrir el PDF: {error}")
             return preview
         preview = Preview("pdf", evidence, page_count=len(words))
-        preview.match = locate_in_pdf(words, evidence)
+        if evidence.bbox_norm and evidence.page and 1 <= evidence.page <= len(words):
+            import pdfplumber
+            with pdfplumber.open(str(path)) as pdf:
+                page = pdf.pages[evidence.page-1]
+                preview.match = scanned_pdf_match(evidence, page.width, page.height, page.bbox[:2])
+        if preview.match is None:
+            preview.match = locate_in_pdf(words, evidence)
         if preview.match is not None:
             preview.page = preview.match.page
         elif evidence.page and evidence.page <= len(words):

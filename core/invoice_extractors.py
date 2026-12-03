@@ -174,15 +174,30 @@ def extract_totalenergies_period_kwh(text: str, supply: str, period: str) -> str
     block = re.split(r'\b(?:POTENCIA|DISPONIBILIDAD|TOTAL\s+(?:ELECTRICIDAD|GAS)|TASAS|SERVICIOS)\b',
                      text[header.end():], maxsplit=1)[0]
     rows = list(re.finditer(span, block))
-    if len(rows) != 1:
+    from datetime import date
+
+    def as_date(value):
+        iso = _iso_date(value)
+        return date.fromisoformat(iso) if iso else None
+
+    expected = [as_date(value) for value in re.split(r'\s+[–—-]\s+', period)]
+    if len(expected) != 2 or None in expected or [as_date(v) for v in header.groups()] != expected:
         return None
-    def dates(match):
-        return tuple(tuple(map(int, re.split(r'[./-]', part))) for part in match.groups())
-    expected = tuple(tuple(map(int, part.split('/'))) for part in period.split(' – '))
-    if dates(header) != expected or dates(rows[0]) != expected:
+    segments = []
+    for row in rows:
+        start, end = (as_date(value) for value in row.groups())
+        amount = re.match(rf'\s*\(?\s*{_QUANTITY}\s*KWH\b(?!\s*/)', block[row.end():])
+        value = _quantity(amount.group('value')) if amount else None
+        if start is None or end is None or end < start or value is None or Decimal(value) < 0:
+            return None
+        segments.append((start, end, Decimal(value)))
+    segments.sort()
+    if not segments or segments[0][0] != expected[0] or segments[-1][1] != expected[1]:
         return None
-    amount = re.match(r'\s*\(?\s*(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)\s*KWH\b(?!\s*/)', block[rows[0].end():])
-    return _quantity(amount.group(1)) if amount else None
+    if any((following[0] - previous[1]).days != 1 for previous, following in zip(segments, segments[1:])):
+        return None
+    total = sum((quantity for _, _, quantity in segments), Decimal(0))
+    return _quantity(format(total, 'f'))
 
 
 def extract_totalenergies_gas_m3(text: str, kwh: str) -> str | None:
@@ -342,6 +357,40 @@ def _extract_period(text: str, family: str, fields: dict[str, FieldEvidence], di
                 "fecha_fin", end, match, confidence=confidence, family=family
             )
             return
+
+
+def invoice_header_numbers(text: str) -> tuple[str, ...]:
+    """Números de cabeceras explícitas, sin duplicados ni referencias a rectificadas."""
+    lines = text.splitlines()
+    numbers = {}
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if re.fullmatch(r'(?:n[uú]mero\s+(?:de\s+)?factura|factura\s+n[º°.o]{1,2})\s*[:#-]?', line, re.I) and index + 1 < len(lines):
+            line += ' ' + lines[index + 1].strip()
+        if not any(re.match(pattern, line, _FLAGS) for pattern in _NUMBER_PATTERNS):
+            continue
+        fields = {}
+        _extract_number(line, 'header', fields)
+        if 'num_factura' in fields:
+            value = fields['num_factura'].value
+            numbers.setdefault(value.casefold(), value)
+    return tuple(numbers.values())
+
+
+def batched_invoice_numbers(text: str) -> tuple[str, ...]:
+    """Distingue facturas independientes de los dos conceptos de una portada conjunta."""
+    numbers = invoice_header_numbers(text)
+    if not numbers:
+        return ()
+    from document_classifier import is_totalenergies_dual_invoice
+    if not is_totalenergies_dual_invoice(text):
+        return numbers if len(numbers) > 1 else ()
+    declared = re.findall(r'(?im)^\s*factura\s+(?:electricidad(?:\s+y\s+servicios)?|gas(?:\s+natural)?)'
+                          r'\s+n[úu]?(?:mero|[º°.o?])?\s*[:.]?\s*([\w./-]+)', text)
+    declared = {value.casefold() for value in declared if any(c.isdigit() for c in value)}
+    if declared and any(number.casefold() not in declared for number in numbers):
+        return numbers
+    return numbers if len(numbers) > 2 else ()
 
 
 def _extract_invoice_date(text: str, family: str, fields: dict[str, FieldEvidence]) -> None:
@@ -638,30 +687,87 @@ def _extract_common(profile: ProviderProfile, text: str) -> ExtractionBundle:
     return ExtractionBundle(fields, tuple(diagnostics))
 
 
-def _add_quantity(
-    bundle: ExtractionBundle,
-    text: str,
-    profile: ProviderProfile,
-    field_name: str,
-    unit_pattern: str,
-) -> ExtractionBundle:
-    match = _first_match(
-        (
-            rf"\b(?:consumo(?:\s+(?:total|facturado|real|medido|registrado))?|"
-            rf"energ[ií]a\s+consumida|volumen(?:\s+facturado)?)\b[^\d\n-]{{0,35}}"
-            rf"{_QUANTITY}\s*{unit_pattern}(?![\w³])",
-        ),
-        text,
-    )
-    if not match:
-        return bundle
-    value = _quantity(match.group("value"))
-    if value is None:
+_HISTORICAL = re.compile(r'\b(?:anual(?:es)?|historico|historial|grafico|interanual|acumulado|ultimos (?:12|doce) meses|ultimo ano|ultimos anos|(?:al|por) ano|ano (?:anterior|pasado)|media (?:diaria|mensual))\b')
+_CONSUMPTION = re.compile(r'\b(?:consumo|volumen|energia (?:activa|consumida|facturada))\b')
+_CURRENT_PERIOD = re.compile(r'\b(?:periodo|facturad[oa]|este mes|actual)\b')
+
+
+def _meter_volume_rows(text):
+    """Volumen de una tabla cuando ambas lecturas confirman la diferencia impresa."""
+    lines = text.splitlines()
+    row = re.compile(r'^\s*' + _QUANTITY + r'\s*m(?:3|³|\*)\s*$', re.I)
+    results = []
+    for index in range(len(lines) - 2):
+        headings = [_strip_accents(line).lower().strip(' :\t') for line in lines[index:index+3]]
+        if headings != ['lectura actual', 'lectura anterior', 'consumo']:
+            continue
+        start = index + 3
+        if start < len(lines) and lines[start].strip().lower().startswith('lectura facilitad'):
+            start += 1
+        data = lines[start:start+3]
+        numbers = [row.fullmatch(line) for line in data]
+        if len(data) != 3 or not all(numbers) or not re.search(r'm[3³]\s*$', data[-1], re.I):
+            continue
+        current, previous, used = (Decimal(_quantity(hit.group('value'))) for hit in numbers)
+        if current >= previous and current - previous == used:
+            results.append((2, _quantity(numbers[-1].group('value')), '\n'.join(lines[index:start+3])))
+    return results
+
+
+def period_consumption(text: str, field_name: str):
+    """Clasifica cantidades por unidad, concepto y periodo sin escoger un gráfico."""
+    unit = {'consumo_kwh': r'kwh', 'consumo_m3': r'm(?:3|³)'}[field_name]
+    pattern = re.compile(rf'(?<![\d.,]){_QUANTITY}\s*{unit}(?![\w³])')
+    candidates = _meter_volume_rows(text) if field_name == 'consumo_m3' else []
+    excluded = False
+    previous = ''
+    history_section = False
+    for raw in text.splitlines():
+        line = _strip_accents(raw).casefold().strip()
+        numbers = list(pattern.finditer(line))
+        if not numbers:
+            if _HISTORICAL.search(line) and len(line) < 70:
+                history_section = True
+            elif _CURRENT_PERIOD.search(line) or 'detalle de facturacion' in line:
+                history_section = False
+            previous = raw.strip()
+            continue
+        for number in numbers:
+            prefix = line[:number.start()].strip()
+            fragment = raw.strip()
+            if not prefix and previous:
+                prefix = _strip_accents(previous).casefold().strip()
+                fragment = previous + '\n' + fragment
+            explicit = bool(_CURRENT_PERIOD.search(prefix))
+            tariff_band = re.search(r'\bconsumo\s+(?:en\s+)?(?:p[1-6]|punta|llano|valle)\b', prefix)
+            forbidden = (tariff_band or _HISTORICAL.search(_strip_accents(fragment).casefold()) or
+                         (history_section and not explicit) or re.match(r'\s*/', line[number.end():]) or
+                         re.search(r'\b(?:precio|coste unitario|potencia)\b', prefix))
+            if forbidden:
+                excluded = True
+            elif _CONSUMPTION.search(prefix):
+                value = _quantity(number.group('value'))
+                if value is not None:
+                    total = bool(re.search(r'\b(?:consumo|volumen)\s+total\b', prefix))
+                    priority = 3 if explicit else (2 if total else 1)
+                    candidates.append((priority, value, fragment))
+        previous = raw.strip()
+    if not candidates:
+        return ('excluded' if excluded else 'none'), None, None
+    rank = max(priority for priority, _, _ in candidates)
+    best = {value: fragment for priority, value, fragment in candidates if priority == rank}
+    if len(best) != 1:
+        return 'ambiguous', None, None
+    value, fragment = next(iter(best.items()))
+    return 'found', value, fragment
+
+
+def _add_quantity(bundle: ExtractionBundle, text: str, profile: ProviderProfile, field_name: str) -> ExtractionBundle:
+    status, value, fragment = period_consumption(text, field_name)
+    if status != 'found':
         return bundle
     fields = dict(bundle.fields)
-    fields[field_name] = _evidence(
-        field_name, value, match, family=profile.extractor_family
-    )
+    fields[field_name] = _evidence(field_name, value, fragment, family=profile.extractor_family)
     return ExtractionBundle(fields, bundle.diagnostics)
 
 
@@ -676,25 +782,25 @@ def _extract_standard(profile: ProviderProfile, text: str) -> ExtractionBundle:
     if not profile.service_family:
         supply = bundle.fields.get("tipo_suministro")
         if supply and supply.value in {"ELECTRICIDAD", "GAS"}:
-            return _add_quantity(bundle, text, profile, "consumo_kwh", r"kwh")
+            return _add_quantity(bundle, text, profile, "consumo_kwh")
         if supply and supply.value == "AGUA":
-            return _add_quantity(bundle, text, profile, "consumo_m3", r"m(?:3|³)")
+            return _add_quantity(bundle, text, profile, "consumo_m3")
     return bundle
 
 
 def _extract_electricity(profile: ProviderProfile, text: str) -> ExtractionBundle:
-    bundle = _add_quantity(_extract_common(profile, text), text, profile, "consumo_kwh", r"kwh")
+    bundle = _add_quantity(_extract_common(profile, text), text, profile, "consumo_kwh")
     return _with_cups(bundle, text, profile)
 
 
 def _extract_gas_fuel(profile: ProviderProfile, text: str) -> ExtractionBundle:
-    result = _add_quantity(_extract_common(profile, text), text, profile, "consumo_kwh", r"kwh")
-    result = _add_quantity(result, text, profile, "consumo_m3", r"m(?:3|³)")
+    result = _add_quantity(_extract_common(profile, text), text, profile, "consumo_kwh")
+    result = _add_quantity(result, text, profile, "consumo_m3")
     return _with_cups(result, text, profile)
 
 
 def _extract_water(profile: ProviderProfile, text: str) -> ExtractionBundle:
-    return _add_quantity(_extract_common(profile, text), text, profile, "consumo_m3", r"m(?:3|³)")
+    return _add_quantity(_extract_common(profile, text), text, profile, "consumo_m3")
 
 
 _FAMILY_EXTRACTORS: Mapping[str, Callable[[ProviderProfile, str], ExtractionBundle]] = {

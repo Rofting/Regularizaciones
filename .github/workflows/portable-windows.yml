@@ -83,3 +83,50 @@ jobs:
           name: Regularizaciones-Windows-onedir
           path: dist/Regularizaciones/
           retention-days: 14
+
+  factura_historica:
+    name: TotalEnergies · lectura y Excel desde el portable
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/mejoras/escaneo-facturas-integral'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Preparar el ensayo de interfaz de TotalEnergies
+        uses: actions/checkout@v6
+        with:
+          ref: 662a5fe4d26490393d383ead0740dd5b8fc5bdd7
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Abrir el paquete construido por esta ejecución
+        uses: actions/download-artifact@v6
+        with:
+          name: Regularizaciones-Windows-onedir
+          path: ${{ runner.temp }}/portable
+      - name: Escanear el modelo histórico y contrastar el Excel regenerado
+        shell: pwsh
+        env:
+          CASO: dual
+          PYTHONUTF8: '1'
+        run: |
+          python -m pip install pyautogui pillow pytesseract pywin32 psutil reportlab pypdf openpyxl requests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $ocr = 'C:/Program Files/Tesseract-OCR/tesseract.exe'
+          if (!(Test-Path $ocr)) { choco install tesseract -y --no-progress }
+          $env:TESSERACT_CMD = $ocr
+          $exe = Join-Path $env:RUNNER_TEMP 'portable/Regularizaciones.exe'
+          python scripts/ensayo_publico.py $exe "$env:RUNNER_TEMP/Perfil limpio" "evidencias"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidencias/verificado.json -Raw | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Guardar la comparación del modelo público
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: comprobacion-TotalEnergies
+          path: |
+            evidencias/verificado.json
+            evidencias/Historico.xlsx
+            evidencias/error.png
+          retention-days: 7
