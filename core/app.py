@@ -1294,7 +1294,7 @@ class AppGestionFincas(ctk.CTk):
             if not issues:
                 ctk.CTkLabel(
                     tray,
-                    text="Sin incidencias pendientes\nAñade fuentes o continúa con el cálculo.",
+                    text="Sin incidencias pendientes. Sigue el paso que indica el expediente.",
                     font=UIM.fuente(11, "bold"),
                     text_color=C["texto_sec"],
                     justify="left",
@@ -1311,8 +1311,8 @@ class AppGestionFincas(ctk.CTk):
             ctk.CTkLabel(
                 controls,
                 text=(
-                    f"{summary.actionable_count} decisión(es) · "
-                    f"{summary.technical_count} comprobación(es) · "
+                    f"Por revisar: {summary.actionable_count} · "
+                    f"Comprobaciones: {summary.technical_count} · "
                     f"Página {current_page}/{total_pages}"
                 ),
                 font=UIM.fuente(10), text_color=C["texto_sec"],
@@ -1360,7 +1360,8 @@ class AppGestionFincas(ctk.CTk):
                     text=(
                         f"{reset_count} reinicios de contador por revisar"
                         if is_reset_group else
-                        f"{reset_count} lecturas a 0 por revisar" if is_zero_group else
+                        ("Lectura a cero por revisar" if reset_count == 1 else
+                         f"{reset_count} lecturas a cero por revisar") if is_zero_group else
                         expedient_ui.issue_title(issue)
                     ),
                     font=UIM.fuente(11, "bold"),
@@ -1402,6 +1403,9 @@ class AppGestionFincas(ctk.CTk):
                     resolve_command = lambda current=issue: expedient_ui.open_issue_dialog(
                         self, current
                     )
+                for widget in (row, marker, detail, *detail.winfo_children()):
+                    widget.configure(cursor="hand2")
+                    widget.bind("<Button-1>", lambda event, revisar=resolve_command: revisar(), add="+")
                 ctk.CTkButton(
                     actions,
                     text="Abrir archivo",
@@ -1669,13 +1673,29 @@ class AppGestionFincas(ctk.CTk):
                 f"  ⚠️ {result.generated_count} carta(s) generada(s); "
                 f"{len(result.failures)} requiere(n) revisión.", "aviso"
             )
-            for failure in result.failures[:4]:
+            for failure in result.failures:
                 self.log(f"     {failure}", "aviso")
         else:
             self.log(f"  ✅ {result.generated_count} carta(s) generada(s) y auditada(s).", "ok")
             self._actualizar_etapa("fin")
         self._refrescar_despues_de_accion(self.id_expediente)
-        self.after(0, lambda: self._ofrecer_abrir_carpeta(str(result.output_path)))
+        self.after(0, lambda: self._mostrar_resultado_cartas(result))
+
+    def _mostrar_resultado_cartas(self, result):
+        pendientes = len(result.failures)
+        detalle = f"Cartas disponibles: {result.generated_count}\nPendientes de revisión: {pendientes}"
+        if pendientes:
+            detalle += "\n\n" + "\n".join(result.failures[:3])
+            if pendientes > 3:
+                detalle += "\nConsulta el registro para ver la lista completa."
+        if not result.generated_count:
+            messagebox.showwarning("Sin cartas disponibles", detalle, parent=self)
+            return
+        self._ofrecer_abrir_carpeta(
+            str(result.output_path),
+            titulo="Cartas pendientes de revisión" if pendientes else "Cartas disponibles",
+            detalle=detalle,
+        )
 
 
     def _dialogo_conceptos_cartas(self, concepts=None):
@@ -1704,9 +1724,9 @@ class AppGestionFincas(ctk.CTk):
             return None
 
         dialog = ctk.CTkToplevel(self)
-        dialog.title("Conceptos de la carta")
-        dialog.geometry("480x520")
-        dialog.resizable(False, False)
+        dialog.title("Preparar cartas")
+        dialog.geometry("520x540")
+        dialog.minsize(440, 380)
         dialog.transient(self)
         dialog.grab_set()
         ctk.CTkLabel(dialog, text="¿Qué conceptos quieres incluir?",
@@ -1716,8 +1736,7 @@ class AppGestionFincas(ctk.CTk):
                      font=UIM.fuente(11), text_color=C["texto_sec"], wraplength=420,
                      justify="left").pack(anchor="w", padx=24, pady=(0, 14))
         variables = {}
-        panel = ctk.CTkFrame(dialog, fg_color=C["acento_suave"], corner_radius=12)
-        panel.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        panel = ctk.CTkScrollableFrame(dialog, fg_color=C["acento_suave"], corner_radius=12)
         for key, label in options:
             variable = tk.BooleanVar(value=key in selected)
             variables[key] = variable
@@ -1741,11 +1760,12 @@ class AppGestionFincas(ctk.CTk):
         def cancel():
             dialog.destroy()
         buttons = ctk.CTkFrame(dialog, fg_color="transparent")
-        buttons.pack(fill="x", padx=20, pady=(0, 18))
+        buttons.pack(side="bottom", fill="x", padx=20, pady=(0, 18))
+        panel.pack(fill="both", expand=True, padx=20, pady=(0, 16))
         ctk.CTkButton(buttons, text="Cancelar", command=cancel, width=110,
                       fg_color="transparent", border_width=1, border_color=C["borde"],
                       text_color=C["texto_sec"]).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(buttons, text="Continuar", command=accept, width=130,
+        ctk.CTkButton(buttons, text="Generar cartas", command=accept, width=150,
                       fg_color=C["primario"], hover_color=C["primario_hover"]).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         self.wait_window(dialog)
@@ -1788,9 +1808,9 @@ class AppGestionFincas(ctk.CTk):
         else:
             os.system(f"xdg-open '{ruta}'")
 
-    def _ofrecer_abrir_carpeta(self, carpeta: str):
-        if messagebox.askyesno("Cartas generadas",
-                                f"Cartas guardadas en:\n{carpeta}\n\n¿Abrir la carpeta?"):
+    def _ofrecer_abrir_carpeta(self, carpeta: str, *, titulo="Archivos disponibles", detalle=""):
+        mensaje = f"{detalle}\n\n" if detalle else ""
+        if messagebox.askyesno(titulo, mensaje + f"{carpeta}\n\n¿Abrir la carpeta?", parent=self):
             if sys.platform == "win32":
                 os.startfile(carpeta)
             else:

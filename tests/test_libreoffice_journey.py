@@ -500,7 +500,17 @@ class LibreOfficeJourneyTest(unittest.TestCase):
         self.assertEqual(2, len(files))
         for path in files:
             document = Document(str(path))
-            self.assertEqual(1, len(document.inline_shapes))
+            self.assertEqual(2, len(document.inline_shapes))
+            paragraphs = "\n".join(p.text for p in document.paragraphs)
+            expected, reading = ("Alto", "30 m³") if "A-1" in path.name else ("Bajo", "10 m³")
+            self.assertIn(reading, paragraphs)
+            [bands] = [t for t in document.tables if any(c.text == "Su vivienda" for r in t.rows for c in r.cells)]
+            for row, name, pct in zip(bands.rows, ("Bajo", "Medio", "Alto"), ("50 %", "0 %", "50 %")):
+                values = [cell.text for cell in row.cells]
+                self.assertIn(name, values)
+                self.assertIn(pct, values)
+                self.assertEqual(name == expected, "Su vivienda" in values)
+            self.assertIn("Coste real", document.inline_shapes[0]._inline.docPr.get("descr", ""))
             text = "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
             self.assertIn("€", text)
 

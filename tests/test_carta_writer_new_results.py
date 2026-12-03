@@ -51,6 +51,47 @@ class CartaWriterNewResultsTest(unittest.TestCase):
 
 
 class CartaChartsTest(unittest.TestCase):
+    def test_missing_own_reading_is_distinguished_from_zero(self):
+        from consumption_charts import household_bands
+
+        self.assertEqual("Sin lectura propia", household_bands(None, [0, 10]).owner_label("m³"))
+        self.assertEqual("Su vivienda: Bajo (0 m³)", household_bands(0, [0, 10]).owner_label("m³"))
+
+    def test_tables_and_signature_precede_all_chart_images(self):
+        from docx import Document
+        from carta_writer import generar_carta
+
+        concept = {"label": "ACS", "importe_cobrado": 10.0, "importe_real": 12.0, "diferencia": 2.0}
+        fixture = {
+            "vecino": {"nombre": "Ana", "vivienda": "1 11"},
+            "periodo": {"nombre": "2026", "fecha_inicio": "2026-01-01", "fecha_fin": "2026-12-31"},
+            "total": {"cobrado": 10.0, "real": 12.0, "diferencia": 2.0},
+            "acs": {**concept, "consumo_real": 30.0},
+            "identity": {"signature": "Firma de prueba"},
+            "consumo_grafica": {"unit": "m³", "owner_consumption": 30, "neighbor_consumptions": [10, 30]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for concepts in ([concept], []):
+                with self.subTest(canonical=bool(concepts)):
+                    path = Path(directory) / "carta.docx"
+                    generar_carta({**fixture, "conceptos": concepts},
+                                  str(PROJECT_ROOT / "plantillas" / "Plantilla_Cartas.docx"), str(path))
+                    doc = Document(path)
+                    blocks = list(doc.element.body)
+                    texts = [" ".join(block.xpath(".//w:t/text()")) for block in blocks]
+                    signature = texts.index("Firma de prueba")
+                    self.assertLess(next(i for i, t in enumerate(texts) if "30 días" in t), signature)
+                    self.assertLess(signature, texts.index("COBRADO Y COSTE DE SU VIVIENDA"))
+                    pictures = [i for i, block in enumerate(blocks) if block.xpath(".//w:drawing")]
+                    self.assertEqual(2, len(pictures))
+                    self.assertTrue(all(i > signature for i in pictures))
+                    if concepts:
+                        tables = [[[c.text for c in row.cells] for row in table.rows] for table in doc.tables]
+                        self.assertIn([["Concepto", "Cobrado", "Coste real", "Diferencia"],
+                                       ["ACS", "10,00 €", "12,00 €", "+ 2,00 €"],
+                                       ["TOTAL", "10,00 €", "12,00 €", "+ 2,00 €"]], tables)
+                    self.assertTrue(any("Vivienda 1 11 Periodo 2026" in t for t in texts[:signature]))
+
     def test_each_consumption_series_gets_its_own_chart(self):
         from docx import Document
         from carta_writer import generar_carta
@@ -74,8 +115,21 @@ class CartaChartsTest(unittest.TestCase):
             output = Path(directory) / "carta.docx"
             generar_carta(data, str(PROJECT_ROOT / "plantillas" / "Plantilla_Cartas.docx"), str(output))
             document = Document(str(output))
-            self.assertEqual(2, len(document.inline_shapes))
-            self.assertIn("COMPARATIVA DE CONSUMO", "\n".join(p.text for p in document.paragraphs))
+            self.assertEqual(4, len(document.inline_shapes))  # importes, dos tartas y un histórico real
+            paragraphs = "\n".join(p.text for p in document.paragraphs)
+            self.assertIn("Agua caliente sanitaria", paragraphs)
+            self.assertIn("Calefacción", paragraphs)
+            self.assertIn("3.120 kWh", paragraphs)
+            band_tables = [t for t in document.tables if any("Su vivienda" in c.text for r in t.rows for c in r.cells)]
+            self.assertEqual(2, len(band_tables))
+            for table, expected in zip(band_tables, ("Medio", "Alto")):
+                rows = [[c.text for c in r.cells] for r in table.rows]
+                marked = [row for row in rows if "Su vivienda" in row]
+                self.assertEqual(1, len(marked))
+                self.assertIn(expected, marked[0])
+            self.assertEqual("Cobrado a cuenta 10,00 €. Coste real 12,00 €.",
+                             document.inline_shapes[0]._inline.docPr.get("descr"))
+            self.assertIn("30 días", paragraphs)
 
 if __name__ == "__main__":
     unittest.main()

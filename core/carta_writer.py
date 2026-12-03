@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional
 
 try:
-    from consumption_charts import render_consumption_charts
+    from consumption_charts import BAND_COLORS, household_bands, render_consumption_charts
 except ImportError:
     render_consumption_charts = None
 
@@ -393,7 +393,7 @@ def _bloque_cabecera(doc: Document, nombre_comunidad: str,
     _quitar_margen_parrafo(p, 3)
 
 
-def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> None:
+def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> tuple[float, float]:
     """Detalle compacto de conceptos canónicos sin inventar un servicio.
 
     Los conceptos llegan ya filtrados por el perfil del expediente, por lo que
@@ -447,6 +447,42 @@ def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> None:
                     tamaño=9, color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, 3)
+    return total_billed, total_actual
+
+
+def _grafica_importes(doc: Document, cobrado: float, coste: float) -> None:
+    """Compara los dos totales de esta vivienda, con escala común y origen en cero."""
+    if not _HAS_MPL:
+        return
+    from io import BytesIO
+    from matplotlib.figure import Figure
+
+    valores = (round(cobrado, 2), round(coste, 2))
+    etiquetas = ("Cobrado a cuenta", "Coste real")
+    figura = Figure(figsize=(6.3, 0.66), facecolor="white")
+    eje = figura.add_axes((0.26, 0.07, 0.53, 0.86))
+    inferior = min(0, *valores)
+    superior = max(0, *valores)
+    eje.set_xlim(inferior, superior if superior > inferior else 1)
+    eje.set_ylim(-0.5, 1.5)
+    eje.set_axis_off()
+    eje.barh([1, 0], valores, height=0.46, color=[C_BARRA_COB, C_BARRA_REAL])
+    eje.axvline(0, color=C_GRIS_ETQ, linewidth=0.7, clip_on=False)
+    for etiqueta, valor, altura in zip(etiquetas, valores, (0.715, 0.285)):
+        figura.text(0.01, altura, etiqueta, va="center", fontsize=9, color=C_DARK)
+        figura.text(0.99, altura, _fmt_euros(valor), ha="right", va="center",
+                    fontsize=9, fontweight="bold", color=C_DARK)
+    titulo = _parrafo(doc, "COBRADO Y COSTE DE SU VIVIENDA", tam=9, negrita=True,
+                      color=C_PRIMARIO, despues=1)
+    titulo.paragraph_format.keep_with_next = True
+    p = doc.add_paragraph()
+    _quitar_margen_parrafo(p, 3)
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    with BytesIO() as grafica:
+        figura.savefig(grafica, format="png", dpi=180)
+        grafica.seek(0)
+        imagen = p.add_run().add_picture(grafica, width=Cm(16))
+    imagen._inline.docPr.set("descr", f"Cobrado a cuenta {_fmt_euros(cobrado)}. Coste real {_fmt_euros(coste)}.")
 
 
 def _limpiar_identidad_plantilla(doc: Document, identity: dict) -> None:
@@ -873,6 +909,68 @@ def _insertar_imagen(doc: Document, ruta_png: str, ancho_cm: float = 16.0):
     return False
 
 
+def _panel_consumo(doc: Document, item: dict, *, compact: bool) -> None:
+    """Una cifra de consumo y una leyenda seleccionable junto al sector marcado."""
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+
+    unit = item.get("unit", "m³")
+    service = item.get("title") or ("Agua caliente sanitaria" if unit == "m³" else "Calefacción")
+    owner = item.get("owner_consumption")
+    neighbors = item.get("neighbor_consumptions", [])
+    comparison = household_bands(owner, neighbors)
+    heading = _parrafo(doc, service, tam=11, negrita=True, color=C_PRIMARIO, despues=2)
+    heading.paragraph_format.keep_with_next = True
+    value = _fmt_consumo(comparison.owner, unit) if comparison.owner is not None else "Sin lectura propia"
+    run = heading.add_run("   ·   " + value)
+    run.bold = True
+    run.font.name = FUENTE_CARTA
+    run.font.size = Pt(15)
+    run.font.color.rgb = _rgb(C_PRIMARIO)
+
+    args = dict(owner_consumption=owner, neighbor_consumptions=neighbors, comparison=comparison,
+                history=item.get("history", []), unit=unit, current_label=item.get("current_label"))
+    with tempfile.TemporaryDirectory() as folder:
+        rows = comparison.legend_rows(unit)
+        if rows:
+            table = doc.add_table(rows=len(rows), cols=6)
+            table.autofit = False
+            _sin_borde_tabla(table)
+            for i, width in enumerate((3.9, 0.26, 2.2, 2.0, 3.98, 3.66)):
+                table.columns[i].width = Cm(width)
+                _set_ancho_col(table, i, width)
+            drawing = table.cell(0, 0).merge(table.cell(len(rows) - 1, 0))
+            drawing.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            png = render_consumption_charts(Path(folder) / "franjas.png", panel="pie", **args)
+            if png:
+                p = drawing.paragraphs[0]
+                _quitar_margen_parrafo(p, 0)
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                image = p.add_run().add_picture(str(png), width=Cm(2.35 if compact else 3.3))
+                image._inline.docPr.set("descr", f"{service}. {comparison.owner_label(unit)}. {comparison.legend(unit)}")
+            for i, (name, percentage, interval) in enumerate(rows):
+                row = table.rows[i]
+                selected = i == comparison.owner_index
+                row.height = Cm(0.86 if compact else 1.20)
+                row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+                cells = row.cells
+                _set_color_celda(cells[1], BAND_COLORS[i])
+                for cell, text in zip(cells[2:], (name, percentage, interval, "Su vivienda" if selected else "")):
+                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                    if selected:
+                        _set_color_celda(cell, C_PRIMARIO_SUAVE)
+                    _escribir_celda(cell, text, negrita=selected, tamaño=10 if compact else 11,
+                                    color_hex=C_PRIMARIO if selected else C_DARK, despues=2)
+            total = sum(comparison.counts)
+            count = "1 vivienda" if total == 1 else f"{total} viviendas"
+            note = f"{count} con lectura  ·  Media: {_fmt_consumo(comparison.average, unit)}"
+        else:
+            note = "Sin lecturas comparables en este periodo."
+        _parrafo(doc, note, tam=8.5, color=C_GRIS_ETQ, despues=3)
+        history = render_consumption_charts(Path(folder) / "historico.png", panel="history", **args)
+        if history:
+            _insertar_imagen(doc, history, 15.0)
+
+
 def _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real):
     """Tabla resumen si matplotlib no está disponible."""
     tabla = doc.add_table(rows=3, cols=4)
@@ -1089,9 +1187,10 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     )
     _parrafo(doc, intro, tam=8.5, despues=6)
 
+    chart_amounts = None
     # 5. DETALLE COMBINADO (una sola tabla: calefacción + ACS)
     if conceptos_activos:
-        _tabla_conceptos_activos(doc, conceptos_activos)
+        chart_amounts = _tabla_conceptos_activos(doc, conceptos_activos)
     else:
         _tabla_suministros_combinada(doc, calef, acs)
         # 5b. CUOTA FIJA (si la comunidad la regulariza)
@@ -1102,44 +1201,35 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
                        dif_calef = calef.get("diferencia", 0.0) if calef else 0.0,
                        dif_acs   = acs.get("diferencia", 0.0) if acs else 0.0,
                        total_general = total_general)
+        if total.get("cobrado") is not None and total.get("real") is not None:
+            cobrado = total["cobrado"] + sum(cf["cobrado"] for cf in cuota_fija.values())
+            coste = total["real"] + sum(cf["real"] for cf in cuota_fija.values())
+            chart_amounts = cobrado, coste
 
-    # 6. COMPARATIVA DE CONSUMO (franjas de vecinos + histórico propio)
-    grafica = datos.get("consumo_grafica") or {}
-    series = list(grafica.get("series") or ([grafica] if grafica else []))
-    images = []
-    if render_consumption_charts:
-        for item in series:
-            png = render_consumption_charts(
-                tempfile.mktemp(suffix=".png"),
-                owner_consumption=item.get("owner_consumption"),
-                neighbor_consumptions=item.get("neighbor_consumptions", []),
-                history=item.get("history", []),
-                unit=item.get("unit", "m³"),
-                title=item.get("title") if len(series) > 1 else None,
-                current_label=item.get("current_label"),
-            )
-            if png:
-                images.append(png)
-    if not images and not conceptos_activos:
-        png = _grafica_unica(calef, acs, medias)
-        if png:
-            images.append(png)
-    if images:
-        _parrafo(doc, "COMPARATIVA DE CONSUMO", tam=9, negrita=True, color=C_PRIMARIO, despues=2)
-        for png in images:
-            _insertar_imagen(doc, png, 16.2 if len(images) == 1 else 15.0)
-    elif not conceptos_activos:
-        calef_cob, calef_real = calef.get("importe_cobrado", 0.0), calef.get("importe_real", 0.0)
-        acs_cob,   acs_real   = acs.get("importe_cobrado", 0.0),   acs.get("importe_real", 0.0)
-        _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real)
-
-    # 7. CIERRE Y FIRMA (compacto)
+    # 6. CIERRE Y FIRMA
     _parrafo(doc,
              "Puede verificar los datos con sus recibos y comunicarnos cualquier discrepancia "
              "en un plazo de 30 días. Quedamos a su disposición. Reciba un cordial saludo.",
              tam=8.5, despues=4)
     _parrafo(doc, identity.get("signature", "La Administración"),
              tam=8.5, negrita=True, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
+
+    # 7. GRÁFICAS AL FINAL DE LA CARTA
+    if chart_amounts is not None:
+        _grafica_importes(doc, *chart_amounts)
+    grafica = datos.get("consumo_grafica") or {}
+    series = list(grafica.get("series", [grafica] if grafica else []))
+    if series and render_consumption_charts:
+        for item in series:
+            _panel_consumo(doc, item, compact=len(series) > 1)
+    elif not conceptos_activos:
+        png = _grafica_unica(calef, acs, medias)
+        if png:
+            _insertar_imagen(doc, png, 16.2)
+        else:
+            calef_cob, calef_real = calef.get("importe_cobrado", 0.0), calef.get("importe_real", 0.0)
+            acs_cob, acs_real = acs.get("importe_cobrado", 0.0), acs.get("importe_real", 0.0)
+            _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real)
 
     doc.save(ruta_salida)
     return ruta_salida
@@ -1202,30 +1292,29 @@ def generar_todas_las_cartas(ruta_bd: str,
             }
 
     todos = obtener_todos_los_vecinos_con_repartos(con, id_comunidad, id_periodo, selected_concepts)
-    consumo_vecinos = [
-        float((datos.get("acs") or {}).get("consumo_real") or 0.0)
-        for datos in todos
-    ]
-    # Conserva ejercicios anteriores cuando existen lecturas acumuladas.
-    historicos_por_vecino = {}
-    for datos in todos:
-        owner_id = datos.get("id_propietario")
-        historicos = con.execute(
-            """
-            SELECT per.nombre, ini.valor_acumulado, fin.valor_acumulado
-            FROM periodos per
-            JOIN lecturas_vecino ini ON ini.id_periodo=per.id_periodo
-                AND ini.id_propietario=? AND ini.tipo='ACS' AND ini.fecha_lectura=per.fecha_inicio
-            JOIN lecturas_vecino fin ON fin.id_periodo=per.id_periodo
-                AND fin.id_propietario=? AND fin.tipo='ACS' AND fin.fecha_lectura=per.fecha_fin
-            WHERE per.id_comunidad=? AND per.id_periodo<>?
-            ORDER BY per.fecha_inicio
-            """,
-            (owner_id, owner_id, id_comunidad, id_periodo),
-        ).fetchall()
-        historicos_por_vecino[owner_id] = [
-            (row[0], max(0.0, float(row[2]) - float(row[1]))) for row in historicos
-        ]
+    viviendas = {row[0] for row in con.execute(
+        "SELECT id_propietario FROM propietarios WHERE id_comunidad=? AND activo=1 AND tipo_unidad='vivienda'",
+        (id_comunidad,),
+    )}
+    suministros = (("acs", "ACS", "m³", "Agua caliente sanitaria"),
+                   ("calef", "CALEFACCION", "kWh", "Calefacción"))
+    consumos = {}
+    for key, _, _, _ in suministros:
+        consumos[key] = [d[key]["consumo_real"] for d in todos
+                         if d["id_propietario"] in viviendas and d.get(key)
+                         and d[key].get("consumo_real") is not None]
+    historicos = {}
+    for row in con.execute(
+        """SELECT ini.id_propietario,ini.tipo,per.nombre,fin.valor_acumulado-ini.valor_acumulado
+           FROM periodos per
+           JOIN lecturas_vecino ini ON ini.id_periodo=per.id_periodo AND ini.fecha_lectura=per.fecha_inicio
+           JOIN lecturas_vecino fin ON fin.id_periodo=per.id_periodo AND fin.fecha_lectura=per.fecha_fin
+               AND fin.id_propietario=ini.id_propietario AND fin.tipo=ini.tipo
+           WHERE per.id_comunidad=? AND per.id_periodo<>? AND ini.tipo IN ('ACS','CALEFACCION')
+               AND fin.valor_acumulado>=ini.valor_acumulado
+           ORDER BY per.fecha_inicio""", (id_comunidad, id_periodo),
+    ):
+        historicos.setdefault((row[0], row[1]), []).append((row[2], row[3]))
     con.close()
 
     if not todos:
@@ -1240,13 +1329,14 @@ def generar_todas_las_cartas(ruta_bd: str,
         datos["comunidad"]  = nombre_comunidad
         datos["medias"]     = medias
         datos["cuota_fija"] = cuota_fija
-        datos["consumo_grafica"] = {
-            "owner_consumption": float((datos.get("acs") or {}).get("consumo_real") or 0.0),
-            "neighbor_consumptions": consumo_vecinos,
-            "history": historicos_por_vecino.get(datos.get("id_propietario"), []),
-            "current_label": nombre_periodo,
-            "unit": "m³",
-        }
+        owner_id = datos["id_propietario"]
+        datos["consumo_grafica"] = {"series": [
+            {"title": title, "unit": unit, "current_label": nombre_periodo,
+             "owner_consumption": (datos.get(key) or {}).get("consumo_real"),
+             "neighbor_consumptions": consumos[key], "history": historicos.get((owner_id, tipo), [])}
+            for key, tipo, unit, title in suministros
+            if owner_id in viviendas and (consumos[key] or historicos.get((owner_id, tipo)))
+        ]}
 
         vivienda = re.sub(r"[^\w\s-]", "", datos["vecino"]["vivienda"]).strip()
         vivienda = re.sub(r"\s+", "_", vivienda).upper()
