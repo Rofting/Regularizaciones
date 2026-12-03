@@ -11,6 +11,7 @@ if str(CORE_DIR) not in sys.path:
 from consumption_charts import (
     FIVE_BAND_LABELS,
     consumption_band,
+    household_bands,
     adaptive_step,
     consumption_bands,
     render_consumption_charts,
@@ -27,6 +28,26 @@ class ConsumptionChartsTest(unittest.TestCase):
             consumption_bands([2, 11, 27]),
         )
         self.assertEqual(("Muy bajo", "Bajo", "Medio", "Alto", "Muy alto"), FIVE_BAND_LABELS)
+
+    def test_three_bands_use_the_same_population_for_every_home(self):
+        for own, expected in ((30, 2), (10, 0), (None, None)):
+            with self.subTest(own=own):
+                bands = household_bands(own, [30, 10])
+                self.assertEqual((12, 18), bands.limits)
+                self.assertEqual((1, 0, 1), bands.counts)
+                self.assertEqual(expected, bands.owner_index)
+        different_period = household_bands(30, [30, 100, 150])
+        self.assertNotEqual((12, 18), different_period.limits)
+        self.assertEqual(0, different_period.owner_index)
+
+    def test_band_edges_zeros_and_missing_readings(self):
+        values = [0, 12, 18, None, -2, float('nan'), float('inf')]
+        for value, expected in ((0, 0), (12, 1), (18, 2), (-2, None), (None, None)):
+            bands = household_bands(value, values, step=6)
+            self.assertEqual((1, 1, 1), bands.counts)
+            self.assertEqual(expected, bands.owner_index)
+        self.assertIsNone(household_bands(12, []).owner_index)
+        self.assertEqual((2, 0, 0), household_bands(0, [0, 0]).counts)
 
     def test_renders_unavailable_comparison_when_there_are_no_valid_neighbors(self):
         with tempfile.TemporaryDirectory() as directory:

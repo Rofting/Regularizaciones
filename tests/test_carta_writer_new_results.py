@@ -51,24 +51,11 @@ class CartaWriterNewResultsTest(unittest.TestCase):
 
 
 class CartaChartsTest(unittest.TestCase):
-    def test_tarta_separa_abonos_y_no_inventa_sectores_sin_coste(self):
-        from docx import Document
-        from carta_writer import _tarta_costes
+    def test_missing_own_reading_is_distinguished_from_zero(self):
+        from consumption_charts import household_bands
 
-        doc = Document()
-        _tarta_costes(doc, [("ACS", 37.5), ("Cuota fija", 25), ("Abono", -5)])
-        self.assertEqual(1, len(doc.inline_shapes))
-        leyenda = doc.tables[0].cell(0, 1).text
-        self.assertIn("37,50 €   (60 %)", leyenda)
-        self.assertIn("25,00 €   (40 %)", leyenda)
-        self.assertNotIn("Abono", leyenda)
-        self.assertIn("-5,00 €", doc.paragraphs[-1].text)
-        for conceptos in ([("Abono", -5)], [("Sin gastos", 0)], []):
-            with self.subTest(conceptos=conceptos):
-                doc = Document()
-                _tarta_costes(doc, conceptos)
-                self.assertEqual(0, len(doc.inline_shapes))
-                self.assertTrue(doc.paragraphs[-1].text)
+        self.assertEqual("Sin lectura propia", household_bands(None, [0, 10]).owner_label("m³"))
+        self.assertEqual("Su vivienda: Bajo (0 m³)", household_bands(0, [0, 10]).owner_label("m³"))
 
     def test_each_consumption_series_gets_its_own_chart(self):
         from docx import Document
@@ -93,8 +80,12 @@ class CartaChartsTest(unittest.TestCase):
             output = Path(directory) / "carta.docx"
             generar_carta(data, str(PROJECT_ROOT / "plantillas" / "Plantilla_Cartas.docx"), str(output))
             document = Document(str(output))
-            self.assertEqual(4, len(document.inline_shapes))
-            self.assertIn("12,00 €   (100 %)", document.inline_shapes[1]._inline.docPr.get("descr", ""))
+            self.assertEqual(3, len(document.inline_shapes))
+            paragraphs = "\n".join(p.text for p in document.paragraphs)
+            self.assertIn("Agua caliente sanitaria", paragraphs)
+            self.assertIn("Calefacción", paragraphs)
+            self.assertIn("Su vivienda: Alto (3.120 kWh)", paragraphs)
+            self.assertIn("%", paragraphs)
             self.assertEqual("Cobrado a cuenta 10,00 €. Coste real 12,00 €.",
                              document.inline_shapes[0]._inline.docPr.get("descr"))
             self.assertIn("COMPARATIVA DE CONSUMO", "\n".join(p.text for p in document.paragraphs))
