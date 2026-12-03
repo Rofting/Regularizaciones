@@ -369,7 +369,8 @@ def _parrafo(doc, texto: str, tam: float = 9, color: str = C_DARK,
 # BLOQUES DE DISEÑO
 # ---------------------------------------------------------------------------
 
-def _bloque_cabecera(doc: Document, nombre_comunidad: str, nombre_periodo: str) -> None:
+def _bloque_cabecera(doc: Document, nombre_comunidad: str,
+                     nombre_periodo: str, oficina: str = "Administración de fincas") -> None:
     """Cabecera índigo: título + comunidad + periodo."""
     tabla = doc.add_table(rows=2, cols=1)
     _sin_borde_tabla(tabla)
@@ -384,7 +385,7 @@ def _bloque_cabecera(doc: Document, nombre_comunidad: str, nombre_periodo: str) 
     c2 = tabla.rows[1].cells[0]
     _set_color_celda(c2, C_PRIMARIO_MED)
     _escribir_celda(c2,
-                    f"{nombre_comunidad.upper()}   ·   PERIODO {nombre_periodo}",
+                    f"{nombre_comunidad.upper()}   ·   PERIODO {nombre_periodo}   ·   {oficina}",
                     negrita=False, tamaño=8, color_hex=C_TEXTO_HEADER,
                     alineacion=WD_ALIGN_PARAGRAPH.CENTER, despues=1)
 
@@ -392,7 +393,7 @@ def _bloque_cabecera(doc: Document, nombre_comunidad: str, nombre_periodo: str) 
     _quitar_margen_parrafo(p, 3)
 
 
-def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> None:
+def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> tuple[float, float]:
     """Detalle compacto de conceptos canónicos sin inventar un servicio.
 
     Los conceptos llegan ya filtrados por el perfil del expediente, por lo que
@@ -444,7 +445,9 @@ def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> None:
                     alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
     _escribir_celda(row.cells[3], sign + _fmt_euros(abs(total_difference)), negrita=True,
                     tamaño=9, color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
-    _grafica_importes(doc, total_billed, total_actual)
+    p = doc.add_paragraph()
+    _quitar_margen_parrafo(p, 3)
+    return total_billed, total_actual
 
 
 def _grafica_importes(doc: Document, cobrado: float, coste: float) -> None:
@@ -511,26 +514,31 @@ def _limpiar_identidad_plantilla(doc: Document, identity: dict) -> None:
         run.font.color.rgb = _rgb(C_GRIS_ETQ)
 
 
-def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> None:
+def _caja_resultado(doc: Document, diferencia_total: float) -> None:
     """
     Caja de RESULTADO al principio: lo primero que ve el cliente.
     Explica en una frase qué significa el número.
     """
     if diferencia_total > 0.005:
         fondo, color_v = C_FONDO_PAGAR, C_ROJO
-        titulo = "Importe a pagar"
-        importe = _fmt_euros(abs(diferencia_total))
-        explica = "Se cargará en su próximo recibo de comunidad."
+        titulo  = "RESULTADO: IMPORTE A PAGAR"
+        importe = f"+ {_fmt_euros(abs(diferencia_total))}"
+        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
+                   "ha sido superior a lo cobrado a cuenta durante el año. "
+                   "La diferencia se cargará en su próximo recibo de comunidad.")
     elif diferencia_total < -0.005:
         fondo, color_v = C_FONDO_DEVOLVER, C_VERDE
-        titulo = "Importe a su favor"
-        importe = _fmt_euros(abs(diferencia_total))
-        explica = "Se abonará en su próximo recibo de comunidad."
+        titulo  = "RESULTADO: IMPORTE A SU FAVOR"
+        importe = f"− {_fmt_euros(abs(diferencia_total))}"
+        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
+                   "ha sido inferior a lo cobrado a cuenta durante el año. "
+                   "La diferencia se abonará en su próximo recibo de comunidad.")
     else:
         fondo, color_v = C_FONDO_CERO, C_PRIMARIO
-        titulo = "Sin diferencia"
+        titulo  = "RESULTADO: SIN DIFERENCIA"
         importe = _fmt_euros(0)
-        explica = "Lo cobrado coincide con el coste real."
+        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
+                   "coincide con lo cobrado a cuenta durante el año. No hay regularización.")
 
     tabla = doc.add_table(rows=2, cols=2)
     _sin_borde_tabla(tabla)
@@ -539,26 +547,28 @@ def _caja_resultado(doc: Document, diferencia_total: float, vivienda: str) -> No
 
     c_tit = tabla.rows[0].cells[0]
     _set_color_celda(c_tit, fondo)
-    _escribir_celda(c_tit, f"Vivienda {vivienda}\n{titulo}", negrita=True, tamaño=12,
+    _escribir_celda(c_tit, titulo, negrita=True, tamaño=11,
                     color_hex=C_DARK, despues=0)
 
     c_imp = tabla.rows[0].cells[1]
     _set_color_celda(c_imp, fondo)
-    _escribir_celda(c_imp, importe, negrita=True, tamaño=24,
+    _escribir_celda(c_imp, importe, negrita=True, tamaño=14,
                     color_hex=color_v,
                     alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
 
     c_exp = tabla.rows[1].cells[0].merge(tabla.rows[1].cells[1])
     _set_color_celda(c_exp, fondo)
-    _escribir_celda(c_exp, explica, negrita=False, tamaño=10,
-                    color_hex=C_DARK, despues=2)
+    _escribir_celda(c_exp, explica, negrita=False, tamaño=8,
+                    color_hex=C_GRIS_ETQ, despues=1)
 
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, 3)
 
 
-def _bloque_info(doc: Document, fecha_str: str, propietario: str, participacion_registral,
-                 coeficiente_aplicado, fecha_ini: str, fecha_fin: str) -> None:
+def _bloque_info(doc: Document, fecha_str: str, vivienda: str,
+                 propietario: str, participacion_registral,
+                 coeficiente_aplicado, periodo: str,
+                 fecha_ini: str, fecha_fin: str, n_vecinos: int) -> None:
     """Ficha del propietario en dos columnas de etiqueta|valor."""
     registral_txt = (
         f"{participacion_registral:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
@@ -570,6 +580,7 @@ def _bloque_info(doc: Document, fecha_str: str, propietario: str, participacion_
     )
     pares = [
         ("Propietario/a", propietario,             "Fecha",   fecha_str),
+        ("Vivienda",      vivienda,                "Periodo", periodo),
         ("Participación registral", registral_txt, "Coeficiente aplicado", aplicado_txt),
         ("Desde", _fmt_fecha_es(fecha_ini), "Hasta", _fmt_fecha_es(fecha_fin)),
     ]
@@ -1146,26 +1157,40 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     fecha_str = f"{city}, {fecha_text}" if city else fecha_text
 
     # 1. CABECERA
-    _bloque_cabecera(doc, nombre_comunidad, nombre_periodo)
+    _bloque_cabecera(
+        doc, nombre_comunidad, nombre_periodo,
+        identity.get("office_name", "Administración de fincas"),
+    )
 
     # 2. RESULTADO DESTACADO (lo más importante, primero)
-    _caja_resultado(doc, total_general, vecino["vivienda"])
+    _caja_resultado(doc, total_general)
 
     # 3. FICHA DEL PROPIETARIO
     _bloque_info(doc,
                  fecha_str   = fecha_str,
+                 vivienda    = vecino["vivienda"],
                  propietario = vecino["nombre"],
                  participacion_registral = vecino.get("participacion_registral", vecino.get("coeficiente")),
                  coeficiente_aplicado = vecino.get("coeficiente_aplicado"),
+                 periodo     = nombre_periodo,
                  fecha_ini   = periodo.get("fecha_inicio") or "",
-                 fecha_fin   = periodo.get("fecha_fin") or "")
+                 fecha_fin   = periodo.get("fecha_fin") or "",
+                 n_vecinos   = medias.get("n_vecinos", 0))
 
-    _parrafo(doc, "Regularización según el acuerdo de la última Junta General.",
-             tam=8.5, color=C_GRIS_ETQ, despues=5)
+    # 4. INTRO BREVE (una línea)
+    intro = (
+        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
+        f"del periodo {nombre_periodo} con los conceptos detallados a continuación."
+        if conceptos_activos else
+        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
+        f"de Calefacción y ACS del periodo {nombre_periodo} según las lecturas de su contador individual."
+    )
+    _parrafo(doc, intro, tam=8.5, despues=6)
 
+    chart_amounts = None
     # 5. DETALLE COMBINADO (una sola tabla: calefacción + ACS)
     if conceptos_activos:
-        _tabla_conceptos_activos(doc, conceptos_activos)
+        chart_amounts = _tabla_conceptos_activos(doc, conceptos_activos)
     else:
         _tabla_suministros_combinada(doc, calef, acs)
         # 5b. CUOTA FIJA (si la comunidad la regulariza)
@@ -1179,9 +1204,19 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
         if total.get("cobrado") is not None and total.get("real") is not None:
             cobrado = total["cobrado"] + sum(cf["cobrado"] for cf in cuota_fija.values())
             coste = total["real"] + sum(cf["real"] for cf in cuota_fija.values())
-            _grafica_importes(doc, cobrado, coste)
+            chart_amounts = cobrado, coste
 
-    # 6. COMPARATIVA DE CONSUMO (franjas de vecinos + histórico propio)
+    # 6. CIERRE Y FIRMA
+    _parrafo(doc,
+             "Puede verificar los datos con sus recibos y comunicarnos cualquier discrepancia "
+             "en un plazo de 30 días. Quedamos a su disposición. Reciba un cordial saludo.",
+             tam=8.5, despues=4)
+    _parrafo(doc, identity.get("signature", "La Administración"),
+             tam=8.5, negrita=True, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
+
+    # 7. GRÁFICAS AL FINAL DE LA CARTA
+    if chart_amounts is not None:
+        _grafica_importes(doc, *chart_amounts)
     grafica = datos.get("consumo_grafica") or {}
     series = list(grafica.get("series", [grafica] if grafica else []))
     if series and render_consumption_charts:
@@ -1195,13 +1230,6 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
             calef_cob, calef_real = calef.get("importe_cobrado", 0.0), calef.get("importe_real", 0.0)
             acs_cob, acs_real = acs.get("importe_cobrado", 0.0), acs.get("importe_real", 0.0)
             _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real)
-
-    # 7. CIERRE Y FIRMA (compacto)
-    _parrafo(doc,
-             "Revise sus recibos y comuníquenos cualquier discrepancia en un plazo de 30 días.",
-             tam=8.5, despues=4)
-    _parrafo(doc, identity.get("signature", "La Administración"),
-             tam=8.5, negrita=True, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
 
     doc.save(ruta_salida)
     return ruta_salida
