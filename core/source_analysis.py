@@ -10,20 +10,23 @@ import sqlite3
 import unicodedata
 import calendar
 from datetime import date, datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from document_classifier import DocumentClassification, classify_document
+from document_classifier import (DocumentClassification, classify_document,
+                                 MIXED_ENERGY_MESSAGE, is_totalenergies_dual_invoice)
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
 from invoice_extractors import FieldEvidence
-from invoice_extractors import extract_invoice_fields
+from invoice_extractors import (extract_invoice_fields, extract_totalenergies_gas_m3, extract_totalenergies_joint_amounts,
+                              extract_totalenergies_period_kwh, extract_totalenergies_split_amounts)
 from provider_registry import (
     ProviderMatch,
     ProviderProfile,
     find_tax_ids,
+    issuer_identity_text,
     load_provider_registry,
     profile_for_name,
     provider_registry_from_payload,
@@ -59,7 +62,7 @@ class SourceAnalysis:
     disposition: str = "operational"
     provider_key: str | None = None
     field_evidence: Mapping[str, FieldEvidence] = field(default_factory=dict)
-    analysis_version: str = "source-analysis-v2"
+    analysis_version: str = "source-analysis-v3"
 
     def __post_init__(self) -> None:
         evidence = dict(self.field_evidence)
@@ -70,12 +73,16 @@ class SourceAnalysis:
         object.__setattr__(self, "required_fields", tuple(self.required_fields))
         object.__setattr__(self, "field_evidence", MappingProxyType(evidence))
 
+    @staticmethod
+    def invoice_required_fields(provider_key: str | None) -> tuple[str, ...]:
+        return (*INVOICE_FIELDS, "num_factura") if provider_key == "AGUA_ZARAGOZA" else INVOICE_FIELDS
+
     @classmethod
     def invoice(cls, candidates: Mapping[str, str | None] | None = None, *, locator=None,
                 confidence: str = "high", provider_key: str | None = None,
                 field_evidence: Mapping[str, FieldEvidence] | None = None) -> "SourceAnalysis":
         return cls(
-            "invoice", confidence, candidates or {}, INVOICE_FIELDS, locator,
+            "invoice", confidence, candidates or {}, cls.invoice_required_fields(provider_key), locator,
             provider_key=provider_key, field_evidence=field_evidence or {},
         )
 
@@ -124,6 +131,65 @@ _GENERIC_TOTAL_PATTERN = re.compile(
     r"(?P<valor>\d{1,3}(?:\.\d{3})*,\d{2}|\d+\.\d{2})",
     re.IGNORECASE,
 )
+
+
+def _mixed_energy_analysis(locator: SourceLocator | None, text: str, detail_text: str = "") -> SourceAnalysis:
+    import datetime
+    from document_classifier import normalize_detection_text
+
+    normalized = normalize_detection_text(text + '\n' + detail_text)
+    values = {"proveedor": "TotalEnergies"}
+    issued = set()
+    for day, month, year in re.findall(r'\bFECHA\s+(?:DE\s+)?EMISION\s*[:.]?\s*(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b', normalized):
+        try:
+            issued.add(datetime.date(int(year), int(month), int(day)).isoformat())
+        except ValueError:
+            continue
+    if len(issued) == 1:
+        values['fecha_factura'] = issued.pop()
+    details = []
+    for key, label, pattern in (("electricidad", "Electricidad", r"(?:ELEC(?:TRICIDAD)?|LUZ)"),
+                                ("gas", "Gas", r"GAS(?:\s+NATURAL)?"),
+                                ("servicios", "Servicios", r"SERV(?:ICIOS?)?")):
+        date_pattern = r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})"
+        heading = r"\bPERIODO\s+(?:DE\s+)?FACTURACION\s+(?:DE\s+)?" + pattern
+        heading = rf'(?:{heading}|\b{pattern}\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N)'
+        spans = set()
+        for hit in re.finditer(heading + r"[.:\s-]*(?:DEL?\s+)?" + date_pattern
+                               + r"\s*(?:[-–—]|AL?)\s*" + date_pattern, normalized):
+            d1,m1,y1,d2,m2,y2 = map(int,hit.groups())
+            try:
+                start = datetime.date(y1,m1,d1)
+                end = datetime.date(y2,m2,d2)
+            except ValueError:
+                continue
+            if end >= start:
+                spans.add((start,end))
+        if len(spans) == 1:
+            start,end = spans.pop()
+            span = f"{start:%d/%m/%Y} – {end:%d/%m/%Y}"
+            values['periodo_' + key] = span
+            details.append(f"{label}: {span}.")
+            if key in ('electricidad', 'gas'):
+                source = normalize_detection_text(detail_text) if detail_text else normalized
+                kwh = extract_totalenergies_period_kwh(source, key.upper(), span)
+                if kwh is not None:
+                    values['consumo_kwh_' + key] = kwh
+                    if key == 'gas':
+                        volume = extract_totalenergies_gas_m3(source, kwh)
+                        if volume is not None:
+                            values['consumo_m3_gas'] = volume
+    amounts = extract_totalenergies_joint_amounts(normalized)
+    if amounts:
+        values.update(amounts)
+        values.update(extract_totalenergies_split_amounts(normalize_detection_text(detail_text or text),
+                                                      amounts["importe_electricidad_y_servicios"]))
+        for key, label in (("importe_electricidad_y_servicios", "Electricidad y servicios"),
+                           ("importe_gas", "Gas"), ("total_documento_conjunto", "Total del documento")):
+            details.append(f"{label}: {amounts[key].replace('.', ',')} €.")
+    message = ' '.join(('TotalEnergies.', *details, MIXED_ENERGY_MESSAGE))
+    return SourceAnalysis('invoice', 'medium', values, locator=locator,
+                          review_message=message, disposition='mixed_energy_supply')
 
 
 def classify_generic_invoice_text(text: str, *, locator: SourceLocator | None = None) -> SourceAnalysis | None:
@@ -193,6 +259,8 @@ def analyse_pdf(path: Path, *, pdf_processor=None, community_code: str | None = 
         locator = _locator_from_mapping(result, {})
         reason = _string_value(result.get("motivo"))
         detail = _string_value(result.get("detalle"))
+        if reason == "FACTURA_VARIOS_SUMINISTROS":
+            return _mixed_energy_analysis(locator, str(result.get("fragment") or ""))
         if reason == "COMUNIDAD_NO_COINCIDE":
             detected = _string_value(result.get("codigo_comunidad_detectado"))
             return SourceAnalysis.informational(
@@ -369,8 +437,9 @@ def learn_issuer_tax_id(
     learned = load_learned_tax_ids(connection)
     owners = {tax_id: profile.key for profile in registry.values() for tax_id in profile.tax_ids}
     owners.update(learned)
+    identity, _ = issuer_identity_text(text)
     candidates = [
-        tax_id for tax_id in find_tax_ids(text)
+        tax_id for tax_id in find_tax_ids(identity)
         if not tax_id.startswith("H") and tax_id not in communities
         and owners.get(tax_id, provider_key) == provider_key
     ]
@@ -553,9 +622,54 @@ def analyse_pdf_pipeline(
         detail = str(extraction.diagnostics.get("detail") or "No se obtuvo texto legible.")
         return SourceAnalysis.unknown(detail, locator=locator)
 
+    match = None
+    if classification.kind in {"invoice", "credit_note", "reading", "bank_receipt"}:
+        if provider_registry is None:
+            if providers is not None:
+                provider_registry = provider_registry_from_payload(providers)
+            else:
+                catalog = ApplicationPaths.resolve().home / "config" / "proveedores.json"
+                provider_registry = load_provider_registry(catalog) if catalog.is_file() else {}
+        match = resolve_provider(
+            provider_registry, extraction.text, path.name, classification.kind,
+            learned_tax_ids=load_learned_tax_ids(connection),
+        )
+
     informational = _informational_classification(classification, locator)
     if informational is not None:
-        return informational
+        return replace(informational, provider_key=match.provider_key) if match else informational
+
+    if is_totalenergies_dual_invoice(extraction.text):
+        mixed = _mixed_energy_analysis(locator, extraction.text)
+        if text_extractor is not None and provider_detail_extractor is None:
+            return mixed
+
+        text = extraction.text
+        for page, needed in ((2, ('importe_electricidad', 'consumo_kwh_electricidad')),
+                             (3, ('consumo_kwh_gas', 'consumo_m3_gas'))):
+            if all(key in mixed.candidates for key in needed):
+                continue
+
+            def extract_page(document_path, _max_pages, page=page):
+                import time
+                started = time.monotonic()
+                detail = (provider_detail_extractor(document_path, page, page) if provider_detail_extractor
+                          else extract_ocr_page_with_timeout(document_path, page, 25))
+                return TextExtraction(detail, 'invoice_page_ocr' if detail else 'no_text', (page,), {},
+                                      int((time.monotonic() - started) * 1000), False)
+
+            detail = get_document_text(connection, path, extractor_version=f'invoice-ocr-page:{page}:v1',
+                                       max_pages=page, extractor=extract_page)
+            if detail.text.strip():
+                updated = _mixed_energy_analysis(locator, text, detail.text)
+                previous_kwh = mixed.candidates.get('consumo_kwh_gas')
+                if (page == 3 and previous_kwh is not None and 'consumo_m3_gas' in updated.candidates
+                        and updated.candidates.get('consumo_kwh_gas') != previous_kwh):
+                    continue
+                # Una página parcial solo completa los campos que faltan.
+                mixed = replace(updated, candidates={**updated.candidates, **mixed.candidates})
+                text += '\n' + detail.text
+        return mixed
 
     if classification.kind == "owners":
         return SourceAnalysis.owners(locator=locator)
@@ -563,7 +677,7 @@ def analyse_pdf_pipeline(
     if classification.kind == "reading":
         generic = _generic_reading_from_pdf(path, extraction.text, locator, connection)
         if generic is not None:
-            return generic
+            return replace(generic, provider_key=match.provider_key) if match else generic
 
         def process_preloaded(_path, selected_community):
             from lector_pdf import procesar_archivo
@@ -582,6 +696,8 @@ def analyse_pdf_pipeline(
             community_code=community_code,
             providers=providers,
         )
+        if match and legacy.kind == "reading":
+            return replace(legacy, provider_key=match.provider_key)
         return legacy
 
     if classification.kind not in {"invoice", "credit_note"}:
@@ -591,20 +707,6 @@ def analyse_pdf_pipeline(
                 return generic
         return SourceAnalysis.unknown(locator=locator)
 
-    if provider_registry is None:
-        if providers is not None:
-            provider_registry = provider_registry_from_payload(providers)
-        else:
-            provider_registry = load_provider_registry(
-                ApplicationPaths.resolve().home / "config" / "proveedores.json"
-            )
-    match = resolve_provider(
-        provider_registry,
-        extraction.text,
-        path.name,
-        classification.kind,
-        learned_tax_ids=load_learned_tax_ids(connection),
-    )
     if match is None and forced_provider:
         confirmed = profile_for_name(provider_registry, forced_provider)
         if confirmed is not None:
@@ -616,6 +718,8 @@ def analyse_pdf_pipeline(
             start_page=2, include_detail=False,
             page_extractor=provider_detail_extractor,
         )
+        if is_totalenergies_dual_invoice(generic_text):
+            return _mixed_energy_analysis(locator, generic_text)
         bundle = extract_invoice_fields(generic_profile, generic_text)
         return SourceAnalysis.invoice(
             {"proveedor": forced_provider} if forced_provider else None,
@@ -678,6 +782,8 @@ def analyse_pdf_pipeline(
         page_extractor=provider_detail_extractor,
     )
 
+    if is_totalenergies_dual_invoice(provider_text):
+        return _mixed_energy_analysis(locator, provider_text)
     bundle = extract_invoice_fields(profile, provider_text)
     candidates = {name: item.value for name, item in bundle.fields.items()}
     evidence = dict(bundle.fields)
@@ -685,6 +791,11 @@ def analyse_pdf_pipeline(
         profile, provider_text, locator,
     )
     specialised = profile.key in {"AGUA_ZARAGOZA", "NATURGY_CLIENTES_GAS"}
+    if profile.key in {"ENDESA_LUZ_GENERAL", "ENDESA_LUZ_COMUNIDAD"} and legacy_candidates.get("consumo_kwh"):
+        # The period total is labelled explicitly. A later chart shows the annual consumption.
+        candidates["consumo_kwh"] = legacy_candidates["consumo_kwh"]
+        if "consumo_kwh" in legacy_evidence:
+            evidence["consumo_kwh"] = legacy_evidence["consumo_kwh"]
     for name, value in legacy_candidates.items():
         if specialised and value not in (None, ""):
             candidates[name] = value
@@ -695,6 +806,9 @@ def analyse_pdf_pipeline(
             evidence[name] = item
         else:
             evidence.setdefault(name, item)
+    if profile.key == "AGUA_ZARAGOZA" and not legacy_candidates.get("num_factura"):
+        candidates["num_factura"] = None
+        evidence.pop("num_factura", None)
     return SourceAnalysis.invoice(
         candidates,
         locator=locator,

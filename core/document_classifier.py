@@ -26,6 +26,25 @@ def normalize_detection_text(value: str) -> str:
     return re.sub(r"\s+", " ", ascii_text.upper()).strip()
 
 
+MIXED_ENERGY_MESSAGE = (
+    'Factura conjunta de electricidad y gas. Revisa los periodos e importes de cada suministro antes del reparto.'
+)
+
+
+def is_totalenergies_dual_invoice(text: str) -> bool:
+    value = normalize_detection_text(text)
+    if not re.search(r'\bTOTAL\s*ENERGIES\b', value):
+        return False
+    electric = r'\bFACTURA\s+(?:DE\s+)?(?:ELECTRICIDAD|LUZ)(?:\s+Y\s+SERVICIOS)?\s+N[Oº°.]'
+    gas = r'\bFACTURA\s+(?:DE\s+)?GAS(?:\s+NATURAL)?\s+N[Oº°.]'
+    if re.search(electric,value) and re.search(gas,value):
+        return True
+    period = r'\bPERIODO\s+(?:DE\s+)?FACTURACION\s+(?:DE\s+)?'
+    date = r'[.:\s-]*(?:DEL?\s+)?\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b'
+    return bool(re.search(period + r'(?:ELEC(?:TRICIDAD)?|LUZ)' + date, value)
+                and re.search(period + r'GAS(?:\s+NATURAL)?' + date, value))
+
+
 def _contains(text: str, *patterns: str) -> tuple[str, ...]:
     return tuple(pattern for pattern in patterns if re.search(pattern, text, re.IGNORECASE))
 
@@ -73,7 +92,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
         r"\bFACTURA\b",
         r"\bFACTURA\s*(?:N[OU]|NUMERO|N[º°])\b",
         r"\bN[º°]\s*FACTURA\b",
-        r"\bNUMERO DE FACTURA\b",
+        r"\bNUMERO\s*DE\s*FACTURA\b",
         r"\bFACTURA SIMPLIFICADA\b",
         r"\bINVOICE\b",
     )
@@ -83,7 +102,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
         r"\bIVA\b",
         r"\bTOTAL(?:\s+A\s+PAGAR)?\b",
         r"\bIMPORTE TOTAL\b",
-        r"\bFECHA(?:\s+DE)?\s+(?:EMISION\s+(?:DE\s+)?)?FACTURA\b",
+        r"\bFECHA(?:\s*DE)?\s*(?:EMISION\s+(?:DE\s+)?)?FACTURA\b",
         r"\bFECHA DE EMISION\b",
         r"\bPERIODO\s+(?:DE\s+)?FACTURACION\b",
         r"\bVENCIMIENTO\b",

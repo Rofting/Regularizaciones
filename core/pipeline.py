@@ -581,7 +581,8 @@ def procesar_todo(codigo_comunidad: str = None,
 
         # 4. Cartas por periodo
         if hacer_cartas and carta_writer and rutas["plantilla_cartas"].exists():
-            for id_per in sorted(periodos_tocados):
+            periodos_listos = periodos_tocados.difference(r_x.get("periodos_pendientes_revision", ()))
+            for id_per in sorted(periodos_listos):
                 nom_per = con.execute(
                     "SELECT nombre FROM periodos WHERE id_periodo=?",
                     (id_per,)).fetchone()

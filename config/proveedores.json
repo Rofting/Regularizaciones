@@ -40,6 +40,7 @@
       "nombre_display": "Endesa Energía — Luz comunidad (mercado libre)",
       "tipo_suministro": "ELECTRICIDAD",
       "unidad_consumo": "kWh",
+      "campos_con_puntos_millares": ["consumo_kwh"],
       "_notas": "Factura de luz mercado libre. CUPS terminado en RR0F o PS0F. PDF de doble columna — texto puede venir sin espacios entre palabras de columnas adyacentes.",
       "firmas_identificacion": [
         "Tu Luz",
@@ -47,7 +48,7 @@
       ],
       "_cups_nota": "Si el CUPS termina en RR0F es la luz de la comunidad. Si termina en PS0F es la otra zona común.",
       "regex": {
-        "num_factura": "Nº\\s*factura[:\\s]+(?P<valor>[A-Z0-9]+)",
+        "num_factura": "\\bN(?:[.º°o�]{1,2}|[uú]mero)?[^\\S\\r\\n]*(?:de[^\\S\\r\\n]+)?factura\\b[^\\S\\r\\n]*[:#-]?[^\\S\\r\\n]*(?P<valor>(?=[A-Z0-9/_-]*\\d)[A-Z0-9][A-Z0-9/_-]{1,30})(?![A-Z0-9/_.,-])",
         "fecha_factura": "Fecha\\s*emisi[oó]n\\s*factura[:\\s]+(?P<valor>\\d{2}/\\d{2}/\\d{4})",
         "fecha_inicio": "Periododefacturaci[oó]n:del\\s*(?P<valor>\\d{2}/\\d{2}/\\d{4})",
         "fecha_fin": "Periododefacturaci[oó]n:del\\s*\\d{2}/\\d{2}/\\d{4}\\s*a\\s*(?P<valor>\\d{2}/\\d{2}/\\d{4})",
@@ -67,9 +68,17 @@
       ]
     },
     "ENDESA_LUZ_GENERAL": {
+      "issuer_tax_ids": [
+        "A81948077"
+      ],
+      "issuer_invoice_heading": "^\\s*FACTURA\\s+(?:DE\\s+)?(?:ELECTRICIDAD|LUZ)\\b",
+      "excluded_signatures": [
+        "(?:AVISO|RECORDATORIO)\\s+DE\\s+PAGO|FACTURA\\s+PENDIENTE"
+      ],
       "nombre_display": "Endesa Energía — Electricidad (formato general)",
       "tipo_suministro": "ELECTRICIDAD",
       "unidad_consumo": "kWh",
+      "campos_con_puntos_millares": ["consumo_kwh"],
       "_notas": "Factura de Endesa Energía identificada por empresa, CIF e indicios de factura. No depende de un CUPS concreto para poder reutilizarse en otras comunidades.",
       "firmas_identificacion": [
         "Endesa\\s*Energ[ií�]a"
@@ -77,10 +86,10 @@
       "firmas_requeridas": [
         "CIF\\s*A81948077",
         "(?:DATOS\\s*DE\\s*LA\\s*FACTURA|RESUMEN\\s*DE\\s*LA\\s*FACTURA)",
-        "N[º°o�]?\\s*factura\\s*:"
+        "\\bN(?:[.º°o�]{1,2}|[uú]mero)?[^\\S\\r\\n]*(?:de[^\\S\\r\\n]+)?factura\\b"
       ],
       "regex": {
-        "num_factura": "N[º°o�]?\\s*factura[:\\s]*(?P<valor>[A-Z0-9]+)",
+        "num_factura": "\\bN(?:[.º°o�]{1,2}|[uú]mero)?[^\\S\\r\\n]*(?:de[^\\S\\r\\n]+)?factura\\b[^\\S\\r\\n]*[:#-]?[^\\S\\r\\n]*(?P<valor>(?=[A-Z0-9/_-]*\\d)[A-Z0-9][A-Z0-9/_-]{1,30})(?![A-Z0-9/_.,-])",
         "fecha_factura": "Fecha\\s*emisi[oó�]n\\s*factura[:\\s]*(?P<valor>\\d{2}/\\d{2}/\\d{4})",
         "fecha_inicio": "Periodo\\s*de\\s*facturaci[oó�]n:\\s*del\\s*(?P<valor>\\d{2}/\\d{2}/\\d{4})",
         "fecha_fin": "Periodo\\s*de\\s*facturaci[oó�]n:\\s*del\\s*\\d{2}/\\d{2}/\\d{4}\\s*a\\s*(?P<valor>\\d{2}/\\d{2}/\\d{4})",
@@ -169,6 +178,9 @@
       }
     },
     "METRIGEST_ACS": {
+      "required_signatures": [
+        "\\bACS\\b"
+      ],
       "nombre_display": "Metrigest — Resumen lecturas ACS",
       "tipo_suministro": "LECTURA_ACS",
       "unidad_consumo": "m3",
@@ -185,6 +197,9 @@
       "regex_linea_vecino": "^(?P<vivienda>[A-Z]{2}\\d{2}\\s+[^-]+)\\s+-\\s+(?P<nombre>[^\\n]+)\\n(?:ACS|CALEFACCION)\\s+(?P<fecha_ant>\\d{2}/\\d{2}/\\d{4})\\s+(?P<val_ant>[\\d,\\.]+)\\s+(?P<fecha_act>\\d{2}/\\d{2}/\\d{4})\\s+(?P<val_act>[\\d,\\.]+)\\s+(?P<consumo>[\\d,\\.]+)\\s+(?P<unidad>M3|kWh)"
     },
     "METRIGEST_CALEF": {
+      "required_signatures": [
+        "\\bCALEFACCI[ÓO]N\\b"
+      ],
       "nombre_display": "Metrigest — Resumen lecturas Calefacción",
       "tipo_suministro": "LECTURA_CALEF",
       "unidad_consumo": "kWh",
@@ -216,8 +231,8 @@
         "TOTAL A PAGAR AYUNTAMIENTO"
       ],
       "regex": {
-        "num_factura": "FACTURA\\s+N[eº°o]\\s+(?P<valor>\\S+)",
-        "fecha_factura": "en su cuenta el\\s+(?P<valor>\\d{2}-\\d{2}-\\d{4})",
+        "num_factura": "(?:\\bfactura[^\\S\\r\\n]+n(?:[.º°o]{1,3}|[uú]mero)|\\bn[uú]mero[^\\S\\r\\n]+de[^\\S\\r\\n]+factura)[^\\S\\r\\n]*[:#]?[^\\S\\r\\n]*(?P<valor>(?!\\d{1,2}[-./]\\d{1,2}[-./]\\d{2,4}\\b)(?=[A-Z0-9./_-]*\\d)[A-Z0-9]+(?:[./_-][A-Z0-9]+)*)(?![\\w/.,-]|[^\\S\\r\\n]*(?:€|EUR\\b))",
+        "fecha_factura": "fecha\\s+(?:de\\s+)?(?:emisi[oó�]n|factura)\\s*[:.]?\\s*(?P<valor>\\d{2}[./-]\\d{2}[./-](?:\\d{4}|\\d{2}))(?!\\d)",
         "fecha_inicio": "(?:del\\s+|Lectura\\s+anterior[\\s\\S]{0,100}?)(?P<valor>\\d{2}[–-]\\d{2}[–-]\\d{2,4})",
         "fecha_fin": "(?:al\\s+|[UÚu�]ltima\\s+lectura[\\s\\S]{0,100}?)(?P<valor>\\d{2}[–-]\\d{2}[–-]\\d{2,4})",
         "dias_facturados": "Dias\\s+de\\s+facturacion\\s+(?P<valor>\\d+)",
@@ -227,8 +242,8 @@
         "iva": "IVA\\s+\\(\\d+%\\)\\s+de\\s+[\\d\\.,]+\\s+(?P<valor>[\\d\\.,]+)",
         "importe_total": "TOTAL\\s+A\\s+PAGAR\\s+(?P<valor>[\\d\\.,]+)",
         "cups": "N[eº°o]\\s+de\\s+p[oó]liza\\s+(?P<valor>\\d+)",
-        "lec_ini": "Lectura\\s+anterior\\s+\\(m.\\)\\s+(?P<valor>[\\d]{1,3}\\.[\\d]{3})",
-        "lec_fin": "[UÚu]ltima\\s+lectura\\s+\\(m.\\)\\s+(?P<valor>[\\d]{1,3}\\.[\\d]{3})"
+        "lec_ini": "\\bLectura\\s+anterior\\s*\\(m.{0,3}\\)\\s*(?P<valor>\\d{1,3}(?:\\.\\d{3})+|\\d+)\\b",
+        "lec_fin": "(?:[uúü�]?ltima\\s+lectura|lectura\\s+(?:actual|final))\\s*\\(m.{0,3}\\)\\s*(?P<valor>\\d{1,3}(?:\\.\\d{3})+|\\d+)\\b"
       },
       "regex_preferidos": {
         "fecha_factura": [
@@ -236,6 +251,12 @@
         ],
         "importe_total": [
           "(?im)^TOTAL\\s+A\\s+PAGAR\\s*$\\s*(?P<valor>[\\d.,]+)"
+        ],
+        "fecha_inicio": [
+          "\\blectura\\s+anterior\\s*(?:\\(\\s*m[^\\r\\n)]{0,3}\\))?\\s*[:|]?\\s*(?:\\d{1,3}(?:\\.\\d{3})+|\\d+)(?:[,.]\\d+)?\\s*(?:[/|]\\s*)?(?P<valor>\\d{2}[./-]\\d{2}[./-](?:\\d{4}|\\d{2}))(?!\\d)"
+        ],
+        "fecha_fin": [
+          "(?:[uúü�]?ltima\\s+lectura|lectura\\s+(?:actual|final))\\s*(?:\\(\\s*m[^\\r\\n)]{0,3}\\))?\\s*[:|]?\\s*(?:\\d{1,3}(?:\\.\\d{3})+|\\d+)(?:[,.]\\d+)?\\s*(?:[/|]\\s*)?(?P<valor>\\d{2}[./-]\\d{2}[./-](?:\\d{4}|\\d{2}))(?!\\d)"
         ]
       }
     },
@@ -271,14 +292,15 @@
         "bocas"
       ],
       "regex": {
-        "num_factura": "(?:CAT|FAC|INV)-(?P<valor>[\\w/]+)",
+        "num_factura": "\\b(?P<valor>(?:CAT|FAC|INV)[/-](?=[A-Z0-9/-]*\\d)[A-Z0-9]+(?:[/-][A-Z0-9]+)*)\\b",
         "fecha_factura": "(?:CAT|FAC|INV)-[\\w/]+\\s+(?P<valor>\\d{2}/\\d{2}/\\d{4})",
         "fecha_inicio": "desde\\s+(?P<valor>\\d{2}/\\d{2}/\\d{2,4})",
         "fecha_fin": "hasta\\s+el\\s+(?P<valor>\\d{2}/\\d{2}/\\d{2,4})",
         "iva": "I\\.V\\.A\\.\\s+\\d+%(?P<resto>[.\\s\\d,]+€)",
         "importe_total": "TOTAL\\s+FACTURA\\s+[.\\s]+(?P<valor>[\\d.,\\s]+)€"
       },
-      "importe_tiene_puntos_decorativos": true
+      "importe_tiene_puntos_decorativos": true,
+      "regex_periodo_mes_facturado": "\\bcoste\\s+(?:de\\s+)?(?:la\\s+)?energ[ií]a\\s+el[eé]ctrica(?:\\s+(?:del\\s+|de\\s+)?mes\\s+de)?\\s+(?P<mes>[A-Za-zÁÉÍÓÚáéíóú]+)\\s+de\\s+(?P<anio>20\\d{2})\\b"
     },
     "LEBAL_LIMPIEZA": {
       "nombre_display": "Limpieza Lebal y Jardinería Lebal SLU",
@@ -343,6 +365,7 @@
       }
     },
     "NATURGY_CLIENTES_GAS": {
+      "issuer_invoice_heading": "^\\s*FACTURA\\s+(?:DE\\s+)?GAS\\b",
       "nombre_display": "Naturgy Clientes S.A.U. — Gas mercado libre",
       "tipo_suministro": "GAS",
       "unidad_consumo": "kWh",
@@ -377,6 +400,19 @@
         "consumo_kwh": "(?:Consumo\\s+gas\\s+|Consumo\\s*kWh\\s*:\\s*(?:\\d+\\s+)?)(?P<valor>[\\d.,]+)\\s*kWh",
         "importe_total": "Total\\s*a\\s*pagar\\s*(?P<valor>[\\d.,\\s]+)\\s*(?:€|�)?"
       }
+    },
+    "TOTALENERGIES_ELECTRICIDAD": {
+      "nombre_display": "TotalEnergies Electricidad y Gas España S.A.U. — Electricidad",
+      "tipo_suministro": "ELECTRICIDAD",
+      "unidad_consumo": "kWh",
+      "firmas_identificacion": [
+        "TotalEnergies",
+        "totalenergies\\.es"
+      ],
+      "firmas_requeridas": [
+        "\\bFactura\\s+(?:de\\s+)?(?:electricidad|luz)\\b"
+      ],
+      "firma_exclusion": "(?:AVISO|RECORDATORIO)\\s+DE\\s+PAGO|FACTURA\\s+PENDIENTE"
     },
     "TOTALENERGIES_GAS": {
       "nombre_display": "TotalEnergies Electricidad y Gas España S.A.U. — Gas",

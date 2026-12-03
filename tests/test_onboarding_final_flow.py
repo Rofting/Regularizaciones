@@ -211,6 +211,9 @@ class CanonicalTemplateHeadersTest(unittest.TestCase):
                         tuple(workbook[sheet][f"{column}7"].value for column in "GHIJ"),
                     )
                 for sheet in ("GAS", "AGUA", "ELECTRICIDAD"):
+                    for col in ("B", "D", "E"):
+                        for row in (10, 30):
+                            self.assertEqual("dd/mm/yyyy", workbook[sheet][f"{col}{row}"].number_format)
                     self.assertEqual(("Total", "Proveedor"),
                                      (workbook[sheet]["I9"].value, workbook[sheet]["J9"].value))
             finally:

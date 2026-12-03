@@ -19,7 +19,7 @@ from typing import Callable, Mapping
 # v2 invalidated early cached failures created before the bundled OCR path was
 # available. A document is re-read once and subsequent reanalyses reuse the
 # successful text instead of falling back to the slow legacy reader forever.
-TEXT_EXTRACTOR_VERSION = "document-text-v4"  # v4: preparación de escaneos
+TEXT_EXTRACTOR_VERSION = "document-text-v5"  # v4: preparación de escaneos
 _TEXT_PDF_MAX_PAGES = 6
 
 
@@ -149,6 +149,7 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
 
     text_parts: list[str] = []
     pages: list[int] = []
+    mixed_cover = False
     try:
         import pdfplumber
 
@@ -157,6 +158,12 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
             # page; only the slow OCR path is limited to ``max_pages``.
             for number, page in enumerate(pdf.pages[:max(max_pages, _TEXT_PDF_MAX_PAGES)], start=1):
                 page_text = page.extract_text() or ""
+                # A caption can be selectable while the invoice itself is a scanned image.
+                if number == 1 and 0 < len(" ".join(page_text.split())) < 350:
+                    area = page.width * page.height
+                    mixed_cover = area > 0 and any(
+                        image["width"] * image["height"] >= 0.35 * area for image in page.images
+                    )
                 if page_text.strip():
                     text_parts.append(page_text)
                     pages.append(number)
@@ -166,7 +173,7 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
         text_error = ""
 
     text = "\n".join(text_parts)
-    if _text_is_sufficient(text):
+    if _text_is_sufficient(text) and not mixed_cover:
         return TextExtraction(
             text,
             "pdf_text",
@@ -181,7 +188,8 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
     import lector_pdf
 
     ocr = lector_pdf.extraer_texto_ocr_con_diagnostico(str(path))
-    combined = ocr.text.strip() or text
+    scan = ocr.text.strip()
+    combined = "\n".join((scan, text)) if scan and mixed_cover else (scan or text)
     diagnostics: dict[str, object] = {
         "ocr_status": ocr.status,
         "ocr_detail": ocr.detail,
@@ -193,8 +201,8 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
     method = ocr.status if ocr.text.strip() else ("pdf_text" if text.strip() else "no_text")
     return TextExtraction(
         combined,
-        method,
-        (1,) if ocr.text.strip() else tuple(pages),
+        "pdf_text_ocr" if scan and mixed_cover else method,
+        tuple(sorted({1, *pages})) if scan and mixed_cover else ((1,) if scan else tuple(pages)),
         diagnostics,
         int((time.monotonic() - started) * 1000),
         False,

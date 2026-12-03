@@ -52,12 +52,16 @@ def match_dwelling(code: object, candidates: Mapping[str, T]) -> T | None:
     ``candidates`` asocia el código de vivienda del listado con lo que haya que
     devolver (p. ej. la fila del propietario).
     """
-    if not str(code or "").strip():
+    literal = str(code or "").strip()
+    if not literal:
         return None
-    simple = _simple(code)
-    for key, value in candidates.items():
-        if _simple(key) == simple:
-            return value
+    if literal in candidates:
+        return candidates[literal]
+
+    simple = _simple(literal)
+    matches = [value for key, value in candidates.items() if _simple(key) == simple]
+    if matches:
+        return matches[0] if len(matches) == 1 else None
     wanted = canonical_dwelling(code)
     if not wanted:
         return None

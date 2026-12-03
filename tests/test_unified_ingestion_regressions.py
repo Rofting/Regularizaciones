@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -591,6 +592,58 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.confirm(self.ingest(analysis))
         self.assertEqual([100.0, 120.0], [r[0] for r in self.connection.execute(
             "SELECT valor_acumulado FROM lecturas_vecino ORDER BY fecha_lectura")])
+
+    def _confirm_dwelling_readings(self, codes, readings):
+        self.connection.executemany(
+            "INSERT INTO propietarios(id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,?,?)",
+            [(self.community_id, code, f"Vecino {code}") for code in codes],
+        )
+        self.connection.commit()
+        self.reading_file.write_text(
+            "vivienda;tipo;fecha_ant;val_ant;fecha_act;val_act\n" + "".join(
+                f"{code};ACS;2026-01-01;{start};2026-01-31;{end}\n"
+                for code, start, end in readings
+            ), encoding="utf-8",
+        )
+        analysis = source_analysis.analyse_tabular(self.reading_file)
+        document = case_ingestion.add_document_to_case(
+            self.connection, self.case.id_case, source_path=self.reading_file,
+            archive_root=self.archive_root, document_kind="reading",
+            candidates=analysis.candidates, required_fields=(),
+        ).document
+        self.confirm(document)
+        return [tuple(row) for row in self.connection.execute(
+            """SELECT p.codigo_vivienda, r.fecha_lectura, r.valor_acumulado
+               FROM period_readings r JOIN propietarios p USING(id_propietario)
+               WHERE p.id_comunidad=? AND r.tipo='ACS'
+               ORDER BY p.codigo_vivienda, r.fecha_lectura""", (self.community_id,),
+        )]
+
+    def test_distinct_dwelling_codes_keep_their_own_readings(self):
+        rows = self._confirm_dwelling_readings(
+            ("1 11", "11 1"), (("1 11", 10, 40), ("11 1", 5, 15)),
+        )
+        self.assertEqual([
+            ("1 11", "2026-01-01", 10), ("1 11", "2026-01-31", 40),
+            ("11 1", "2026-01-01", 5), ("11 1", "2026-01-31", 15),
+        ], rows)
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+
+    def test_compact_dwelling_code_requires_review_when_ambiguous(self):
+        rows = self._confirm_dwelling_readings(("1 11", "11 1"), (("111", 10, 40),))
+        self.assertEqual([], rows)
+        issues = self.connection.execute(
+            "SELECT code, detected_value FROM review_issues WHERE id_case=? AND status='open'",
+            (self.case.id_case,),
+        ).fetchall()
+        self.assertEqual([("UNMATCHED_OWNER", "111 (ACS)")], [tuple(row) for row in issues])
+        count = self.connection.execute("SELECT COUNT(*) FROM reading_observations").fetchone()[0]
+        self.assertEqual(0, count)
+
+    def test_registered_compact_code_takes_precedence(self):
+        rows = self._confirm_dwelling_readings(("111", "1 11", "11 1"), (("111", 7, 23),))
+        self.assertEqual([("111", "2026-01-01", 7), ("111", "2026-01-31", 23)], rows)
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
     def test_reading_csv_with_complete_rows_is_applied(self):
         self.connection.execute("INSERT INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,'A','Vecino')", (self.community_id,))
@@ -1298,7 +1351,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
                 with self.assertRaisesRegex(database_reset.DatabaseResetError, "esquema"):
                     database_reset.reset_database(self.database_path,
                         backup_root=self.database_path.parent / "backups", initialise=initializer)
-                with sqlite3.connect(self.database_path) as check:
+                with closing(sqlite3.connect(self.database_path)) as check:
                     self.assertEqual(1, check.execute("SELECT COUNT(*) FROM comunidades").fetchone()[0])
 
 

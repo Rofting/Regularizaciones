@@ -23,6 +23,7 @@ import sqlite3
 import os
 import re
 import argparse
+from contextlib import closing
 from datetime import datetime
 
 import db_migrations
@@ -262,7 +263,7 @@ INDICES = [
 def crear_bd(ruta_bd: str) -> None:
     """Crea todas las tablas e índices. Es seguro llamarlo varias veces (IF NOT EXISTS)."""
     os.makedirs(os.path.dirname(ruta_bd), exist_ok=True)
-    with sqlite3.connect(ruta_bd) as con:
+    with closing(sqlite3.connect(ruta_bd)) as con, con:
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA journal_mode = DELETE")  # compatible con sistemas de ficheros montados
         for sql in TABLAS:

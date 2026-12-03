@@ -22,7 +22,7 @@ from typing import Callable, Iterator, Mapping
 from provider_registry import ProviderProfile
 
 
-EXTRACTOR_VERSION = "invoice-fields-v2"
+EXTRACTOR_VERSION = "invoice-fields-v3"
 
 _MONTHS = {
     "enero": 1, "ene": 1, "febrero": 2, "feb": 2, "marzo": 3, "mar": 3,
@@ -142,6 +142,97 @@ def _decimal(value: str) -> Decimal | None:
     return -number if negative else number
 
 
+def extract_totalenergies_joint_amounts(normalized_text: str) -> dict[str, str]:
+    """Keep the joint bill amounts for review when both subtotals reconcile."""
+    amount = r"(-?\d+(?:[.,]\d{3})*[.,]\d{2})\s*(?:€|EUROS?\b)"
+    reference = r"\s+N[Oº°.][.:\s]*[A-Z0-9][A-Z0-9/.-]*\s+POR\s+VALOR\s+DE\s+"
+    labels = {
+        "importe_electricidad_y_servicios": r"\bFACTURA\s+(?:DE\s+)?(?:ELECTRICIDAD|LUZ)\s+Y\s+SERVICIOS" + reference,
+        "importe_gas": r"\bFACTURA\s+(?:DE\s+)?GAS(?:\s+NATURAL)?" + reference,
+        "total_documento_conjunto": r"\bCUANTO\s+TENGO\s+QUE\s+PAGAR[?\s:]+",
+    }
+    amounts = {}
+    for key, label in labels.items():
+        matches = {_decimal(value) for value in re.findall(label + amount, normalized_text)}
+        if len(matches) != 1 or None in matches:
+            return {}
+        amounts[key] = matches.pop()
+    if amounts["importe_electricidad_y_servicios"] + amounts["importe_gas"] != amounts["total_documento_conjunto"]:
+        return {}
+    return {key: format(value, ".2f") for key, value in amounts.items()}
+
+
+def extract_totalenergies_period_kwh(text: str, supply: str, period: str) -> str | None:
+    """Lee la cantidad de la fila de consumo del período, antes de descuentos e impuestos."""
+    day = r'\d{1,2}[./-]\d{1,2}[./-]\d{4}'
+    span = rf'({day})\s*(?:[-–—]|AL?)\s*({day})'
+    heading = rf'\b{supply}\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\s*[:.]?\s*{span}\s+CONSUMO\b'
+    headings = list(re.finditer(heading, text))
+    if len(headings) != 1:
+        return None
+    header = headings[0]
+    block = re.split(r'\b(?:POTENCIA|DISPONIBILIDAD|TOTAL\s+(?:ELECTRICIDAD|GAS)|TASAS|SERVICIOS)\b',
+                     text[header.end():], maxsplit=1)[0]
+    rows = list(re.finditer(span, block))
+    if len(rows) != 1:
+        return None
+    def dates(match):
+        return tuple(tuple(map(int, re.split(r'[./-]', part))) for part in match.groups())
+    expected = tuple(tuple(map(int, part.split('/'))) for part in period.split(' – '))
+    if dates(header) != expected or dates(rows[0]) != expected:
+        return None
+    amount = re.match(r'\s*\(?\s*(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)\s*KWH\b(?!\s*/)', block[rows[0].end():])
+    return _quantity(amount.group(1)) if amount else None
+
+
+def extract_totalenergies_gas_m3(text: str, kwh: str) -> str | None:
+    """Extrae el volumen del bloque de gas si la equivalencia concuerda con la fila facturada."""
+    heading = re.search(r'\bGAS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\b', text)
+    if not heading:
+        return None
+    # La información del contador puede aparecer después del subtotal con impuestos.
+    gas = re.split(r'\b(?:ELECTRICIDAD|SERVICIOS|GAS)\s+PERIODO\s+(?:DE\s+)?FACTURACI[OE]N\b',
+                   text[heading.end():], maxsplit=1)[0]
+    number = r'(\d+(?:\.\d{3})*(?:,\d+)?|\d+\.\d+)'
+    pattern = rf'\bEL\s+CONSUMO\s+HA\s+SIDO\s*:?\s*{number}\s*M\s*3\s*=\s*{number}\s*KWH\b(?!\s*/)'
+    pairs = {(_quantity(volume), _quantity(energy)) for volume, energy in re.findall(pattern, gas)}
+    if len(pairs) == 1:
+        volume, energy = pairs.pop()
+        if energy == kwh:
+            return volume
+    return None
+
+
+def extract_totalenergies_split_amounts(text: str, combined: str) -> dict[str, str]:
+    """Exige un subtotal y sus impuestos por bloque, y concilia con la portada."""
+    money = rf'\s*[:=]?\s*({_MONEY_CORE})\s*(?:€|EUR(?:OS?)?\b)'
+    endings = list(re.finditer(r'\bIMPORTE\s+TOTAL\s+(?:DE\s+)?ELECTRICIDAD\s+Y\s+SERVICIOS' + money, text))
+    expected = _decimal(combined)
+    if len(endings) != 1 or _decimal(endings[0].group(1)) != expected:
+        return {}
+    detail = text[:endings[0].start()]
+    sections = list(re.finditer(r'\bSERVICIOS\s+PERIODO\s+(?:DE\s+)?FACTURACI[OÓE]N\b', detail))
+    if len(sections) != 1:
+        return {}
+    boundary = sections[0]
+    values = {}
+    for key, label, section in (('importe_electricidad', 'ELECTRICIDAD', detail[:boundary.start()]),
+                                ('importe_servicios', 'SERVICIOS', detail[boundary.end():])):
+        bases = list(re.finditer(r'\bTOTAL\s*' + label + money, section))
+        if len(bases) != 1:
+            return {}
+        taxes = re.findall(r'\bTOTAL\s*TASAS\s+E\s+IMPUESTOS' + money, section[bases[0].end():])
+        if len(taxes) != 1:
+            return {}
+        values[key] = _decimal(bases[0].group(1)) + _decimal(taxes[0])
+        printed = re.findall(r'\bIMPORTE\s+TOTAL\s+' + label + r'\s*\+\s*TASAS\s+E\s+IMPUESTOS' + money, section)
+        if printed and (len(printed) != 1 or _decimal(printed[0]) != values[key]):
+            return {}
+    if sum(values.values()) != expected:
+        return {}
+    return {key: format(value, '.2f') for key, value in values.items()}
+
+
 def _quantity(value: str) -> str | None:
     cleaned = value.strip().replace(" ", "")
     if "," in cleaned:
@@ -216,7 +307,7 @@ _PERIOD_PATTERNS: tuple[tuple[str, str], ...] = (
 
 _INVOICE_DATE_PATTERNS: tuple[tuple[str, str], ...] = (
     (
-        rf"\b(?:fecha(?:\s+de)?|emitida(?:\s+el)?)\s+(?:emisi[oó]n|expedici[oó]n|factura(?:ci[oó]n)?)"
+        rf"\b(?:fecha(?:\s*de)?|emitida(?:\s+el)?)\s+(?:emisi[oó]n|expedici[oó]n|factura(?:ci[oó]n)?)"
         rf"(?:\s+(?:de\s+)?(?:la\s+)?factura)?\s*[:\-]?\s*(?P<value>{_DATE})",
         "high",
     ),
@@ -226,11 +317,11 @@ _INVOICE_DATE_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 _NUMBER_PATTERNS = (
-    rf"\bn[uú]mero\s+de\s+factura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
+    rf"\bn[uú]mero[^\S\r\n]*de[^\S\r\n]*factura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bn[º°o.]{{1,2}}\s*(?:de\s*)?(?:factura|fra\.?)\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bfactura\s*(?:n[º°o.]{{1,2}}|n[uú]m(?:ero)?\.?)\s*[:\-#]?\s*(?P<value>{_TOKEN})",
     rf"\bfra\.?\s*(?:n[º°o.]{{1,2}})?\s*[:\-#]?\s*(?P<value>{_TOKEN})",
-    rf"\bfactura\s*[:\-#]?\s*(?P<value>{_TOKEN})",
+    rf"^[^\S\r\n]*factura\b[^\S\r\n]*[:\-#]?[^\S\r\n]*(?P<value>{_TOKEN})",
 )
 
 
@@ -268,6 +359,12 @@ def _extract_number(text: str, family: str, fields: dict[str, FieldEvidence]) ->
     for match in _iter_matches(_NUMBER_PATTERNS, text):
         value = match.group("value").strip(".,-/_")
         if len(value) < 2 or re.fullmatch(_DATE, value, re.IGNORECASE):
+            continue
+        # A monetary value or a truncated token cannot identify an invoice.
+        suffix = text[match.end("value"):]
+        if re.match(r"(?:[A-Z0-9/._-]|,\d|[^\S\r\n]*(?:€|EUR\b|euros?\b))", suffix, re.IGNORECASE):
+            continue
+        if re.fullmatch(r"\d+\.\d{2}", value):
             continue
         fields["num_factura"] = _evidence("num_factura", value, match, family=family)
         return
@@ -544,7 +641,14 @@ def _with_cups(bundle: ExtractionBundle, text: str, profile: ProviderProfile) ->
 
 
 def _extract_standard(profile: ProviderProfile, text: str) -> ExtractionBundle:
-    return _extract_common(profile, text)
+    bundle = _extract_common(profile, text)
+    if not profile.service_family:
+        supply = bundle.fields.get("tipo_suministro")
+        if supply and supply.value in {"ELECTRICIDAD", "GAS"}:
+            return _add_quantity(bundle, text, profile, "consumo_kwh", r"kwh")
+        if supply and supply.value == "AGUA":
+            return _add_quantity(bundle, text, profile, "consumo_m3", r"m(?:3|³)")
+    return bundle
 
 
 def _extract_electricity(profile: ProviderProfile, text: str) -> ExtractionBundle:
