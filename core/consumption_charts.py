@@ -83,7 +83,7 @@ def _fmt_edge(value: float) -> str:
 
 
 BAND_LABELS = ("Bajo", "Medio", "Alto")
-BAND_COLORS = ("#087E80", "#BA8A36", "#24507A")
+BAND_COLORS = ("#A3B9D2", "#698CB5", "#003C81")
 
 
 @dataclass(frozen=True)
@@ -193,19 +193,20 @@ def render_consumption_charts(
         ax = pie_axis
         if total:
             nonempty = [i for i, count in enumerate(comparison.counts) if count]
+            colors = ["#E41B26" if i == comparison.owner_index else color for i, color in enumerate(BAND_COLORS)]
             wedges, _ = ax.pie(
-                [comparison.counts[i] for i in nonempty], colors=[BAND_COLORS[i] for i in nonempty],
-                explode=[0.06 if i == comparison.owner_index else 0 for i in nonempty],
+                [comparison.counts[i] for i in nonempty], colors=[colors[i] for i in nonempty],
+                explode=[0.035 if i == comparison.owner_index else 0 for i in nonempty],
                 startangle=90, counterclock=False,
                 wedgeprops={"edgecolor": "white", "linewidth": 1.0},
             )
             for i, wedge in zip(nonempty, wedges):
                 if i == comparison.owner_index:
-                    wedge.set_edgecolor(_TITLE)
+                    wedge.set_edgecolor("#FFFFFF")
                     wedge.set_linewidth(2.3)
             if panel == "both":
                 from matplotlib.patches import Patch
-                handles = [Patch(facecolor=color) for color in BAND_COLORS]
+                handles = [Patch(facecolor=color) for color in colors]
                 labels = [label + ("  ◀ Su vivienda" if i == comparison.owner_index else "")
                           for i, label in enumerate(BAND_LABELS)]
                 ax.legend(handles, labels, loc="center left", bbox_to_anchor=(0.61, 0.50),

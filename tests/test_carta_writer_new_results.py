@@ -81,16 +81,35 @@ class CartaChartsTest(unittest.TestCase):
                     texts = [" ".join(block.xpath(".//w:t/text()")) for block in blocks]
                     signature = texts.index("Firma de prueba")
                     self.assertLess(next(i for i, t in enumerate(texts) if "30 días" in t), signature)
-                    self.assertLess(signature, texts.index("COBRADO Y COSTE DE SU VIVIENDA"))
+                    self.assertLess(signature, next(i for i, t in enumerate(texts) if "Cobrado y coste real" in t))
                     pictures = [i for i, block in enumerate(blocks) if block.xpath(".//w:drawing")]
-                    self.assertEqual(2, len(pictures))
+                    self.assertEqual(2, sum(len(block.xpath(".//w:drawing")) for block in blocks))
                     self.assertTrue(all(i > signature for i in pictures))
                     if concepts:
                         tables = [[[c.text for c in row.cells] for row in table.rows] for table in doc.tables]
                         self.assertIn([["Concepto", "Cobrado", "Coste real", "Diferencia"],
                                        ["ACS", "10,00 €", "12,00 €", "+ 2,00 €"],
                                        ["TOTAL", "10,00 €", "12,00 €", "+ 2,00 €"]], tables)
-                    self.assertTrue(any("Vivienda 1 11 Periodo 2026" in t for t in texts[:signature]))
+                    self.assertIn("Vivienda 1 11", texts[:signature])
+                    self.assertTrue(any("Ejercicio 2026" in t for t in texts[:signature]))
+
+    def test_classic_balance_names_the_next_receipt_and_formats_the_unsigned_amount(self):
+        from docx import Document
+        from carta_writer import _caja_resultado
+
+        for difference, label, amount, action in (
+            (2.50, "Total a pagar", "2,50 €", "Se cargará"),
+            (-6.50, "Saldo a su favor", "6,50 €", "Se descontará"),
+            (0, "Saldo liquidado", "0,00 €", "no requiere ajuste"),
+        ):
+            with self.subTest(difference=difference):
+                document = Document()
+                _caja_resultado(document, difference)
+                caption, value = document.tables[0].rows[0].cells
+                self.assertEqual(caption.paragraphs[0].text, label)
+                self.assertIn(action, caption.paragraphs[1].text)
+                self.assertEqual(value.text, amount)
+                self.assertEqual(value.paragraphs[0].runs[0].font.size.pt, 24)
 
     def test_each_consumption_series_gets_its_own_chart(self):
         from docx import Document
@@ -116,17 +135,18 @@ class CartaChartsTest(unittest.TestCase):
             generar_carta(data, str(PROJECT_ROOT / "plantillas" / "Plantilla_Cartas.docx"), str(output))
             document = Document(str(output))
             self.assertEqual(4, len(document.inline_shapes))  # importes, dos tartas y un histórico real
-            paragraphs = "\n".join(p.text for p in document.paragraphs)
+            paragraphs = "\n".join(document.element.body.xpath(".//w:t/text()"))
             self.assertIn("Agua caliente sanitaria", paragraphs)
             self.assertIn("Calefacción", paragraphs)
             self.assertIn("3.120 kWh", paragraphs)
-            band_tables = [t for t in document.tables if any("Su vivienda" in c.text for r in t.rows for c in r.cells)]
-            self.assertEqual(2, len(band_tables))
-            for table, expected in zip(band_tables, ("Medio", "Alto")):
-                rows = [[c.text for c in r.cells] for r in table.rows]
-                marked = [row for row in rows if "Su vivienda" in row]
-                self.assertEqual(1, len(marked))
-                self.assertIn(expected, marked[0])
+            from docx.table import Table
+            elements = document.element.body.xpath(".//w:tbl[w:tr/w:tc/w:p/w:r/w:t='Bajo']")
+            self.assertEqual(2, len(elements))
+            for element, expected in zip(elements, ("Medio", "Alto")):
+                rows = Table(element, document).rows
+                marked = [row for row in rows if row.cells[1]._tc.xpath("w:tcPr/w:shd[@w:fill='FDEDEF']")]
+                self.assertEqual([expected], [row.cells[1].text for row in marked])
+                self.assertIn(f"Su vivienda: {expected}", paragraphs)
             self.assertEqual("Cobrado a cuenta 10,00 €. Coste real 12,00 €.",
                              document.inline_shapes[0]._inline.docPr.get("descr"))
             self.assertIn("30 días", paragraphs)
