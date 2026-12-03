@@ -301,7 +301,8 @@ def record_candidates_if_missing(
 
 
 def create_missing_field_issues(connection: sqlite3.Connection, case_id: int,
-                                document_id: int, required_fields: Collection[str]) -> tuple[ReviewIssue, ...]:
+                                document_id: int, required_fields: Collection[str], *,
+                                messages: Mapping[str, str] | None = None) -> tuple[ReviewIssue, ...]:
     with _transaction(connection):
         document = connection.execute(
             "SELECT id_case FROM source_documents WHERE id_document = ?", (document_id,)
@@ -324,7 +325,7 @@ def create_missing_field_issues(connection: sqlite3.Connection, case_id: int,
                        ON CONFLICT(id_document, code, field_name) WHERE status='open' DO NOTHING""",
                     (
                         case_id, document_id, _MISSING_FIELD_CODE, field_name,
-                        f"Falta el campo requerido: {field_name}",
+                        (messages or {}).get(field_name, f"Falta el campo requerido: {field_name}"),
                     ),
                 )
 
