@@ -546,6 +546,37 @@ _SERVICE_KEYWORDS: tuple[tuple[str, str], ...] = (
 )
 
 
+_SUPPLY_LABELS = {
+    "ELECTRICIDAD": "ELECTRICIDAD", "LUZ": "ELECTRICIDAD", "ENERGIA ELECTRICA": "ELECTRICIDAD",
+    "GAS NATURAL": "GAS", "GAS": "GAS", "GASOLEO": "GASOLEO",
+    "AGUA CALIENTE SANITARIA": "ACS", "ACS": "ACS", "AGUA": "AGUA",
+    "CALEFACCION": "CALEFACCION", "MANTENIMIENTO": "MANTENIMIENTO", "LIMPIEZA": "LIMPIEZA",
+}
+_SUPPLY_LABEL = "|".join(sorted(_SUPPLY_LABELS, key=len, reverse=True))
+_SUPPLY_HEADING = re.compile(
+    r"^(?:FACTURA(?: RECTIFICATIVA)? *(?:DEL? +)?(?:LA +)?(?:SUMINISTRO DE +)?"
+    r"|(?:TIPO DE SUMINISTRO|SUMINISTRO FACTURADO|SUMINISTRO) *[:\-] *)"
+    rf"(?P<first>{_SUPPLY_LABEL})\b(?: *(?:Y|E|/|\+) *(?P<second>{_SUPPLY_LABEL})\b)?"
+)
+
+
+def invoice_supply_conflict(text: str, catalogue_supply: str) -> str | None:
+    """Compare explicit invoice headings with the catalogue, ignoring incidental mentions."""
+    expected = _strip_accents(catalogue_supply or "").upper().strip()
+    if not expected:
+        return None
+    declared = set()
+    for line in text.splitlines():
+        match = _SUPPLY_HEADING.match(" ".join(_strip_accents(line).upper().split()))
+        if match:
+            declared.update(_SUPPLY_LABELS[label] for label in match.groups() if label)
+    if declared and declared != {expected}:
+        printed = " y ".join(sorted(declared))
+        return (f"La factura indica {printed} y el catálogo del proveedor indica {expected}. "
+                "Confirma el suministro antes de incorporar el importe al Excel.")
+    return None
+
+
 def infer_service_family(text: str) -> tuple[str, str] | None:
     """Guess the supply type from keywords when no provider profile applies."""
     folded = _strip_accents(text or "")

@@ -4,15 +4,9 @@ carta_writer.py
 Genera una carta Word (.docx) por vecino usando Plantilla_Cartas.docx
 y los datos de la tabla 'repartos' de la BD SQLite.
 
-DISEÑO 2026 — moderno, visual y completo:
-  - Cabecera corporativa índigo con nombre de comunidad y periodo
-  - Caja de RESULTADO destacada al principio (lo primero que ve el cliente)
-  - Bloque de datos del propietario completo (vivienda, coeficiente, fechas)
-  - Tablas de suministro con lecturas, consumo, precio medio y diferencia
-  - Gráfica doble: barras cobrado vs real + donut de distribución del coste
-  - Gráfica de consumo del vecino frente a la media de la comunidad
-  - Bloque "¿Cómo se ha calculado?" en lenguaje claro
-  - Pie con instrucciones según haya que pagar o devolver
+Carta Clásica con identificación de la vivienda, saldo del próximo recibo,
+desglose y gráficas tras la firma.
+
 
 USO:
     python carta_writer.py --bd gestion.db --comunidad 644 --periodo 2024-2025
@@ -35,7 +29,9 @@ except ImportError:
     render_consumption_charts = None
 
 from docx import Document
+from docx.image.exceptions import UnrecognizedImageError, UnexpectedEndOfFileError
 from docx.shared import Pt, RGBColor, Cm
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
@@ -58,25 +54,26 @@ except ImportError as _e:
 # ---------------------------------------------------------------------------
 
 # Paleta corporativa configurable: azul marino + rojo de acento
-C_PRIMARIO       = "#1B365D"   # azul marino corporativo (cabeceras)
+C_PRIMARIO       = "#003C81"   # azul marino corporativo (cabeceras)
 C_PRIMARIO_MED   = "#24507A"   # azul medio (banda secundaria)
 C_PRIMARIO_SUAVE = "#EAF1F8"   # azul muy claro (fondos de cabecera de columna)
-C_ROJO_CORP      = "#C8102E"   # rojo corporativo del logo
+C_ROJO_CORP      = "#E41B26"   # rojo corporativo del logo
 C_TEXTO_HEADER   = "#D6E4F0"
 C_GRIS_ETQ       = "#6B7280"
 C_DARK           = "#111827"
 C_ZEBRA          = "#F7FAFC"
 C_VERDE          = "#047857"
-C_ROJO           = "#C8102E"   # rojo corporativo también para "a pagar"
+C_ROJO           = "#E41B26"   # rojo corporativo también para "a pagar"
 C_FONDO_PAGAR    = "#FBE9EB"
 C_FONDO_DEVOLVER = "#D1FAE5"
 C_FONDO_CERO     = "#EAF1F8"
 C_BARRA_COB      = "#A9C6E8"   # azul claro (cobrado)
-C_BARRA_REAL     = "#1B365D"   # azul marino (real)
-C_ACENTO_2       = "#C8102E"   # rojo (ACS en el donut)
+C_BARRA_REAL     = "#003C81"   # azul marino (real)
+C_ACENTO_2       = "#E41B26"   # rojo (ACS en el donut)
 C_BARRA_MEDIA    = "#CBD5E1"   # gris (media comunidad)
 C_FONDO_GRAF     = "#FFFFFF"
-FUENTE_CARTA     = "Trebuchet MS"
+FUENTE_CARTA     = "Calibri"
+FUENTE_TEXTO     = "Cambria"
 
 MESES_ES = {
     1: "enero",    2: "febrero",  3: "marzo",    4: "abril",
@@ -301,6 +298,7 @@ def _quitar_margen_parrafo(parrafo, despues: int = 6) -> None:
 
 
 def _set_ancho_col(tabla, col_idx: int, ancho_cm: float) -> None:
+    tabla.columns[col_idx].width = Cm(ancho_cm)
     dxa = int(ancho_cm * 567)
     for celda in tabla.columns[col_idx].cells:
         tc = celda._tc
@@ -353,13 +351,13 @@ def _escribir_celda(celda, texto: str,
 
 def _parrafo(doc, texto: str, tam: float = 9, color: str = C_DARK,
              negrita: bool = False, alin=WD_ALIGN_PARAGRAPH.JUSTIFY,
-             despues: int = 6):
+             despues: int = 6, fuente: str = FUENTE_CARTA):
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, despues)
     p.alignment = alin
     run = p.add_run(texto)
     run.font.size = Pt(tam)
-    run.font.name = FUENTE_CARTA
+    run.font.name = fuente
     run.bold = negrita
     run.font.color.rgb = _rgb(color)
     return p
@@ -369,28 +367,16 @@ def _parrafo(doc, texto: str, tam: float = 9, color: str = C_DARK,
 # BLOQUES DE DISEÑO
 # ---------------------------------------------------------------------------
 
-def _bloque_cabecera(doc: Document, nombre_comunidad: str,
-                     nombre_periodo: str, oficina: str = "Administración de fincas") -> None:
-    """Cabecera índigo: título + comunidad + periodo."""
-    tabla = doc.add_table(rows=2, cols=1)
-    _sin_borde_tabla(tabla)
-    _set_ancho_col(tabla, 0, 16.0)
-
-    c1 = tabla.rows[0].cells[0]
-    _set_color_celda(c1, C_PRIMARIO)
-    _escribir_celda(c1, "REGULARIZACIÓN DE CONSUMOS",
-                    negrita=True, tamaño=12, color_hex="#FFFFFF",
-                    alineacion=WD_ALIGN_PARAGRAPH.CENTER, despues=1)
-
-    c2 = tabla.rows[1].cells[0]
-    _set_color_celda(c2, C_PRIMARIO_MED)
-    _escribir_celda(c2,
-                    f"{nombre_comunidad.upper()}   ·   PERIODO {nombre_periodo}   ·   {oficina}",
-                    negrita=False, tamaño=8, color_hex=C_TEXTO_HEADER,
-                    alineacion=WD_ALIGN_PARAGRAPH.CENTER, despues=1)
-
-    p = doc.add_paragraph()
-    _quitar_margen_parrafo(p, 3)
+def _bloque_cabecera(doc, comunidad, periodo, fecha, vecino):
+    _parrafo(doc, fecha, tam=10, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=12)
+    _parrafo(doc, "Regularización de consumos", tam=24, color=C_PRIMARIO,
+             alin=WD_ALIGN_PARAGRAPH.CENTER, despues=1, fuente=FUENTE_TEXTO)
+    _parrafo(doc, f"{comunidad}  ·  Ejercicio {periodo}", tam=11,
+             alin=WD_ALIGN_PARAGRAPH.CENTER, despues=12)
+    _parrafo(doc, vecino["nombre"], tam=12, negrita=True, alin=WD_ALIGN_PARAGRAPH.LEFT,
+             despues=0, fuente=FUENTE_TEXTO)
+    _parrafo(doc, f"Vivienda {vecino['vivienda']}", tam=10.5, color=C_PRIMARIO,
+             alin=WD_ALIGN_PARAGRAPH.LEFT, despues=8)
 
 
 def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> tuple[float, float]:
@@ -401,17 +387,18 @@ def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> tuple[floa
     calefacción. Fijo, variable, créditos y extras permanecen como filas
     independientes para que el propietario pueda revisarlos.
     """
-    _seccion_titulo(doc, "DETALLE DE LA REGULARIZACIÓN")
+
     tabla = doc.add_table(rows=len(conceptos) + 2, cols=4)
+    tabla.autofit = False
     _sin_borde_tabla(tabla)
-    for index, width in enumerate((7.2, 2.9, 2.9, 3.0)):
+    for index, width in enumerate((6.6, 3.45, 3.45, 3.45)):
         _set_ancho_col(tabla, index, width)
     for index, title in enumerate(("Concepto", "Cobrado", "Coste real", "Diferencia")):
         cell = tabla.rows[0].cells[index]
-        _set_color_celda(cell, C_PRIMARIO_SUAVE)
-        _escribir_celda(cell, title, negrita=True, tamaño=8.5, color_hex=C_PRIMARIO,
+        _set_color_celda(cell, C_PRIMARIO)
+        _escribir_celda(cell, title, negrita=True, tamaño=10, color_hex="#FFFFFF",
                         alineacion=WD_ALIGN_PARAGRAPH.LEFT if index == 0 else WD_ALIGN_PARAGRAPH.RIGHT,
-                        despues=1)
+                        despues=3)
     total_billed = total_actual = total_difference = 0.0
     for row_index, concept in enumerate(conceptos, start=1):
         row = tabla.rows[row_index]
@@ -421,67 +408,59 @@ def _tabla_conceptos_activos(doc: Document, conceptos: list[dict]) -> tuple[floa
         billed = float(concept.get("importe_cobrado", 0.0) or 0.0)
         actual = float(concept.get("importe_real", 0.0) or 0.0)
         difference = float(concept.get("diferencia", actual - billed) or 0.0)
-        colour = C_VERDE if difference < -0.005 else (C_ROJO if difference > 0.005 else C_DARK)
+        colour = C_DARK
         sign = "− " if difference < -0.005 else ("+ " if difference > 0.005 else "")
-        _escribir_celda(row.cells[0], str(concept["label"]), tamaño=8.5, color_hex=C_DARK, despues=1)
-        _escribir_celda(row.cells[1], _fmt_euros(billed), tamaño=8.5, color_hex=C_DARK,
-                        alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
-        _escribir_celda(row.cells[2], _fmt_euros(actual), tamaño=8.5, color_hex=C_DARK,
-                        alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
-        _escribir_celda(row.cells[3], sign + _fmt_euros(abs(difference)), tamaño=8.5,
-                        color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
+        _escribir_celda(row.cells[0], str(concept["label"]), tamaño=10.5, color_hex=C_DARK, despues=3)
+        _escribir_celda(row.cells[1], _fmt_euros(billed), tamaño=10.5, color_hex=C_DARK,
+                        alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
+        _escribir_celda(row.cells[2], _fmt_euros(actual), tamaño=10.5, color_hex=C_DARK,
+                        alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
+        _escribir_celda(row.cells[3], sign + _fmt_euros(abs(difference)), tamaño=10.5,
+                        color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
         total_billed += billed
         total_actual += actual
         total_difference += difference
     row = tabla.rows[-1]
     for cell in row.cells:
         _set_color_celda(cell, C_PRIMARIO_SUAVE)
-    colour = C_VERDE if total_difference < -0.005 else (C_ROJO if total_difference > 0.005 else C_PRIMARIO)
+    colour = C_PRIMARIO
     sign = "− " if total_difference < -0.005 else ("+ " if total_difference > 0.005 else "")
-    _escribir_celda(row.cells[0], "TOTAL", negrita=True, tamaño=9, color_hex=C_PRIMARIO, despues=1)
-    _escribir_celda(row.cells[1], _fmt_euros(total_billed), negrita=True, tamaño=9, color_hex=C_DARK,
-                    alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
-    _escribir_celda(row.cells[2], _fmt_euros(total_actual), negrita=True, tamaño=9, color_hex=C_DARK,
-                    alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
+    _escribir_celda(row.cells[0], "TOTAL", negrita=True, tamaño=11, color_hex=C_PRIMARIO, despues=3)
+    _escribir_celda(row.cells[1], _fmt_euros(total_billed), negrita=True, tamaño=11, color_hex=C_DARK,
+                    alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
+    _escribir_celda(row.cells[2], _fmt_euros(total_actual), negrita=True, tamaño=11, color_hex=C_DARK,
+                    alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
     _escribir_celda(row.cells[3], sign + _fmt_euros(abs(total_difference)), negrita=True,
-                    tamaño=9, color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=1)
+                    tamaño=11, color_hex=colour, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=3)
     p = doc.add_paragraph()
     _quitar_margen_parrafo(p, 3)
     return total_billed, total_actual
 
 
-def _grafica_importes(doc: Document, cobrado: float, coste: float) -> None:
-    """Compara los dos totales de esta vivienda, con escala común y origen en cero."""
-    if not _HAS_MPL:
-        return
+def _grafica_importes(destino, cobrado, coste):
     from io import BytesIO
     from matplotlib.figure import Figure
 
+    _parrafo(destino, "Cobrado y coste real", tam=11, negrita=True, color=C_PRIMARIO,
+             alin=WD_ALIGN_PARAGRAPH.LEFT, despues=3, fuente=FUENTE_TEXTO)
     valores = (round(cobrado, 2), round(coste, 2))
-    etiquetas = ("Cobrado a cuenta", "Coste real")
-    figura = Figure(figsize=(6.3, 0.66), facecolor="white")
-    eje = figura.add_axes((0.26, 0.07, 0.53, 0.86))
-    inferior = min(0, *valores)
-    superior = max(0, *valores)
-    eje.set_xlim(inferior, superior if superior > inferior else 1)
-    eje.set_ylim(-0.5, 1.5)
-    eje.set_axis_off()
-    eje.barh([1, 0], valores, height=0.46, color=[C_BARRA_COB, C_BARRA_REAL])
-    eje.axvline(0, color=C_GRIS_ETQ, linewidth=0.7, clip_on=False)
-    for etiqueta, valor, altura in zip(etiquetas, valores, (0.715, 0.285)):
-        figura.text(0.01, altura, etiqueta, va="center", fontsize=9, color=C_DARK)
-        figura.text(0.99, altura, _fmt_euros(valor), ha="right", va="center",
-                    fontsize=9, fontweight="bold", color=C_DARK)
-    titulo = _parrafo(doc, "COBRADO Y COSTE DE SU VIVIENDA", tam=9, negrita=True,
-                      color=C_PRIMARIO, despues=1)
-    titulo.paragraph_format.keep_with_next = True
-    p = doc.add_paragraph()
-    _quitar_margen_parrafo(p, 3)
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    minimo, maximo = min(0, *valores), max(0, *valores)
+    figura = Figure(figsize=(3.05, 0.94), facecolor="white")
+    for etiqueta, valor, y, color in zip(("Cobrado", "Coste real"), valores,
+                                        (0.78, 0.32), (C_PRIMARIO_SUAVE, C_PRIMARIO)):
+        figura.text(.015, y, etiqueta, fontsize=9.6, color=C_DARK)
+        figura.text(.985, y, _fmt_euros(valor), ha="right", fontsize=10, color=C_PRIMARIO)
+        eje = figura.add_axes((.015, y-.16, .97, .10))
+        eje.set_xlim(minimo, maximo if maximo > minimo else minimo+1)
+        eje.set_ylim(-.5, .5)
+        eje.barh([0], [valor], height=.82, color=color, edgecolor=C_PRIMARIO, linewidth=.85)
+        eje.set_axis_off()
+    p = destino.add_paragraph()
+    _quitar_margen_parrafo(p, 0)
     with BytesIO() as grafica:
-        figura.savefig(grafica, format="png", dpi=180)
+        figura.savefig(grafica, format="png", dpi=200)
         grafica.seek(0)
-        imagen = p.add_run().add_picture(grafica, width=Cm(16))
+        imagen = p.add_run().add_picture(grafica, width=Cm(7.5))
     imagen._inline.docPr.set("descr", f"Cobrado a cuenta {_fmt_euros(cobrado)}. Coste real {_fmt_euros(coste)}.")
 
 
@@ -493,117 +472,71 @@ def _limpiar_identidad_plantilla(doc: Document, identity: dict) -> None:
                 paragraph._element.getparent().remove(paragraph._element)
             for table in list(story.tables):
                 table._element.getparent().remove(table._element)
+        section.page_width = Cm(21)
+        section.page_height = Cm(29.7)
+        section.left_margin = section.right_margin = Cm(2.0)
+        section.header_distance = Cm(.75)
+        section.top_margin = Cm(3.0 if identity.get("logo_path") else 2.0)
+        section.bottom_margin = Cm(2.05)
+        section.footer_distance = Cm(.85)
         header = section.header.add_paragraph()
-        header.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        run = header.add_run(identity.get("office_name", "Administración de fincas"))
-        run.font.name = FUENTE_CARTA
-        run.font.size = Pt(7)
-        run.font.color.rgb = _rgb(C_GRIS_ETQ)
-        logo_path = identity.get("logo_path")
-        if logo_path and os.path.isfile(str(logo_path)):
+        _quitar_margen_parrafo(header, 0)
+        header.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        logo = identity.get("logo_path")
+        if logo and Path(logo).is_file():
             try:
-                header.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                header.add_run().add_picture(str(logo_path), width=Cm(1.0))
-            except Exception:
-                pass
-        footer = section.footer.add_paragraph()
-        footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = footer.add_run(identity.get("footer", "Atención de la comunidad"))
-        run.font.name = FUENTE_CARTA
-        run.font.size = Pt(7)
-        run.font.color.rgb = _rgb(C_GRIS_ETQ)
+                image = header.add_run().add_picture(str(logo), width=Cm(2.25))
+                if image.height > Cm(1.75):
+                    image.width = int(image.width * Cm(1.75) / image.height)
+                    image.height = Cm(1.75)
+            except (OSError, ValueError, UnrecognizedImageError, UnexpectedEndOfFileError):
+                # El nombre del despacho identifica la carta si el logo no es legible.
+                header.clear()
+        if not header._p.xpath(".//w:drawing"):
+            run = header.add_run(identity.get("office_name", "Administración de fincas"))
+            run.font.name = FUENTE_CARTA
+            run.font.size = Pt(11)
+            run.font.color.rgb = _rgb(C_PRIMARIO)
+        _parrafo(section.footer, identity.get("footer", "Atención de la comunidad"), tam=9,
+                 color=C_GRIS_ETQ, alin=WD_ALIGN_PARAGRAPH.CENTER, despues=0)
 
 
-def _caja_resultado(doc: Document, diferencia_total: float) -> None:
-    """
-    Caja de RESULTADO al principio: lo primero que ve el cliente.
-    Explica en una frase qué significa el número.
-    """
-    if diferencia_total > 0.005:
-        fondo, color_v = C_FONDO_PAGAR, C_ROJO
-        titulo  = "RESULTADO: IMPORTE A PAGAR"
-        importe = f"+ {_fmt_euros(abs(diferencia_total))}"
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "ha sido superior a lo cobrado a cuenta durante el año. "
-                   "La diferencia se cargará en su próximo recibo de comunidad.")
-    elif diferencia_total < -0.005:
-        fondo, color_v = C_FONDO_DEVOLVER, C_VERDE
-        titulo  = "RESULTADO: IMPORTE A SU FAVOR"
-        importe = f"− {_fmt_euros(abs(diferencia_total))}"
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "ha sido inferior a lo cobrado a cuenta durante el año. "
-                   "La diferencia se abonará en su próximo recibo de comunidad.")
+def _caja_resultado(doc, saldo):
+    if saldo > 0:
+        titulo, mensaje = "Total a pagar", "Se cargará en su próximo recibo de comunidad."
+    elif saldo < 0:
+        titulo, mensaje = "Saldo a su favor", "Se descontará de su próximo recibo de comunidad."
     else:
-        fondo, color_v = C_FONDO_CERO, C_PRIMARIO
-        titulo  = "RESULTADO: SIN DIFERENCIA"
-        importe = _fmt_euros(0)
-        explica = ("El importe que le corresponde por los gastos reales de la comunidad "
-                   "coincide con lo cobrado a cuenta durante el año. No hay regularización.")
-
-    tabla = doc.add_table(rows=2, cols=2)
+        titulo, mensaje = "Saldo liquidado", "Su próximo recibo no requiere ajuste."
+    tabla = doc.add_table(rows=1, cols=2)
+    tabla.autofit = False
     _sin_borde_tabla(tabla)
-    _set_ancho_col(tabla, 0, 10.0)
-    _set_ancho_col(tabla, 1, 6.0)
+    for i, ancho in enumerate((10.4, 6.55)):
+        _set_ancho_col(tabla, i, ancho)
+    etiqueta, importe = tabla.rows[0].cells
+    for celda in (etiqueta, importe):
+        _set_color_celda(celda, "#F0F4F8")
+        celda.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+    bordes = OxmlElement("w:tcBorders")
+    linea = OxmlElement("w:left")
+    for clave, valor in (("val", "single"), ("sz", "16"), ("color", C_PRIMARIO[1:])):
+        linea.set(qn("w:"+clave), valor)
+    bordes.append(linea)
+    etiqueta._tc.get_or_add_tcPr().append(bordes)
+    tabla.rows[0].height = Cm(1.63)
+    tabla.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+    _escribir_celda(etiqueta, titulo, negrita=True, tamaño=14, color_hex=C_PRIMARIO, despues=1)
+    _parrafo(etiqueta, mensaje, tam=10, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=1)
+    _escribir_celda(importe, _fmt_euros(abs(saldo)), negrita=True, tamaño=24,
+                    color_hex=C_PRIMARIO, alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
+    importe.paragraphs[0].runs[0].font.name = FUENTE_TEXTO
+    _parrafo(doc, "", tam=3, despues=2)
 
-    c_tit = tabla.rows[0].cells[0]
-    _set_color_celda(c_tit, fondo)
-    _escribir_celda(c_tit, titulo, negrita=True, tamaño=11,
-                    color_hex=C_DARK, despues=0)
 
-    c_imp = tabla.rows[0].cells[1]
-    _set_color_celda(c_imp, fondo)
-    _escribir_celda(c_imp, importe, negrita=True, tamaño=14,
-                    color_hex=color_v,
-                    alineacion=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
-
-    c_exp = tabla.rows[1].cells[0].merge(tabla.rows[1].cells[1])
-    _set_color_celda(c_exp, fondo)
-    _escribir_celda(c_exp, explica, negrita=False, tamaño=8,
-                    color_hex=C_GRIS_ETQ, despues=1)
-
-    p = doc.add_paragraph()
-    _quitar_margen_parrafo(p, 3)
-
-
-def _bloque_info(doc: Document, fecha_str: str, vivienda: str,
-                 propietario: str, participacion_registral,
-                 coeficiente_aplicado, periodo: str,
-                 fecha_ini: str, fecha_fin: str, n_vecinos: int) -> None:
-    """Ficha del propietario en dos columnas de etiqueta|valor."""
-    registral_txt = (
-        f"{participacion_registral:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
-        if isinstance(participacion_registral, (int, float)) else "—"
-    )
-    aplicado_txt = (
-        f"{coeficiente_aplicado * 100:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
-        if isinstance(coeficiente_aplicado, (int, float)) else "—"
-    )
-    pares = [
-        ("Propietario/a", propietario,             "Fecha",   fecha_str),
-        ("Vivienda",      vivienda,                "Periodo", periodo),
-        ("Participación registral", registral_txt, "Coeficiente aplicado", aplicado_txt),
-        ("Desde", _fmt_fecha_es(fecha_ini), "Hasta", _fmt_fecha_es(fecha_fin)),
-    ]
-
-    tabla = doc.add_table(rows=len(pares), cols=4)
-    _sin_borde_tabla(tabla)
-    for idx, ancho in enumerate([3.2, 5.8, 2.4, 4.6]):
-        _set_ancho_col(tabla, idx, ancho)
-
-    for i, (etq1, val1, etq2, val2) in enumerate(pares):
-        fila = tabla.rows[i]
-        if i % 2 == 1:
-            for c in fila.cells:
-                _set_color_celda(c, C_ZEBRA)
-        _escribir_celda(fila.cells[0], etq1, tamaño=8, color_hex=C_GRIS_ETQ, despues=1)
-        _escribir_celda(fila.cells[1], str(val1), negrita=True, tamaño=8.5,
-                        color_hex=C_DARK, despues=1)
-        _escribir_celda(fila.cells[2], etq2, tamaño=8, color_hex=C_GRIS_ETQ, despues=1)
-        _escribir_celda(fila.cells[3], str(val2), negrita=True, tamaño=8.5,
-                        color_hex=C_DARK, despues=1)
-
-    p = doc.add_paragraph()
-    _quitar_margen_parrafo(p, 3)
+def _porcentaje(valor, factor=1):
+    if not isinstance(valor, (float, int)):
+        return "—"
+    return f"{valor * factor:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
 
 
 def _seccion_titulo(doc: Document, icono_texto: str) -> None:
@@ -909,66 +842,42 @@ def _insertar_imagen(doc: Document, ruta_png: str, ancho_cm: float = 16.0):
     return False
 
 
-def _panel_consumo(doc: Document, item: dict, *, compact: bool) -> None:
-    """Una cifra de consumo y una leyenda seleccionable junto al sector marcado."""
-    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
-
+def _panel_consumo(doc, item):
     unit = item.get("unit", "m³")
     service = item.get("title") or ("Agua caliente sanitaria" if unit == "m³" else "Calefacción")
-    owner = item.get("owner_consumption")
-    neighbors = item.get("neighbor_consumptions", [])
+    owner, neighbors = item.get("owner_consumption"), item.get("neighbor_consumptions", [])
     comparison = household_bands(owner, neighbors)
-    heading = _parrafo(doc, service, tam=11, negrita=True, color=C_PRIMARIO, despues=2)
+    heading = _parrafo(doc, service, tam=11, negrita=True, color=C_PRIMARIO,
+                       alin=WD_ALIGN_PARAGRAPH.LEFT, despues=3, fuente=FUENTE_TEXTO)
     heading.paragraph_format.keep_with_next = True
-    value = _fmt_consumo(comparison.owner, unit) if comparison.owner is not None else "Sin lectura propia"
-    run = heading.add_run("   ·   " + value)
-    run.bold = True
-    run.font.name = FUENTE_CARTA
-    run.font.size = Pt(15)
-    run.font.color.rgb = _rgb(C_PRIMARIO)
-
-    args = dict(owner_consumption=owner, neighbor_consumptions=neighbors, comparison=comparison,
-                history=item.get("history", []), unit=unit, current_label=item.get("current_label"))
-    with tempfile.TemporaryDirectory() as folder:
-        rows = comparison.legend_rows(unit)
-        if rows:
-            table = doc.add_table(rows=len(rows), cols=6)
-            table.autofit = False
-            _sin_borde_tabla(table)
-            for i, width in enumerate((3.9, 0.26, 2.2, 2.0, 3.98, 3.66)):
-                table.columns[i].width = Cm(width)
-                _set_ancho_col(table, i, width)
-            drawing = table.cell(0, 0).merge(table.cell(len(rows) - 1, 0))
-            drawing.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            png = render_consumption_charts(Path(folder) / "franjas.png", panel="pie", **args)
-            if png:
+    rows = comparison.legend_rows(unit)
+    if rows:
+        table = doc.add_table(rows=len(rows), cols=4)
+        table.autofit = False
+        _sin_borde_tabla(table)
+        for i, width in enumerate((2.35, 1.6, 1.35, 2.6)):
+            _set_ancho_col(table, i, width)
+        drawing = table.cell(0, 0).merge(table.cell(len(rows)-1, 0))
+        drawing.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        with tempfile.TemporaryDirectory() as folder:
+            image = render_consumption_charts(Path(folder) / "franjas.png", owner_consumption=owner,
+                neighbor_consumptions=neighbors, comparison=comparison, unit=unit, panel="pie")
+            if image:
                 p = drawing.paragraphs[0]
                 _quitar_margen_parrafo(p, 0)
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                image = p.add_run().add_picture(str(png), width=Cm(2.35 if compact else 3.3))
-                image._inline.docPr.set("descr", f"{service}. {comparison.owner_label(unit)}. {comparison.legend(unit)}")
-            for i, (name, percentage, interval) in enumerate(rows):
-                row = table.rows[i]
-                selected = i == comparison.owner_index
-                row.height = Cm(0.86 if compact else 1.20)
-                row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
-                cells = row.cells
-                _set_color_celda(cells[1], BAND_COLORS[i])
-                for cell, text in zip(cells[2:], (name, percentage, interval, "Su vivienda" if selected else "")):
-                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-                    if selected:
-                        _set_color_celda(cell, C_PRIMARIO_SUAVE)
-                    _escribir_celda(cell, text, negrita=selected, tamaño=10 if compact else 11,
-                                    color_hex=C_PRIMARIO if selected else C_DARK, despues=2)
-            total = sum(comparison.counts)
-            count = "1 vivienda" if total == 1 else f"{total} viviendas"
-            note = f"{count} con lectura  ·  Media: {_fmt_consumo(comparison.average, unit)}"
-        else:
-            note = "Sin lecturas comparables en este periodo."
-        _parrafo(doc, note, tam=8.5, color=C_GRIS_ETQ, despues=3)
-        history = render_consumption_charts(Path(folder) / "historico.png", panel="history", **args)
-        if history:
-            _insertar_imagen(doc, history, 15.0)
+                picture = p.add_run().add_picture(str(image), width=Cm(1.98))
+                picture._inline.docPr.set("descr", f"{service}. {comparison.owner_label(unit)}. {comparison.legend(unit)}")
+        for i, values in enumerate(rows):
+            selected = i == comparison.owner_index
+            for j, value in enumerate(values, 1):
+                cell = table.cell(i, j)
+                if selected:
+                    _set_color_celda(cell, "#FDEDEF")
+                _escribir_celda(cell, value, tamaño=9, negrita=selected, color_hex=C_DARK, despues=1)
+    else:
+        _parrafo(doc, "Sin lecturas comparables en este periodo.", tam=9, despues=2)
+    _parrafo(doc, comparison.owner_label(unit), tam=10, negrita=True, color=C_PRIMARIO,
+             alin=WD_ALIGN_PARAGRAPH.LEFT, despues=1)
 
 
 def _bloque_comparativa_fallback(doc, calef_cob, calef_real, acs_cob, acs_real):
@@ -1156,36 +1065,14 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
     fecha_text = f"{hoy.day} de {MESES_ES[hoy.month]} de {hoy.year}"
     fecha_str = f"{city}, {fecha_text}" if city else fecha_text
 
-    # 1. CABECERA
-    _bloque_cabecera(
-        doc, nombre_comunidad, nombre_periodo,
-        identity.get("office_name", "Administración de fincas"),
-    )
-
-    # 2. RESULTADO DESTACADO (lo más importante, primero)
+    _bloque_cabecera(doc, nombre_comunidad, nombre_periodo, fecha_str, vecino)
+    _parrafo(doc, "Estimado propietario:", tam=11.5, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=5, fuente=FUENTE_TEXTO)
+    desde, hasta = periodo.get("fecha_inicio"), periodo.get("fecha_fin")
+    plazo = f"del {_fmt_fecha_es(desde)} al {_fmt_fecha_es(hasta)}" if desde and hasta else f"del periodo {nombre_periodo}"
+    _parrafo(doc, f"De acuerdo con lo aprobado en la Junta General, hemos revisado los consumos de su vivienda {plazo}.",
+             tam=11.5, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=7, fuente=FUENTE_TEXTO)
     _caja_resultado(doc, total_general)
 
-    # 3. FICHA DEL PROPIETARIO
-    _bloque_info(doc,
-                 fecha_str   = fecha_str,
-                 vivienda    = vecino["vivienda"],
-                 propietario = vecino["nombre"],
-                 participacion_registral = vecino.get("participacion_registral", vecino.get("coeficiente")),
-                 coeficiente_aplicado = vecino.get("coeficiente_aplicado"),
-                 periodo     = nombre_periodo,
-                 fecha_ini   = periodo.get("fecha_inicio") or "",
-                 fecha_fin   = periodo.get("fecha_fin") or "",
-                 n_vecinos   = medias.get("n_vecinos", 0))
-
-    # 4. INTRO BREVE (una línea)
-    intro = (
-        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
-        f"del periodo {nombre_periodo} con los conceptos detallados a continuación."
-        if conceptos_activos else
-        "Conforme al acuerdo de la última Junta General, le remitimos la regularización "
-        f"de Calefacción y ACS del periodo {nombre_periodo} según las lecturas de su contador individual."
-    )
-    _parrafo(doc, intro, tam=8.5, despues=6)
 
     chart_amounts = None
     # 5. DETALLE COMBINADO (una sola tabla: calefacción + ACS)
@@ -1206,22 +1093,43 @@ def generar_carta(datos: dict, ruta_plantilla: str, ruta_salida: str) -> str:
             coste = total["real"] + sum(cf["real"] for cf in cuota_fija.values())
             chart_amounts = cobrado, coste
 
-    # 6. CIERRE Y FIRMA
-    _parrafo(doc,
-             "Puede verificar los datos con sus recibos y comunicarnos cualquier discrepancia "
-             "en un plazo de 30 días. Quedamos a su disposición. Reciba un cordial saludo.",
-             tam=8.5, despues=4)
-    _parrafo(doc, identity.get("signature", "La Administración"),
-             tam=8.5, negrita=True, alin=WD_ALIGN_PARAGRAPH.RIGHT, despues=0)
-
-    # 7. GRÁFICAS AL FINAL DE LA CARTA
-    if chart_amounts is not None:
-        _grafica_importes(doc, *chart_amounts)
+    registral = _porcentaje(vecino.get("participacion_registral", vecino.get("coeficiente")))
+    aplicado = _porcentaje(vecino.get("coeficiente_aplicado"), 100)
+    _parrafo(doc, f"Participación registral {registral}    ·    Coeficiente aplicado {aplicado}",
+             tam=9, color=C_GRIS_ETQ, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=10)
+    _parrafo(doc, "Puede revisar los importes con sus recibos y comunicarnos cualquier diferencia en un plazo de 30 días.",
+             tam=11, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=6, fuente=FUENTE_TEXTO)
+    _parrafo(doc, "Reciba un cordial saludo,", tam=11, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=1, fuente=FUENTE_TEXTO)
+    _parrafo(doc, identity.get("signature", "La Administración"), tam=11, negrita=True,
+             color=C_PRIMARIO, alin=WD_ALIGN_PARAGRAPH.LEFT, despues=12, fuente=FUENTE_TEXTO)
     grafica = datos.get("consumo_grafica") or {}
     series = list(grafica.get("series", [grafica] if grafica else []))
+    if chart_amounts is not None and _HAS_MPL:
+        if series and render_consumption_charts:
+            paneles = doc.add_table(rows=1, cols=2)
+            paneles.autofit = False
+            _sin_borde_tabla(paneles)
+            for i, ancho in enumerate((8.4, 8.55)):
+                _set_ancho_col(paneles, i, ancho)
+            coste, consumo = paneles.rows[0].cells
+            for celda in (coste, consumo):
+                celda._tc.remove(celda.paragraphs[0]._p)
+            _grafica_importes(coste, *chart_amounts)
+            _panel_consumo(consumo, series[0])
+        else:
+            _grafica_importes(doc, *chart_amounts)
     if series and render_consumption_charts:
-        for item in series:
-            _panel_consumo(doc, item, compact=len(series) > 1)
+        for i, item in enumerate(series):
+            if i or chart_amounts is None or not _HAS_MPL:
+                _panel_consumo(doc, item)
+            with tempfile.TemporaryDirectory() as folder:
+                history = render_consumption_charts(Path(folder) / "historico.png", panel="history",
+                    owner_consumption=item.get("owner_consumption"), neighbor_consumptions=item.get("neighbor_consumptions", []),
+                    history=item.get("history", []), unit=item.get("unit", "m³"), current_label=item.get("current_label"))
+                if history:
+                    _insertar_imagen(doc, history, 15.0)
+
+
     elif not conceptos_activos:
         png = _grafica_unica(calef, acs, medias)
         if png:

@@ -525,6 +525,8 @@ def _persist_analysis(
         else:
             document_review.create_missing_field_issues(
                 connection, case_id, document.id_document, required_fields,
+                messages={"tipo_suministro": analysis.review_message}
+                if analysis.disposition == "supply_mismatch" else None,
             )
         if effective_kind == "reading" and candidates.get("reading.diagnostics"):
             document_review.create_reading_format_issue(

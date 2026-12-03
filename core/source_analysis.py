@@ -19,7 +19,7 @@ from document_classifier import (DocumentClassification, classify_document,
                                  MIXED_ENERGY_MESSAGE, is_totalenergies_dual_invoice)
 from app_paths import ApplicationPaths
 from document_text_service import TextExtraction, extract_ocr_page_with_timeout, get_document_text
-from invoice_extractors import FieldEvidence
+from invoice_extractors import FieldEvidence, invoice_supply_conflict
 from invoice_extractors import (extract_invoice_fields, extract_totalenergies_gas_m3, extract_totalenergies_joint_amounts,
                               extract_totalenergies_period_kwh, extract_totalenergies_split_amounts)
 from provider_registry import (
@@ -72,6 +72,15 @@ class SourceAnalysis:
         object.__setattr__(self, "candidates", MappingProxyType(candidates))
         object.__setattr__(self, "required_fields", tuple(self.required_fields))
         object.__setattr__(self, "field_evidence", MappingProxyType(evidence))
+
+    def with_supply_review(self, message: str | None) -> 'SourceAnalysis':
+        if not message:
+            return self
+        evidence = dict(self.field_evidence)
+        evidence.pop('tipo_suministro', None)
+        return replace(self, candidates={**self.candidates, 'tipo_suministro': None},
+                       field_evidence=evidence, required_fields=(*self.required_fields, 'tipo_suministro'),
+                       disposition='supply_mismatch', review_message=message)
 
     @staticmethod
     def invoice_required_fields(provider_key: str | None) -> tuple[str, ...]:
@@ -261,6 +270,10 @@ def analyse_pdf(path: Path, *, pdf_processor=None, community_code: str | None = 
         detail = _string_value(result.get("detalle"))
         if reason == "FACTURA_VARIOS_SUMINISTROS":
             return _mixed_energy_analysis(locator, str(result.get("fragment") or ""))
+        if reason == "SUMINISTRO_NO_COINCIDE":
+            partial = {name: _string_value(value) for name, value in result['datos_parciales'].items()}
+            invoice = SourceAnalysis.invoice(partial, locator=locator, provider_key=result['proveedor_clave'])
+            return invoice.with_supply_review(detail)
         if reason == "COMUNIDAD_NO_COINCIDE":
             detected = _string_value(result.get("codigo_comunidad_detectado"))
             return SourceAnalysis.informational(
@@ -818,7 +831,7 @@ def analyse_pdf_pipeline(
         confidence="high" if classification.confidence == "high" else "medium",
         provider_key=match.provider_key,
         field_evidence=evidence,
-    )
+    ).with_supply_review(invoice_supply_conflict(provider_text, profile.service_family))
 
 
 def classify_headers(

@@ -1656,6 +1656,13 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
     datos["cups_o_referencia"] = cups_esperado or datos.get("cups")
     datos["archivo_origen"] = nombre
 
+    from invoice_extractors import invoice_supply_conflict
+    conflict = invoice_supply_conflict(texto, config_prov.get('service_family') or tipo_suministro)
+    if conflict:
+        return {"ok": False, "motivo": "SUMINISTRO_NO_COINCIDE", "detalle": conflict,
+                "proveedor_clave": clave_prov, "datos_parciales": {**datos, "tipo_suministro": None},
+                "nombre_archivo": nombre, "hash_md5": hash_md5}
+
     if datos.get("importe_total") is None or datos["importe_total"] == 0:
         return {
             "ok": False, "motivo": "IMPORTE_CERO",
