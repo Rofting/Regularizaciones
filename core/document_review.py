@@ -830,6 +830,8 @@ def resolve_issue(connection: sqlite3.Connection, issue_id: int, *, value: str,
         issue = _issue_row(connection, issue_id)
         if issue is None or issue["status"] != "open":
             raise LookupError("Incidencia no encontrada")
+        if issue['code'] == 'MULTIPLE_INVOICES' and normalized_value.casefold() != 'other':
+            raise ValueError('Separa las facturas y registra cada PDF. Puedes archivar el documento conjunto como Otro.')
         normalized_value = _validate_issue_value(str(issue["field_name"]), normalized_value)
         if issue['field_name'] == 'document.eligibility' and issue['detected_value'] == 'mixed_energy_supply':
             from document_classifier import MIXED_ENERGY_MESSAGE
@@ -884,7 +886,7 @@ def resolve_issue(connection: sqlite3.Connection, issue_id: int, *, value: str,
                    validation_status = excluded.validation_status""",
             (issue["id_document"], issue["field_name"], normalized_value),
         )
-        if issue["code"] == _CLASSIFICATION_REQUIRED_CODE:
+        if issue["code"] in {_CLASSIFICATION_REQUIRED_CODE, 'MULTIPLE_INVOICES'}:
             next_status = "not_applicable" if normalized_value == "other" else "under_review"
             connection.execute(
                 """UPDATE source_documents

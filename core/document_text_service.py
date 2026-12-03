@@ -19,8 +19,7 @@ from typing import Callable, Mapping
 # v2 invalidated early cached failures created before the bundled OCR path was
 # available. A document is re-read once and subsequent reanalyses reuse the
 # successful text instead of falling back to the slow legacy reader forever.
-TEXT_EXTRACTOR_VERSION = "document-text-v5"  # v4: preparación de escaneos
-_TEXT_PDF_MAX_PAGES = 6
+TEXT_EXTRACTOR_VERSION = "document-text-v6"  # v4: preparación de escaneos
 
 
 @dataclass(frozen=True)
@@ -149,21 +148,21 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
 
     text_parts: list[str] = []
     pages: list[int] = []
+    image_pages = []
     mixed_cover = False
     try:
         import pdfplumber
 
         with pdfplumber.open(path) as pdf:
-            # Embedded text is cheap to read, and totals often sit on a later
-            # page; only the slow OCR path is limited to ``max_pages``.
-            for number, page in enumerate(pdf.pages[:max(max_pages, _TEXT_PDF_MAX_PAGES)], start=1):
+            for number, page in enumerate(pdf.pages, start=1):
                 page_text = page.extract_text() or ""
-                # A caption can be selectable while the invoice itself is a scanned image.
-                if number == 1 and 0 < len(" ".join(page_text.split())) < 350:
+                if len(" ".join(page_text.split())) < 350:
                     area = page.width * page.height
-                    mixed_cover = area > 0 and any(
-                        image["width"] * image["height"] >= 0.35 * area for image in page.images
-                    )
+                    minimum_area = .35 if page_text.strip() else .06
+                    if area > 0 and any(image['width'] * image['height'] >= minimum_area * area for image in page.images):
+                        image_pages.append(number)
+                        if number == 1:
+                            mixed_cover = True
                 if page_text.strip():
                     text_parts.append(page_text)
                     pages.append(number)
@@ -173,12 +172,14 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
         text_error = ""
 
     text = "\n".join(text_parts)
-    if _text_is_sufficient(text) and not mixed_cover:
+    mixed_cover = mixed_cover and bool(text.strip())
+    diagnostics = {"image_pages": image_pages} if image_pages else {}
+    if _text_is_sufficient(text) and 1 not in image_pages:
         return TextExtraction(
             text,
             "pdf_text",
             tuple(pages),
-            {},
+            diagnostics,
             int((time.monotonic() - started) * 1000),
             False,
         )
@@ -190,10 +191,9 @@ def _default_extract(path: Path, max_pages: int) -> TextExtraction:
     ocr = lector_pdf.extraer_texto_ocr_con_diagnostico(str(path))
     scan = ocr.text.strip()
     combined = "\n".join((scan, text)) if scan and mixed_cover else (scan or text)
-    diagnostics: dict[str, object] = {
-        "ocr_status": ocr.status,
-        "ocr_detail": ocr.detail,
-    }
+    diagnostics.update(ocr_status=ocr.status, ocr_detail=ocr.detail)
+    if getattr(ocr, "field_regions", ()):
+        diagnostics["field_regions"] = list(ocr.field_regions)
     if getattr(ocr, "preprocessing", ()):
         diagnostics["ocr_preprocessing"] = list(ocr.preprocessing)
     if text_error:
@@ -215,67 +215,48 @@ def _process_worker(path_value: str, max_pages: int, output) -> None:
     except Exception as error:
         output.put(("error", f"{type(error).__name__}: {error}"))
 
-
 def _ocr_page_worker(path_value: str, page: int, output) -> None:
     try:
-        from lector_pdf import extraer_texto_paginas_ocr
-        output.put(("ok", extraer_texto_paginas_ocr(path_value, page, page)))
+        from lector_pdf import extraer_detalle_pagina_ocr
+        result = extraer_detalle_pagina_ocr(path_value, page)
+        output.put(('ok', TextExtraction(result.text, result.status, (page,),
+                   {'field_regions': list(result.field_regions)}, 0, False)))
     except Exception as error:
-        output.put(("error", f"{type(error).__name__}: {error}"))
+        output.put(('error', f'{type(error).__name__}: {error}'))
 
 
-def extract_ocr_page_with_timeout(path: str | Path, page: int, timeout_seconds: int = 25) -> str:
-    """Lee una página en otro proceso para poder detener un OCR bloqueado."""
-    context = multiprocessing.get_context("spawn")
+def _run_extractor(worker, arguments, timeout_seconds):
+    context = multiprocessing.get_context('spawn')
     output = context.Queue(maxsize=1)
-    process = context.Process(
-        target=_ocr_page_worker, args=(str(path), page, output), daemon=True,
-    )
+    process = context.Process(target=worker, args=(*arguments, output), daemon=True)
     process.start()
     try:
-        process.join(timeout_seconds)
+        # Read before join: a full pipe can otherwise block the child on large OCR results.
+        try:
+            state, payload = output.get(timeout=timeout_seconds)
+        except queue.Empty as error:
+            raise TimeoutError(f'OCR excedió {timeout_seconds} segundos') from error
+        if state == 'error':
+            raise RuntimeError(str(payload))
+        return payload
+    finally:
+        process.join(.5)
         if process.is_alive():
             process.terminate()
             process.join(5)
-            raise TimeoutError(f"OCR de la página {page} excedió {timeout_seconds} segundos")
-        try:
-            state, payload = output.get(timeout=1)
-        except queue.Empty as error:
-            raise RuntimeError("El OCR terminó sin devolver texto") from error
-        if state == "error":
-            raise RuntimeError(str(payload))
-        return str(payload)
-    finally:
         output.close()
 
 
-def _extract_with_timeout(
-    path: Path,
-    max_pages: int,
-    timeout_seconds: int,
-) -> TextExtraction:
-    context = multiprocessing.get_context("spawn")
-    output = context.Queue(maxsize=1)
-    process = context.Process(
-        target=_process_worker,
-        args=(str(path), max_pages, output),
-        daemon=True,
-    )
-    process.start()
-    process.join(timeout_seconds)
-    if process.is_alive():
-        process.terminate()
-        process.join(5)
-        raise TimeoutError(f"OCR excedió {timeout_seconds} segundos")
-    try:
-        state, payload = output.get(timeout=1)
-    except queue.Empty as error:
-        raise RuntimeError("El extractor terminó sin devolver un resultado") from error
-    finally:
-        output.close()
-    if state == "error":
-        raise RuntimeError(str(payload))
-    return payload
+def extract_page_result(path: str | Path, page: int, timeout_seconds: int = 25) -> TextExtraction:
+    return _run_extractor(_ocr_page_worker, (str(path), page), timeout_seconds)
+
+
+def extract_ocr_page_with_timeout(path: str | Path, page: int, timeout_seconds: int = 25) -> str:
+    return extract_page_result(path, page, timeout_seconds).text
+
+
+def _extract_with_timeout(path: Path, max_pages: int, timeout_seconds: int) -> TextExtraction:
+    return _run_extractor(_process_worker, (str(path), max_pages), timeout_seconds)
 
 
 def get_document_text(
@@ -284,13 +265,13 @@ def get_document_text(
     *,
     extractor_version: str = TEXT_EXTRACTOR_VERSION,
     max_pages: int = 2,
-    timeout_seconds: int = 45,
+    timeout_seconds: int = 75,
     extractor: Callable[[Path, int], TextExtraction] | None = None,
 ) -> TextExtraction:
     document_path = Path(path)
     sha256 = file_sha256(document_path)
     cached = _load_cache(connection, sha256, extractor_version)
-    if cached is not None:
+    if cached is not None and cached.text.strip():
         return replace(cached, from_cache=True)
 
     try:
@@ -319,7 +300,8 @@ def get_document_text(
         )
 
     result = replace(result, from_cache=False)
-    _store_cache(connection, sha256, extractor_version, result)
+    if result.text.strip():
+        _store_cache(connection, sha256, extractor_version, result)
     return result
 
 

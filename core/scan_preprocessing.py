@@ -213,3 +213,135 @@ def best_ocr(image: Image.Image, read) -> OcrChoice:
 
 
 __all__ = ["OcrChoice", "PreparedScan", "ScanQuality", "assess", "best_ocr", "estimate_skew", "ocr_score", "prepare"]
+
+_TOTAL_LINE = re.compile(r'\b(?:importe\s+total|total\s+(?:de\s+(?:la\s+)?)?factura|total\s+a\s+pagar|total\s+recibo)\b', re.I)
+_CONSUMPTION_LINE = re.compile(r'\b(?:consumo|energ[ií]a\s+consumida|volumen\s+facturado)\b', re.I)
+_OTHER_PERIOD = re.compile(r'\b(?:anual|[uú]ltimo a[ñn]o|hist[oó]rico|acumulado|promedio|media|precio|potencia|anterior)\b', re.I)
+_REGION_UNIT = re.compile(r'\b(?:kwh|m[³3])\b', re.I)
+_REGION_NUMBER = r'[-−]?(?:\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)'
+
+
+def _region_field(text):
+    if _TOTAL_LINE.search(text):
+        return 'importe_total'
+    if _CONSUMPTION_LINE.search(text) and not _OTHER_PERIOD.search(text):
+        unit = _REGION_UNIT.search(text)
+        if unit:
+            return 'consumo_kwh' if unit[0].lower() == 'kwh' else 'consumo_m3'
+    return None
+
+
+def _region_value(text, field):
+    from decimal import Decimal
+    suffix = {'importe_total': r'(?:€|EUR(?:OS?)?\b)', 'consumo_kwh': r'kwh\b(?!\s*/)', 'consumo_m3': r'm[³3]\b(?!\s*/)'}[field]
+    numbers = re.findall(rf'(?<![\d.,])({_REGION_NUMBER})(?![\d.,])\s*{suffix}', text, re.I)
+    if not numbers and field in {'consumo_kwh', 'consumo_m3'}:
+        unit = 'kwh' if field == 'consumo_kwh' else 'm[³3]'
+        numbers = re.findall(rf'(?:^|\s)\(\s*{unit}\s*\)\s*[:=]?\s*({_REGION_NUMBER})(?![\d.,])', text, re.I)
+    if not numbers and field == 'importe_total':
+        numbers = re.findall(r'(?<![\d.,])([-−]?(?:\d{1,3}(?:\.\d{3})+|\d+)[,.]\d{2})(?![\d.,])', text)
+    values = set()
+    for number in numbers:
+        number = number.replace('−', '-')
+        if ',' in number:
+            number = number.replace('.', '').replace(',', '.')
+        elif re.fullmatch(r'-?\d{1,3}(?:\.\d{3})+', number):
+            number = number.replace('.', '')
+        values.add(Decimal(number))
+    return str(values.pop()) if len(values) == 1 else None
+
+
+def _line_parts(recognition, width, height):
+    texts = getattr(recognition, 'txts', None)
+    boxes = getattr(recognition, 'boxes', None)
+    scores = getattr(recognition, 'scores', None)
+    if texts is None or boxes is None:
+        return []
+    parts = []
+    for index, (caption, corners) in enumerate(zip(texts, boxes)):
+        try:
+            xs, ys = zip(*[(float(x), float(y)) for x, y in corners])
+            box = (max(0., min(xs)), max(0., min(ys)), min(width, max(xs)), min(height, max(ys)))
+            if box[0] >= box[2] or box[1] >= box[3]:
+                continue
+            score = float(scores[index]) if scores is not None and index < len(scores) else 0.
+        except (ValueError, TypeError, IndexError):
+            continue
+        parts.append((str(caption), box, score))
+    return parts
+
+
+def inspect_invoice_regions(image, recognition, page, reread):
+    """Contrasta hasta tres cifras dudosas sobre el mismo render usado para localizarlas."""
+    width, height = image.size
+    parts = _line_parts(recognition, width, height)
+    regions = []
+    attempts = 0
+    for text, box, score in parts:
+        if not (_TOTAL_LINE.search(text) or _CONSUMPTION_LINE.search(text)):
+            continue
+        left, top, right, bottom = box
+        line_height = bottom - top
+        value_box = box
+        field = _region_field(text)
+        if not field or _region_value(text, field) is None:
+            neighbours = [(s, b, c) for s, b, c in parts if b[0] >= right and b[0]-right < 12*line_height
+                          and min(bottom, b[3])-max(top, b[1]) >= .5*min(line_height, b[3]-b[1])]
+            for adjacent, candidate, confidence in sorted(neighbours, key=lambda row: row[1][0])[:2]:
+                if not re.fullmatch(r'[\s0-9.,€−+-]*(?:(?:kwh|m[³3]|EUR(?:OS?)?)\s*)?', adjacent, re.I):
+                    break
+                text += ' ' + adjacent
+                right = candidate[2]
+                value_box = (candidate[0] if value_box == box else value_box[0], min(top, candidate[1]), right, max(bottom, candidate[3]))
+                score = min(score, confidence)
+                field = _region_field(text)
+                if field and _region_value(text, field) is not None:
+                    break
+        if not field:
+            continue
+        value = _region_value(text, field)
+        other = None
+        conflict = False
+        if score < .88 or value is None:
+            if attempts < 3:
+                attempts += 1
+                pad = max(3, round(line_height*.35))
+                crop = image.crop((max(0, int(left)-pad), max(0, int(top)-pad), min(width, int(right)+pad+1), min(height, int(bottom)+pad+1)))
+                crop = crop.resize((crop.width*2, crop.height*2), Image.Resampling.BICUBIC)
+                other = _region_value(str(reread(crop) or ''), field)
+            conflict = value is None or other != value
+        x1, y1, x2, y2 = value_box
+        regions.append({'field': field, 'value': value, 'recheck': other, 'conflict': conflict, 'page': page,
+                        'text': text, 'bbox_norm': [x1/width, y1/height, x2/width, y2/height]})
+    return regions
+
+
+def apply_scan_evidence(evidence, regions):
+    from dataclasses import replace
+    from decimal import Decimal, InvalidOperation
+
+    def equal(left, right):
+        try:
+            return left is not None and right is not None and Decimal(str(left)) == Decimal(str(right))
+        except (InvalidOperation, ValueError):
+            return False
+
+    result = dict(evidence)
+    for name, old in evidence.items():
+        key = {'consumo_kwh_gas': 'consumo_kwh', 'consumo_kwh_electricidad': 'consumo_kwh', 'consumo_m3_gas': 'consumo_m3'}.get(name, name)
+        related = [r for r in regions if r.get('field') == key]
+        matched = [r for r in related if equal(old.value, r.get('value'))]
+        if len(matched) > 1:
+            fragment = ' '.join(str(old.locator.get('fragment', '')).lower().split())
+            matched = [r for r in matched if len(fragment.split()) >= 3 and fragment == ' '.join(r['text'].lower().split())]
+        if len(matched) == 1:
+            region = matched[0]
+        elif not matched and len(related) == 1 and related[0].get('conflict') and equal(old.value, related[0].get('recheck')):
+            region = related[0]
+        else:
+            continue
+        info = {**old.locator, 'page': region['page'], 'fragment': region['text'], 'bbox_norm': region['bbox_norm']}
+        if region.get('conflict'):
+            info['recheck'] = region.get('recheck')
+        result[name] = replace(old, locator=info, confidence='low' if region.get('conflict') else old.confidence)
+    return result
