@@ -1472,6 +1472,13 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
     invoice = kind in {'invoice', 'credit_note'}
     clave_prov, config_prov = identificar_proveedor(texto, "" if invoice else nombre, proveedores)
 
+    if (not invoice and config_prov and not config_prov.get("es_justificante")
+            and config_prov.get("tipo_suministro") not in {"LECTURA_ACS", "LECTURA_CALEF"}):
+        # El lector clásico entregaría una factura incluso si el OCR perdió el encabezado.
+        invoice = True
+        kind = "invoice"
+        clave_prov, config_prov = identificar_proveedor(texto, "", proveedores)
+
     if invoice:
         from provider_registry import issuer_identity_text, provider_needs_confirmation, provider_registry_from_payload, resolve_provider
         registry = provider_registry_from_payload(proveedores)

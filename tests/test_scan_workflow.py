@@ -87,6 +87,15 @@ class ScanWorkflowTest(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertIn(result['motivo'], ('PROVEEDOR_DUDOSO', 'PROVEEDOR_NO_IDENTIFICADO'))
 
+    def test_classic_invoice_without_heading_cannot_use_filename_as_issuer(self):
+        from lector_pdf import procesar_archivo
+        self.path = self.root / 'LEBAL marzo.pdf'
+        write_pdf(self.path, [['Taller de Prueba SL', 'CIF B00000018',
+                              'Fecha: 25/03/2026', 'Total 121,00 €']])
+        result = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
+        self.assertFalse(result['ok'])
+        self.assertEqual('PROVEEDOR_DUDOSO', result['motivo'])
+
     def test_probable_issuer_requires_its_own_confirmation(self):
         write_pdf(self.path, [HEAD + ['Consumo facturado: 215 kWh']])
         match = ProviderMatch('ENDESA_LUZ_GENERAL','medium','provider:fuzzy:v1',('endesa','91%'))
