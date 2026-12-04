@@ -196,8 +196,19 @@ class AppGestionFincas(ctk.CTk):
         body.grid_rowconfigure(0, weight=1)
         nav = ctk.CTkFrame(body, width=190, fg_color=C["panel"], corner_radius=14, border_width=1, border_color=C["borde"])
         nav.grid(row=0, column=0, sticky="ns", padx=(0, 12))
-        nav.grid_propagate(False)
-        ctk.CTkLabel(nav, text="Expediente", font=UIM.fuente(11, "bold"), text_color=C["texto_sec"]).pack(anchor="w", padx=16, pady=(16, 8))
+        nav.pack_propagate(False)
+        guia = ctk.CTkFrame(nav, fg_color=C["acento_suave"], corner_radius=9)
+        guia.pack(fill="x", padx=8, pady=(8, 4))
+        self.menu_paso = ctk.CTkLabel(
+            guia, text="Sin expediente", anchor="w", height=20,
+            font=UIM.fuente(13, "bold"), text_color=C["primario"],
+        )
+        self.menu_paso.pack(fill="x", padx=10, pady=(7, 0))
+        self.menu_accion = ctk.CTkLabel(
+            guia, text="Elige una comunidad", anchor="w", justify="left", height=18,
+            wraplength=152, font=UIM.fuente(11), text_color=C["texto"],
+        )
+        self.menu_accion.pack(fill="x", padx=10, pady=(1, 7))
         self.workflow_step_rows, self.etapas, self.botones = {}, {}, {}
         rows = (("fuentes", "1", "Fuentes", self._accion_anadir_fuentes), ("validar", "2", "Validar", self._accion_resolver_incidencias), ("reparto", "3", "Reparto", self._accion_siguiente_paso), ("cartas", "4", "Cartas", self._accion_generar_cartas_expediente))
         for key, number, label, command in rows:
@@ -208,7 +219,9 @@ class AppGestionFincas(ctk.CTk):
         # Herramientas que no son un paso del flujo. «Confirmar fuentes» y
         # «Resolver copias» se alcanzan desde «Validar» y sus incidencias, y las
         # fechas se cambian junto al selector de expediente.
-        ctk.CTkLabel(nav, text="Herramientas", font=UIM.fuente(11, "bold"), text_color=C["texto_sec"]).pack(anchor="w", padx=16, pady=(18, 6))
+        ctk.CTkLabel(nav, text="Herramientas", font=UIM.fuente(11, "bold"), text_color=C["texto_sec"]).pack(anchor="w", padx=16, pady=(8, 3))
+        herramientas = ctk.CTkScrollableFrame(nav, fg_color="transparent", corner_radius=0)
+        herramientas.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         # Lo cobrado a los vecinos no está en ninguna factura ni en ningún
         # contador: sin este paso el análisis no tiene con qué comparar el coste.
         for text, command in (
@@ -220,10 +233,10 @@ class AppGestionFincas(ctk.CTk):
             ("Abrir salidas", self._abrir_salidas),
         ):
             self.botones[text] = ctk.CTkButton(
-                nav, text=text, command=command, height=31, corner_radius=8,
+                herramientas, text=text, command=command, height=31, corner_radius=8,
                 font=UIM.fuente(10), **UIM.secondary_button_kwargs(),
             )
-            self.botones[text].pack(fill="x", padx=12, pady=(0, 5))
+            self.botones[text].pack(fill="x", padx=3, pady=(0, 5))
 
         work = ctk.CTkFrame(body, fg_color=C["panel"], corner_radius=14, border_width=1, border_color=C["borde"])
         work.grid(row=0, column=1, sticky="nsew")
@@ -1133,7 +1146,11 @@ class AppGestionFincas(ctk.CTk):
             profile_missing=profile_missing,
             readiness_report=readiness_report,
         )
-        self.after(0, lambda: self._actualizar_workspace(workspace))
+        def mostrar_workspace():
+            if self.id_expediente == case.id_case:
+                self._actualizar_workspace(workspace)
+
+        self.after(0, mostrar_workspace)
 
         def update_metrics():
             metrics = getattr(self, "expediente_metricas", {})
@@ -1213,10 +1230,26 @@ class AppGestionFincas(ctk.CTk):
         self.workspace_detail.configure(text=workspace.detail)
         self.workspace_primary.configure(text=label, command=command)
         self._pintar_acciones_repetibles(workspace)
-        for step in workspace.steps:
+        sin_expediente = workspace.next_action == "crear_expediente"
+        terminados = workspace.next_action == "preparar_correo" and all(
+            step.status == "done" for step in workspace.steps
+        )
+        total = len(workspace.steps)
+        titulo = f"{total} de {total} · Completados" if terminados else "Sin expediente"
+        for numero, step in enumerate(workspace.steps, 1):
+            estado = step.status
+            if sin_expediente or estado == "blocked":
+                estado = "pending"
+            elif step.key == workspace.active_step and not terminados:
+                titulo = f"Paso {numero} de {total} · {step.label}"
+                estado = "active"
             row = self.workflow_step_rows.get(step.key)
             if row is not None:
-                row.set_status(step.status)
+                row.set_status(estado)
+        self.menu_paso.configure(text=titulo)
+        self.menu_accion.configure(
+            text="Elige una comunidad" if sin_expediente and not self.id_comunidad else f"Siguiente: {label}"
+        )
 
     _REPEAT_LABELS = {
         "reevaluar_fuentes": "Reevaluar fuentes",
@@ -1467,6 +1500,8 @@ class AppGestionFincas(ctk.CTk):
         self._actualizar_banner()
 
         def reset_case_state():
+            if self.id_expediente is not None:
+                return
             metrics = getattr(self, "expediente_metricas", {})
             for key, value in {
                 "rango": "—",
@@ -1477,8 +1512,11 @@ class AppGestionFincas(ctk.CTk):
             }.items():
                 if key in metrics:
                     metrics[key].configure(text=value)
-            for dot in getattr(self, "etapas", {}).values():
-                dot.configure(text="○", text_color=C["texto_sec"])
+            ui = MOD.get("expedient_ui")
+            if ui:
+                self._actualizar_workspace(ui.guided_workspace_state(
+                    has_case=False, document_count=0, open_issue_count=0, case_status="",
+                ))
             if hasattr(self, "carril_estado_expediente"):
                 self.carril_estado_expediente.configure(fg_color=C["borde"])
 
@@ -1488,6 +1526,8 @@ class AppGestionFincas(ctk.CTk):
 
     def _actualizar_etapa(self, activa):
         def _actualizar():
+            if not self._procesando:
+                return
             aliases = {"validacion": "validar", "calculo": "reparto", "fin": "cartas"}
             activa_normalizada = aliases.get(activa, activa)
             colores = {"fuentes": C["primario"], "validar": C["primario"], "reparto": C["primario"], "cartas": C["exito"]}
@@ -1799,6 +1839,8 @@ class AppGestionFincas(ctk.CTk):
                          getattr(self, "cb_expediente", None)):
             if selector is not None:
                 selector.configure(state="normal")
+        for row in self.workflow_step_rows.values():
+            row.set_status(row._status)
 
 
     def _abrir_salidas(self):
