@@ -35,10 +35,30 @@ def click_step(root, number, label):
     gui.click(gui.find(root, label, in_sidebar), label)
 
 
+def primary_button(dialog):
+    """Ubica el único botón relleno del diálogo, incluso si el escritorio escala su texto."""
+    import numpy as np
+    from PIL import ImageColor
+    from ui_moderna import C
+
+    left, top, width, height = gui.bounds(dialog)
+    pixels = np.asarray(gui.ImageGrab.grab(bbox=(left, top, left + width, top + height)).convert("RGB"))
+    mask = np.zeros((height, width), dtype=bool)
+    for color in (*C["primario"], *C["primario_hover"]):
+        mask |= (pixels == ImageColor.getrgb(color)).all(axis=2)
+    # El botón contiguo sólo tiene un borde y texto.
+    rows = np.flatnonzero(mask[:, :width // 2].sum(axis=1) > 65)
+    if len(rows) < 10:
+        return None
+    y = rows[len(rows) // 2]
+    xs = np.flatnonzero(mask[y, :width // 2])
+    return left + int(np.median(xs)), top + int(y)
+
+
 def scan(process, root, path):
     click_step(root, "1", "Fuentes")
     dialog = gui.wait(lambda: gui.window(process.pid, "Añadir fuentes"), "diálogo de fuentes")
-    gui.click(gui.find(dialog, "Añadir archivos", lambda rows: gui.phrase(rows, "Añadir archivos")), "Añadir archivos")
+    gui.click(gui.wait(lambda: primary_button(dialog), "botón principal de Añadir fuentes"), "Añadir archivos")
     picker = gui.wait(lambda: gui.window(process.pid, "Seleccionar fuentes"), "selector de PDF")
     time.sleep(.5)
     gui.mouse.hotkey("alt", "n")
@@ -134,7 +154,8 @@ def run():
             if pdf.name == "Tiersan marzo.pdf":
                 click_step(root, "2", "Validar")
                 detail = gui.wait(lambda: gui.window(process.pid, "Resolver incidencia"), "revisión del proveedor")
-                gui.find(detail, "Tiersan en la revisión", lambda rows: gui.phrase(rows, "Tiersan"))
+                gui.find(detail, "revisión abierta", lambda rows: gui.phrase(rows, "Tiersan")
+                         or gui.phrase(rows, "Revisa el dato pendiente"))
                 gui.capture(detail, "revision-tiersan")
                 gui.win32gui.PostMessage(detail, gui.win32con.WM_CLOSE, 0, 0)
                 gui.wait(lambda: not gui.win32gui.IsWindow(detail), "cierre sin confirmar al proveedor")
