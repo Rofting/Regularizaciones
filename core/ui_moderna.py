@@ -348,7 +348,7 @@ class ComboModerno(ctk.CTkFrame):
     Sustituto moderno de CTkComboBox:
       - Campo redondeado con flecha
       - Panel flotante con esquinas redondeadas
-      - Buscador integrado cuando hay más de 7 opciones
+      - Buscador integrado cuando hay dos o más opciones
       - Resalta la opción seleccionada
     API compatible: set(), get(), configure(values=[...]), variable=, command=
     """
@@ -366,6 +366,7 @@ class ComboModerno(ctk.CTkFrame):
         self._panel    = None
         self._bind_id  = None
         self._grab_prev = None
+        self._seleccion_habilitada = True
 
         self._lbl = ctk.CTkLabel(self, textvariable=self._variable,
                                  font=fuente(13), text_color=C["texto"],
@@ -391,7 +392,13 @@ class ComboModerno(ctk.CTkFrame):
     def configure(self, require_redraw=False, **kw):
         if "values" in kw:
             self._values = list(kw.pop("values") or [])
-        kw.pop("state", None)   # siempre "readonly" de facto
+        if "state" in kw:
+            self._seleccion_habilitada = kw.pop("state") != "disabled"
+            if not self._seleccion_habilitada:
+                self._cerrar()
+            kw["cursor"] = "hand2" if self._seleccion_habilitada else "arrow"
+            self._lbl.configure(text_color=C["texto"] if self._seleccion_habilitada else C["texto_sec"])
+            self._flecha.configure(text="▾" if self._seleccion_habilitada else "—")
         if kw:
             super().configure(require_redraw=require_redraw, **kw)
 
@@ -403,13 +410,15 @@ class ComboModerno(ctk.CTkFrame):
             self._abrir()
 
     def _abrir(self):
+        if not self._seleccion_habilitada:
+            return
         self._cerrar()
         self.update_idletasks()
         x = self.winfo_rootx()
         y = self.winfo_rooty() + self.winfo_height() + 4
         w = max(self.winfo_width(), 230)
 
-        con_buscador = len(self._values) > 7
+        con_buscador = len(self._values) > 1
         alto_lista = min(9, max(2, len(self._values))) * 34 + 10
         alto_total = alto_lista + (54 if con_buscador else 14)
 
@@ -446,7 +455,10 @@ class ComboModerno(ctk.CTkFrame):
                                        height=alto_lista)
         lista.pack(fill="both", expand=True, padx=4, pady=(0, 6))
 
+        visibles = []
+
         def _rellenar(*_):
+            nonlocal visibles
             for hijo in lista.winfo_children():
                 hijo.destroy()
             txt = filtro.get().lower().strip()
@@ -456,7 +468,7 @@ class ComboModerno(ctk.CTkFrame):
             for v in visibles[:400]:
                 es_actual = (v == actual)
                 ctk.CTkButton(
-                    lista, text=v, anchor="w", height=30, corner_radius=6,
+                    lista, text=f"✓  {v}" if es_actual else v, anchor="w", height=30, corner_radius=6,
                     font=fuente(12),
                     fg_color=C["acento_suave"] if es_actual else "transparent",
                     hover_color=C["acento_suave_hover"] if es_actual
@@ -465,9 +477,18 @@ class ComboModerno(ctk.CTkFrame):
                     command=lambda val=v: self._elegir(val)
                 ).pack(fill="x", padx=2, pady=1)
             if not visibles:
-                ctk.CTkLabel(lista, text="Sin resultados",
+                mensaje = "Ninguna coincidencia" if self._values else "Todavía no hay opciones"
+                ctk.CTkLabel(lista, text=mensaje,
                              font=fuente(12), text_color=C["texto_sec"]
                              ).pack(pady=12)
+
+        if con_buscador:
+            def confirmar_unica(_evento):
+                if len(visibles) == 1:
+                    self._elegir(visibles[0])
+                return "break"
+
+            ent.bind("<Return>", confirmar_unica)
 
         filtro.trace_add("write", _rellenar)
         _rellenar()
