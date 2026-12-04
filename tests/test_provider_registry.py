@@ -203,6 +203,19 @@ class ProviderResolutionRobustnessTest(unittest.TestCase):
         issuer = resolve_provider(registry, "Cliente:\nEmisor: Tiersan\nFACTURA", "factura.pdf", "invoice")
         self.assertEqual("TIERSAN", issuer.provider_key)
 
+    def test_multiline_customer_and_tax_id_never_identify_the_issuer(self):
+        from provider_registry import find_tax_ids, issuer_identity_text
+        registry = self.registry(TIERSAN=self.profile(aliases=["Tiersan"]))
+        for newline in ("\n", "\r\n"):
+            for name in ("Tiersan", "Nombre: Tiersan", "Razón social: Tiersan"):
+                with self.subTest(newline=repr(newline), name=name):
+                    body = newline.join(("Taller de Prueba SL", "CIF B00000018", "FACTURA",
+                                         "Cliente:", "", name, "CIF B00000026", "Total: 121,00"))
+                    self.assertIsNone(resolve_provider(registry, body, "factura.pdf", "invoice"))
+                    self.assertEqual(("B00000018",), find_tax_ids(issuer_identity_text(body)[0]))
+                    match = resolve_provider(registry, body, "Tiersan marzo.pdf", "invoice")
+                    self.assertEqual("provider:filename:v1", match.rule_id)
+
     def test_fuzzy_printed_name_cannot_be_promoted_by_a_matching_filename(self):
         registry = self.registry(ACME=self.profile(aliases=["Ascensores Acme Levante"],
                                                     required_signatures=[r"\bFACTURA\b"]))

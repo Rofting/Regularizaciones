@@ -78,6 +78,15 @@ class ScanWorkflowTest(unittest.TestCase):
         with closing(gestor_bd.conectar(str(self.db))) as reopened:
             self.assertNotIn('B00000018', load_learned_tax_ids(reopened))
 
+    def test_classic_reader_does_not_assign_the_customer_as_the_issuer(self):
+        from lector_pdf import procesar_archivo
+        write_pdf(self.path, [['FACTURA', 'Taller de Prueba SL', 'CIF B00000018',
+            'Cliente: Ríos Renovables', 'Número de factura: FP202603', 'Fecha de factura: 31/03/2026',
+            'Total factura: 121,00 EUR', '31/03/2026 121,00 € BIC']])
+        result = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
+        self.assertFalse(result['ok'])
+        self.assertIn(result['motivo'], ('PROVEEDOR_DUDOSO', 'PROVEEDOR_NO_IDENTIFICADO'))
+
     def test_probable_issuer_requires_its_own_confirmation(self):
         write_pdf(self.path, [HEAD + ['Consumo facturado: 215 kWh']])
         match = ProviderMatch('ENDESA_LUZ_GENERAL','medium','provider:fuzzy:v1',('endesa','91%'))

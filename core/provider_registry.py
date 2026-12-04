@@ -325,27 +325,54 @@ def _issuer_name_without_tax(block: str) -> str:
     return _compact(re.sub(r"\b(?:CIF|NIF|VAT)\b", " ", words))
 
 
+_THIRD_PARTY = re.compile(
+    r"(?<!\w)(?:(?:empresa[ \t]+)?distribuidora?|cliente|beneficiario|destinatario|"
+    r"titular|banco)(?:[ \t]+(?:del?[ \t]+)?suministro)?[ \t]*:", re.IGNORECASE,
+)
+_PARTY_DETAIL = re.compile(
+    r"^(?:(?:nombre(?:\s+(?:completo|comercial|fiscal|o\s+raz[oó]n\s+social))?|"
+    r"raz[oó]n\s+social)\s*:|(?:CIF|NIF)\b(?!\s+(?:del?\s+)?emisor\b))", re.IGNORECASE,
+)
+
+
+def _without_third_parties(text: str) -> str:
+    """Quita nombres y CIF de clientes, destinatarios y bancos del texto de identidad."""
+    lines = text.splitlines()
+    kept = []
+    pos = 0
+    while pos < len(lines):
+        line = lines[pos]
+        pos += 1
+        role = _THIRD_PARTY.search(line)
+        if role is None:
+            kept.append(line)
+            continue
+        kept.append(line[:role.start()])
+        needs_name = not line[role.end():].strip()
+        while pos < len(lines):
+            value = lines[pos].strip()
+            if value:
+                if not _PARTY_DETAIL.match(value) and not (needs_name and ":" not in value):
+                    break
+                needs_name = False
+            pos += 1
+    return "\n".join(kept)
+
+
 def issuer_identity_text(text: str) -> tuple[str, bool]:
-    # When a document identifies the issuer, third parties and the filename
-    # cannot supply its identity. Layout signatures still use the full text.
-    third_party = (
-        r"(?<!\w)(?:(?:empresa[ \t]+)?distribuidora?|cliente|beneficiario|"
-        r"destinatario|titular|banco)(?:[ \t]+(?:del?[ \t]+)?suministro)?[ \t]*:[ \t]*"
-        r"(?:\r?\n(?![ \t]*(?:\r?$|[^:\r\n]{1,64}:)))?[^\r\n]*"
-        r"(?:\n[ \t]*(?:CIF|NIF)[ \t]*[:.\-]?[^\n]*)?"
-    )
+    identity_text = _without_third_parties(text or "")
     issuer_blocks = re.findall(
         r"^[ \t]*(?:emisor(?:a)?|emitid[ao][ \t]+por|proveedor|(?:CIF|NIF)[ \t]+del[ \t]+emisor)"
         r"[ \t]*:[ \t]*(?:\r?\n[ \t]*)?([^\n]+)"
         r"(?:\n[ \t]*((?:CIF|NIF)[ \t]*[:.\-]?[^\n]*))?",
-        text or "", re.IGNORECASE | re.MULTILINE,
+        identity_text, re.IGNORECASE | re.MULTILINE,
     )
     if issuer_blocks:
         names = set()
         ids = set()
         blocks = []
         for name, tax_line in issuer_blocks:
-            block = re.sub(third_party, "", f"{name}\n{tax_line}", flags=re.IGNORECASE).strip()
+            block = f"{name}\n{tax_line}".strip()
             ids.update(find_tax_ids(block))
             name_words = _issuer_name_without_tax(block)
             if name_words:
@@ -355,7 +382,7 @@ def issuer_identity_text(text: str) -> tuple[str, bool]:
             return "", True
         identity = "\n".join(blocks)
     else:
-        identity = re.sub(third_party, "", text or "", flags=re.IGNORECASE).strip()
+        identity = identity_text.strip()
     return identity, bool(issuer_blocks)
 
 
