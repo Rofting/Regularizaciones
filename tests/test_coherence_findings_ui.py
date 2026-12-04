@@ -34,6 +34,8 @@ class Widget(FakeWidget):
 
 
 class CoherenceFindingsUiTest(unittest.TestCase):
+    filters = ["Pendientes", "Excel del expediente", "Excel histórico", "Justificados", "Todos"]
+
     def setUp(self):
         findings = (Finding("overlap:1:2", "Solape de facturas"),
                     Finding("overlap:3:4", "Solape de facturas"),
@@ -65,18 +67,20 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         return next(w for w in parent.descendants() if all(w.options.get(k) == v for k, v in options.items()))
 
     def controls(self):
-        return [w for w in self.dialog.descendants() if w.options.get("text") == "Pendiente · Solape de facturas" and "command" in w.options]
+        return [w for w in self.dialog.descendants() if "command" in w.options
+                and w.options.get("text", "").startswith("Bloquea el Excel del expediente\nSolape de facturas\n")]
 
     def test_click_and_filter_keep_the_selected_reason_and_key(self):
         buttons = self.controls()
         self.assertEqual(2, len(buttons))
+        self.assertNotEqual(buttons[0].options["text"], buttons[1].options["text"])
         buttons[0].options["command"]()
         first = self.control(buttons[0].master, placeholder_text="Motivo de la diferencia legítima; se conservará en el registro")
         first.insert(0, "Motivo de la primera pareja")
         buttons[1].options["command"]()
         second = self.control(buttons[1].master, placeholder_text="Motivo de la diferencia legítima; se conservará en el registro")
         second.insert(0, "Rectificación de la segunda pareja")
-        selector = self.control(self.dialog, values=["Pendientes", "Justificados", "Todos"])
+        selector = self.control(self.dialog, values=self.filters)
         selector.set("Justificados")
         selector.options["command"]("Justificados")
         self.assertFalse(buttons[1].master.visible)
@@ -85,14 +89,16 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         self.assertTrue(buttons[1].master.visible)
         self.assertEqual("Motivo de la primera pareja", first.get())
         self.accept.assert_not_called()
+        buttons[1].options["command"]()
         self.control(buttons[1].master, text="Aceptar con motivo").options["command"]()
         self.accept.assert_called_once_with(self.connection, 3, "perfil", "overlap:3:4",
                                            "Rectificación de la segunda pareja", expected_signature="firma")
-        self.assertEqual("Justificado · Solape de facturas", buttons[1].options["text"])
+        self.assertEqual("Justificado\nSolape de facturas\nReferencia: overlap:3:4", buttons[1].options["text"])
+        self.control(self.dialog, text="Incoherencias que bloquean el Excel del expediente: 2 · Excel histórico: 0")
 
     def test_correction_and_justified_rows_open_without_accepting(self):
-        for label in ("Pendiente · Corrige los coeficientes", "Justificado · Servicio puntual"):
-            selector = self.control(self.dialog, values=["Pendientes", "Justificados", "Todos"])
+        for label in ("Bloquea el Excel del expediente\nCorrige los coeficientes", "Justificado\nServicio puntual"):
+            selector = self.control(self.dialog, values=self.filters)
             selector.set("Todos")
             selector.options["command"]("Todos")
             button = self.control(self.dialog, text=label)
@@ -105,8 +111,8 @@ class CoherenceFindingsUiTest(unittest.TestCase):
                                   field_name='document.eligibility', detected_value='mixed_energy_supply') for i in (21, 22)]
         parent, split = Widget(), Mock()
         expedient_ui._coherence_findings(parent, CoherenceReport('', (), ()), self.accept, mixed=issues, split=split)
-        card = self.control(parent, text='Pendiente · Separar luz, gas y servicios · F-22.pdf')
-        selector = self.control(parent, values=['Pendientes', 'Justificados', 'Todos'])
+        card = self.control(parent, text='Bloquea el Excel del expediente\nSeparar luz, gas y servicios · F-22.pdf · ID 22')
+        selector = self.control(parent, values=self.filters)
         selector.options['command']('Justificados')
         self.assertFalse(card.visible)
         selector.options['command']('Pendientes')
@@ -124,7 +130,7 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         save = Mock()
         expedient_ui._coherence_findings(parent, CoherenceReport('', (), ()), self.accept,
                                          historical=rows, correct=save)
-        card = self.control(parent, text='Pendiente · Falta el proveedor · 2025 · F-7 · ELECTRICIDAD · 2025-05-07 · ID 22')
+        card = self.control(parent, text='Bloquea el Excel histórico\nFalta el proveedor · 2025 · F-7 · ELECTRICIDAD · 2025-05-07 · ID 22')
         card.options['command']()
         entry = self.control(card.master, placeholder_text='Nombre del proveedor')
         entry.insert(0, 'IBERDROLA')
@@ -141,4 +147,4 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         self.control(button.master, text="Aceptar con motivo").options["command"]()
         self.warning.assert_called_once()
         self.assertEqual("Revisar con el original", reason.get())
-        self.assertEqual("Pendiente · Solape de facturas", button.options["text"])
+        self.assertEqual("Bloquea el Excel del expediente\nSolape de facturas\nReferencia: overlap:1:2", button.options["text"])

@@ -3836,8 +3836,12 @@ def open_service_fees_dialog(
 
 def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None):
     """Filtra los avisos y abre su detalle por clave, conservando los motivos escritos."""
-    from textwrap import shorten
+    from collections import Counter
+    from textwrap import fill
 
+    case_excel = "Excel del expediente"
+    historical_excel = "Excel histórico"
+    message_counts = Counter(item.message for item in report.findings)
     accepted = {item.key for item in report.findings if item.accepted}
     cards = {}
     expanded = None
@@ -3845,39 +3849,58 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
     summary.pack(fill="x", padx=12, pady=(8, 2))
 
     def filter_cards(choice):
-        shown = 0
-        for key, card in cards.items():
-            if choice == "Todos" or (key in accepted) == (choice == "Justificados"):
+        nonlocal expanded
+        pending = Counter()
+        for key, (card, target) in cards.items():
+            justified = key in accepted
+            if not justified:
+                pending[target] += 1
+            visible = (choice == "Todos" or (justified and choice == "Justificados")
+                       or (not justified and choice in ("Pendientes", target)))
+            if visible:
                 card.grid()
-                shown += 1
             else:
                 card.grid_remove()
-        summary.configure(text=f"Avisos visibles: {shown} · Pendientes: {len(cards) - len(accepted)}")
+                if expanded is not None and expanded[0] == key:
+                    expanded[1].pack_forget()
+                    expanded = None
+        summary.configure(text=(f"Incoherencias que bloquean el Excel del expediente: {pending[case_excel]}"
+                                f" · Excel histórico: {pending[historical_excel]}"))
 
-    selector = ctk.CTkSegmentedButton(parent, values=["Pendientes", "Justificados", "Todos"],
-                                      command=filter_cards)
+    selector = ctk.CTkSegmentedButton(
+        parent, values=["Pendientes", case_excel, historical_excel, "Justificados", "Todos"],
+        command=filter_cards,
+    )
     selector.pack(anchor="w", padx=12, pady=4)
     selector.set("Pendientes")
     listing = ctk.CTkFrame(parent, fg_color="transparent")
     listing.pack(fill="x", padx=12)
     listing.grid_columnconfigure(0, weight=1)
 
+    def row_button(parent, state, title, command):
+        height = 16 + 20 * (2 + title.count("\n"))
+        return ctk.CTkButton(parent, text=f"{state}\n{title}", anchor="w", height=height,
+                             command=command)
+
     def add_card(item, index, invoice=None):
         card = ctk.CTkFrame(listing, fg_color="transparent")
         card.grid(row=index, column=0, sticky="ew", pady=2)
-        cards[item.key] = card
+        target = historical_excel if invoice is not None else case_excel
+        cards[item.key] = (card, target)
         detail = ctk.CTkFrame(card, fg_color=C["panel"])
 
         def open_detail():
             nonlocal expanded
             if expanded is not None:
-                expanded.pack_forget()
+                expanded[1].pack_forget()
             detail.pack(fill="x", padx=8, pady=4)
-            expanded = detail
+            expanded = (item.key, detail)
 
-        title = shorten(item.message, width=85, placeholder="…")
-        state = "Justificado" if item.accepted else "Pendiente"
-        button = ctk.CTkButton(card, text=f"{state} · {title}", anchor="w", command=open_detail)
+        title = fill(item.message, width=72)
+        if message_counts[item.message] > 1:
+            title += f"\nReferencia: {item.key}"
+        state = "Justificado" if item.accepted else f"Bloquea el {target}"
+        button = row_button(card, state, title, open_detail)
         button.pack(fill="x")
         ctk.CTkLabel(detail, text=item.message, wraplength=680, justify="left").pack(anchor="w", padx=8)
         if invoice is not None:
@@ -3896,7 +3919,7 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
         def submit():
             if accept(item.key, reason.get()):
                 accepted.add(item.key)
-                button.configure(text=f"Justificado · {title}")
+                button.configure(text=f"Justificado\n{title}")
                 reason.destroy()
                 confirm.destroy()
                 ctk.CTkLabel(detail, text="Este aviso ya está justificado.").pack(anchor="w", padx=8)
@@ -3906,10 +3929,11 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
         confirm.pack(anchor="w", padx=8, pady=4)
 
     for issue in mixed:
-        text = f'Pendiente · Separar luz, gas y servicios · {source_display_name(issue.archived_path)}'
-        button = ctk.CTkButton(listing, text=text, anchor='w', command=lambda selected=issue: split(selected))
+        title = fill(f'Separar luz, gas y servicios · {source_display_name(issue.archived_path)}'
+                     f' · ID {issue.id_issue}', width=72)
+        button = row_button(listing, f"Bloquea el {case_excel}", title, lambda selected=issue: split(selected))
         button.grid(row=len(cards), column=0, sticky='ew', pady=2)
-        cards[f'mixed_energy:{issue.id_issue}'] = button
+        cards[f'mixed_energy:{issue.id_issue}'] = (button, case_excel)
 
     for row in historical:
         numero = row['num_factura'] or f"ID {row['id_factura']}"
@@ -4030,6 +4054,8 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
                             mixed=mixed, split=split)
         if profile is None:
             return
+        if report.notes:
+            label('Información · Estos avisos no bloquean el Excel del expediente.')
         for note in report.notes:
             label(note)
         label('Coeficientes: los pesos relativos se normalizan. Los porcentajes deben sumar 100 %; no se convierten automáticamente entre ambas formas.')
