@@ -83,6 +83,11 @@ class ProviderRegistryTest(unittest.TestCase):
                                          learned_tax_ids={"B00000018": "SCHINDLER"})
                 self.assertIsNone(match)
 
+        # Un CIF atribuido antiguamente a la marca tampoco veta al verdadero emisor.
+        other = resolve_provider(registry, "Emisor: Tiersan\nCIF B00000018\nFACTURA F-1",
+                                 "taller.pdf", "invoice", learned_tax_ids={"B00000018": "SCHINDLER"})
+        self.assertEqual("TIERSAN", other.provider_key)
+
         for heading in ("Schindler S.A.\nCIF A50001726", "Emisor: Schindler SA",
                         "FACTURA\nSchindler, S.A.", "CIF del emisor: A50001726"):
             with self.subTest(heading=heading):

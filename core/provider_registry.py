@@ -477,7 +477,9 @@ def _match_provider(
 
     learned_by_profile: dict[str, list[str]] = {}
     for tax_id, key in (learned_tax_ids or {}).items():
-        learned_by_profile.setdefault(key, []).append(tax_id)
+        profile = registry.get(key)
+        if profile is not None and not profile.legacy.get("verify_issuer_header"):
+            learned_by_profile.setdefault(key, []).append(tax_id)
     if explicit_issuer and _issuer_name_without_tax(identity):
         # A known tax ID and an explicitly different legal name require review,
         # even when the named company normally invoices a different service.
