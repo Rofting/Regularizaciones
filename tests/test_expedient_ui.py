@@ -533,7 +533,7 @@ class SourceActionsTest(unittest.TestCase):
                     widget.options['value'] = '4'
             self.click('Guardar configuración y coeficientes')
             row = next(w for w in self.dialog.descendants()
-                       if str(w.options.get('text', '')).startswith('Pendiente · Solape'))
+                       if str(w.options.get('text', '')).startswith('Bloquea el Excel del expediente\nSolape'))
             row.options['command']()
             for widget in self.dialog.descendants():
                 if 'Motivo de la diferencia' in widget.options.get('placeholder_text', ''):
