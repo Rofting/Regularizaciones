@@ -77,6 +77,19 @@ jobs:
             $result = Start-Process -FilePath $exe -ArgumentList @('--self-test-email', "`"$source`"") -Wait -PassThru
             if ($result.ExitCode -ne 0) { throw "El ejecutable no puede leer $extension" }
           }
+      - name: Bloquear borradores antiguos en el ejecutable de Windows
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $writer = Join-Path $env:ProgramFiles 'LibreOffice/program/soffice.exe'
+          if (!(Test-Path $writer)) {
+            choco install libreoffice-still --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'No se pudo instalar LibreOffice' }
+          }
+          $env:PATH = (Split-Path $writer) + ';' + $env:PATH
+          python scripts/probar_portable_borradores.py dist/Regularizaciones/Regularizaciones.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Falló la prueba de borradores del portable' }
       - name: Publicar distribución sin datos del despacho
         uses: actions/upload-artifact@v6
         with:

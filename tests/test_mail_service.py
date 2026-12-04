@@ -109,6 +109,47 @@ class MailServiceTest(unittest.TestCase):
         self.assertEqual((0, 0), send_mail_run(f.connection, result.id_mail_run,
                                                transport, confirmed_by="gestor"))
 
+    def test_second_changed_address_blocks_batch_before_first_recipient(self):
+        f = self.fixture
+        f.connection.execute("UPDATE propietarios SET email=? WHERE id_propietario=?",
+                             ("bruno@example.org", f.owner_two))
+        f.connection.commit()
+        old = self._prepare()
+        f.connection.execute("UPDATE propietarios SET email=? WHERE id_propietario=?",
+                             ("bruno.nuevo@example.org", f.owner_two))
+        f.connection.commit()
+        transport = FakeMailTransport()
+        with self.assertRaisesRegex(ValueError, "correo"):
+            send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
+        self.assertEqual([], transport.messages)
+        self.assertIsNone(f.connection.execute(
+            "SELECT confirmed_at FROM mail_runs WHERE id_mail_run=?", (old.id_mail_run,)
+        ).fetchone()[0])
+        fresh = self._prepare()
+        self.assertNotEqual(old.id_mail_run, fresh.id_mail_run)
+        self.assertEqual((2, 0), send_mail_run(f.connection, fresh.id_mail_run, transport, confirmed_by="prueba"))
+        self.assertEqual(["ana@example.org", "bruno.nuevo@example.org"], [m["To"] for m in transport.messages])
+
+    def test_changed_balance_blocks_before_regeneration_and_legacy_letters_need_refresh(self):
+        f = self.fixture
+        old = self._prepare()
+        transport = FakeMailTransport()
+        f.connection.execute("""UPDATE owner_concept_results SET actual_cents=actual_cents+1,
+            difference_cents=difference_cents+1 WHERE id_periodo=? AND id_propietario=?
+            AND concept_key='acs_variable'""", (f.period_id, f.owner_one))
+        with self.assertRaisesRegex(ValueError, "saldo actual"):
+            send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
+        with self.assertRaisesRegex(ValueError, "saldo actual"):
+            self._prepare()
+        f.connection.rollback()
+        f.connection.execute("""UPDATE generated_letters SET input_sha256=(
+            SELECT input_sha256 FROM letter_generation_runs WHERE id_letter_run=?)
+            WHERE id_letter_run=?""", (self.letters.id_letter_run, self.letters.id_letter_run))
+        f.connection.commit()
+        with self.assertRaisesRegex(ValueError, "Regenera las cartas"):
+            send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
+        self.assertEqual([], transport.messages)
+
     def test_smtp_errors_are_explained_without_server_details(self):
         import smtplib
         result = self._prepare()

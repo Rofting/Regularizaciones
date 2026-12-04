@@ -411,7 +411,7 @@ def _letter_input_hash(
     ]
     payload = json.dumps(
         {
-            "letter_layout_version": 7,
+            "letter_layout_version": 8,
             "excel_input": export["input_sha256"],
             "profile_sha256": export["profile_sha256"],
             "selected_concepts": list(active_keys),
@@ -421,6 +421,19 @@ def _letter_input_hash(
         },
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def mail_balance_hash(connection: sqlite3.Connection, period_id: int, letter_hash: str) -> str:
+    """Vincula las cartas con los importes vigentes, expresados en céntimos."""
+    rows = connection.execute(
+        """SELECT r.id_propietario, p.codigo_vivienda, p.nombre_propietario,
+                  r.concept_key, r.billed_cents, r.actual_cents, r.difference_cents
+           FROM owner_concept_results r JOIN propietarios p USING(id_propietario)
+           WHERE r.id_periodo=? AND p.activo=1
+           ORDER BY r.id_propietario, r.concept_key""", (period_id,),
+    )
+    payload = json.dumps([letter_hash, [tuple(row) for row in rows]], ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -468,16 +481,18 @@ def _reusable_completed_run(
     template_hash: str,
     output_directory: Path,
     expected_owner_ids: set[int],
+    balance_hash: str,
 ) -> LetterBatchResult | None:
     """Devuelve sólo un lote completo cuya auditoría y archivos siguen íntegros."""
     runs = connection.execute(
         """SELECT id_letter_run,output_path FROM letter_generation_runs
            WHERE id_case=? AND id_periodo=? AND id_export_run=?
              AND input_sha256=? AND template_sha256=? AND status='completed'
+             AND id_letter_run=(SELECT MAX(id_letter_run) FROM letter_generation_runs WHERE id_case=?)
            ORDER BY completed_at DESC,id_letter_run DESC""",
         (
             case["id_case"], case["id_periodo"], export["id_export_run"],
-            input_hash, template_hash,
+            input_hash, template_hash, case["id_case"],
         ),
     ).fetchall()
     period_directory = output_directory.resolve()
@@ -490,7 +505,7 @@ def _reusable_completed_run(
         except (OSError, TypeError):
             continue
         rows = connection.execute(
-            """SELECT id_propietario,status,output_path,pdf_path,pdf_pages,output_sha256,pdf_sha256 FROM generated_letters
+            """SELECT id_propietario,status,output_path,pdf_path,pdf_pages,output_sha256,pdf_sha256,input_sha256 FROM generated_letters
                WHERE id_letter_run=? ORDER BY id_propietario""",
             (run["id_letter_run"],),
         ).fetchall()
@@ -499,7 +514,7 @@ def _reusable_completed_run(
         if len(rows) != len(expected_owner_ids):
             continue
         if all(
-            row["status"] == "generated"
+            row["status"] == "generated" and row["input_sha256"] == balance_hash
             and _verified_generated_path(row["output_path"], row["output_sha256"], run_directory)
             and _verified_generated_path(row["pdf_path"], row["pdf_sha256"], run_directory)
             and row["pdf_pages"] is not None and row["pdf_pages"] > 0
@@ -577,6 +592,7 @@ def generate_case_letters(
     connection = sqlite3.connect(str(database_path))
     connection.row_factory = sqlite3.Row
     try:
+        connection.execute("BEGIN")
         case = _case_context(connection, id_case)
         export, profile = _validated_export(connection, case, root)
         active_keys, rows = _active_results(
@@ -619,6 +635,7 @@ def generate_case_letters(
         graphs = _consumption_graphs(connection, case, list(owner_data.values()))
         input_hash = _letter_input_hash(export, identity, rows, active_keys, graphs)
 
+        balance_hash = mail_balance_hash(connection, case["id_periodo"], input_hash)
         reusable = _reusable_completed_run(
             connection,
             case=case,
@@ -626,7 +643,7 @@ def generate_case_letters(
             input_hash=input_hash,
             template_hash=template_hash,
             output_directory=output_path,
-            expected_owner_ids=set(by_owner),
+            expected_owner_ids=set(by_owner), balance_hash=balance_hash,
         )
         if reusable is not None:
             _emit(progress, "reused", id_letter_run=reusable.id_letter_run)
@@ -686,7 +703,7 @@ def generate_case_letters(
                 """INSERT INTO generated_letters
                    (id_letter_run,id_propietario,input_sha256,template_sha256,status)
                    VALUES (?,?,?,?, 'pending')""",
-                (run_id, owner_id, input_hash, template_hash),
+                (run_id, owner_id, balance_hash, template_hash),
             ).lastrowid
             connection.commit()
             _emit(progress, "generate_letter", id_propietario=owner_id, total=len(by_owner))

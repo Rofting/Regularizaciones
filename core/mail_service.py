@@ -98,6 +98,46 @@ def _safe_attachment(raw: object, run_directory: Path) -> Path:
     return path
 
 
+def _check_letter_balances(connection, case_id, letter_id):
+    from case_letter_service import mail_balance_hash
+
+    letter = connection.execute(
+        """SELECT l.id_letter_run, l.id_periodo, l.input_sha256
+           FROM letter_generation_runs l JOIN regularization_cases c USING(id_case)
+           WHERE l.id_case=? AND l.id_periodo=c.id_periodo
+             AND c.estado IN ('deliveries_generated','closed') AND l.status='completed'
+             AND l.id_letter_run=(SELECT MAX(id_letter_run) FROM letter_generation_runs WHERE id_case=c.id_case)
+             AND l.id_export_run=(SELECT e.id_export_run FROM excel_export_runs e
+                 WHERE e.id_case=c.id_case ORDER BY e.created_at DESC,e.id_export_run DESC LIMIT 1)
+             AND EXISTS (SELECT 1 FROM excel_export_runs e WHERE e.id_export_run=l.id_export_run
+                         AND e.status='validated')""", (case_id,),
+    ).fetchone()
+    if letter is None or letter[0] != letter_id:
+        raise ValueError("El lote de cartas ya no está vigente. Revisa las cartas y prepara nuevos borradores.")
+    expected = mail_balance_hash(connection, letter[1], letter[2])
+    snapshots = connection.execute(
+        "SELECT input_sha256 FROM generated_letters WHERE id_letter_run=?", (letter_id,),
+    ).fetchall()
+    if not snapshots or any(row[0] != expected for row in snapshots):
+        raise ValueError("No se puede confirmar el saldo actual. Regenera las cartas y prepara nuevos borradores.")
+
+
+def validate_mail_run(connection, mail_id):
+    run = connection.execute(
+        "SELECT id_case,id_letter_run FROM mail_runs WHERE id_mail_run=?", (mail_id,),
+    ).fetchone()
+    if run is None:
+        raise ValueError("No existe el lote de correo")
+    _check_letter_balances(connection, run[0], run[1])
+    recipients = connection.execute(
+        """SELECT d.recipient,p.email FROM mail_deliveries d
+           LEFT JOIN propietarios p ON p.id_propietario=d.id_propietario AND p.activo=1
+           WHERE d.id_mail_run=? AND d.status IN ('draft','failed')""", (mail_id,),
+    )
+    if any(not saved or _email(current) != saved for saved, current in recipients):
+        raise ValueError("Ha cambiado el correo de un destinatario. Prepara nuevos borradores antes de enviar.")
+
+
 def prepare_mail_run(
     connection: sqlite3.Connection, id_case: int, output_root: Path,
     subject_template: str = DEFAULT_SUBJECT, body_template: str = DEFAULT_BODY,
@@ -116,6 +156,7 @@ def prepare_mail_run(
     ).fetchone()
     if run is None or run["estado"] not in ("deliveries_generated", "closed"):
         raise ValueError("Primero genera y valida todas las cartas del expediente")
+    _check_letter_balances(connection, id_case, run["id_letter_run"])
     rows = connection.execute(
         """SELECT g.id_propietario,g.pdf_path,g.pdf_pages,g.pdf_sha256,p.nombre_propietario,p.email
            FROM generated_letters g JOIN propietarios p USING(id_propietario)
@@ -293,6 +334,8 @@ def send_mail_run(connection: sqlite3.Connection, id_mail_run: int,
     run = connection.execute("SELECT * FROM mail_runs WHERE id_mail_run=?", (id_mail_run,)).fetchone()
     if run is None:
         raise ValueError("No existe el lote de correo")
+    version = connection.execute("PRAGMA data_version").fetchone()[0]
+    validate_mail_run(connection, id_mail_run)
     connection.execute("UPDATE mail_runs SET confirmed_by=?,confirmed_at=datetime('now') WHERE id_mail_run=?",
                        (confirmed_by.strip(), id_mail_run))
     connection.commit()
@@ -305,6 +348,16 @@ def send_mail_run(connection: sqlite3.Connection, id_mail_run: int,
     ).fetchall()
     sent = failed = 0
     for row in rows:
+        # Una corrección hecha desde otra ventana invalida también un envío en curso.
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            current_version = connection.execute("PRAGMA data_version").fetchone()[0]
+            if current_version != version:
+                validate_mail_run(connection, id_mail_run)
+                version = current_version
+        except Exception:
+            connection.rollback()
+            raise
         previous = connection.execute(
             "SELECT 1 FROM mail_deliveries WHERE fingerprint=? AND status='sent' LIMIT 1",
             (row["fingerprint"],),

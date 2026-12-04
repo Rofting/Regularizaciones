@@ -647,7 +647,7 @@ class AppGestionFincas(ctk.CTk):
     def _accion_enviar_correo(self):
         if not self._validar_expediente_activo():
             return
-        from mail_service import exclude_mail_delivery, send_mail_run
+        from mail_service import exclude_mail_delivery, send_mail_run, validate_mail_run
         from mail_transport import SmtpSettings, SmtpTransport
 
         with closing(sqlite3.connect(str(self.ruta_bd_expedientes))) as connection:
@@ -659,6 +659,11 @@ class AppGestionFincas(ctk.CTk):
                 messagebox.showwarning("Correo de cartas", "Prepara primero los borradores EML.", parent=self)
                 return
             mail_id, folder = row
+            try:
+                validate_mail_run(connection, mail_id)
+            except ValueError as error:
+                messagebox.showwarning("Correo de cartas", str(error), parent=self)
+                return
             candidates = connection.execute(
                 "SELECT id_propietario,recipient FROM mail_deliveries WHERE id_mail_run=? AND status='draft' ORDER BY id_propietario",
                 (mail_id,),
@@ -2226,6 +2231,27 @@ if __name__ == "__main__":
         source = Path(sys.argv[sys.argv.index("--self-test-email") + 1])
         if not read_email_sources(source).attachments:
             raise SystemExit("No se han podido leer los adjuntos del correo de prueba")
+    elif sys.argv[1:2] == ["--self-test-mail-draft"]:
+        import hashlib
+        import json
+        from mail_service import send_mail_run
+        from mail_transport import FakeMailTransport
+
+        database, mail_id, report = sys.argv[2:]
+        transport = FakeMailTransport()
+        reason = ""
+        with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(":memory:")) as isolated:
+                source.backup(isolated)
+                try:
+                    send_mail_run(isolated, int(mail_id), transport, confirmed_by="prueba portable")
+                except ValueError as error:
+                    reason = str(error)
+        sent = [{"to": str(message["To"]),
+                 "sha256": hashlib.sha256(next(message.iter_attachments()).get_payload(decode=True)).hexdigest()}
+                for message in transport.messages]
+        with Path(report).open("x", encoding="utf-8") as output:
+            json.dump({"blocked": bool(reason), "reason": reason, "sent": sent}, output, ensure_ascii=False)
     elif "--self-test" in sys.argv:
         APP_PATHS.prepare()
         from gestor_bd import conectar, crear_bd
