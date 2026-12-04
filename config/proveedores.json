@@ -354,7 +354,6 @@
         "INSTALACIONES\\s+ZARAGOZA\\s+S\\.L\\.",
         "MANTENIMIENTOS\\s+ZARAGOZA\\s+S\\.L\\.",
         "B99091316",
-        "MANTENIMIENTO DE SALAS DE CALDERAS",
         "presupuestos@mantenimientoszaragoza.com"
       ],
       "regex_codigo_comunidad": "C[oó�]digo\\s+interno\\s+de\\s+cliente:\\s*(?P<valor>\\d{3,6})",

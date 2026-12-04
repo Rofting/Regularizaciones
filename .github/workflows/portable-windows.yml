@@ -148,8 +148,16 @@ jobs:
           retention-days: 7
 
   comprobar_emisor:
-    name: Identidad del emisor desde la interfaz del portable
+    name: Emisor e histórico en Windows · ${{ matrix.caso }}
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - caso: tiersan
+            evidencia: comprobacion-emisor-Windows
+          - caso: calderas
+            evidencia: comprobacion-calderas-Windows
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
@@ -170,9 +178,10 @@ jobs:
         with:
           name: Regularizaciones-Windows-onedir
           path: ${{ runner.temp }}/portable-emisor
-      - name: Escanear tres facturas y abrir la revisión del proveedor
+      - name: Escanear facturas y comprobar el resultado desde el portable
         shell: pwsh
         env:
+          QA_CASO: ${{ matrix.caso }}
           QA_EXE: ${{ runner.temp }}/portable-emisor/Regularizaciones.exe
           QA_OUT: ${{ runner.temp }}/evidencias-emisor
           REGULARIZACIONES_HOME: ${{ runner.temp }}/perfil-emisor
@@ -193,9 +202,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: comprobacion-emisor-Windows
+          name: ${{ matrix.evidencia }}
           path: |
             ${{ runner.temp }}/evidencias-emisor/*.json
             ${{ runner.temp }}/evidencias-emisor/*.png
             ${{ runner.temp }}/evidencias-emisor/*.txt
+            ${{ runner.temp }}/evidencias-emisor/*.xlsx
           retention-days: 7

@@ -25,6 +25,18 @@ HEAD = ['FACTURA DE ELECTRICIDAD', 'Emisor: Endesa Energía SA Unipersonal',
         'Base imponible: 100,00 EUR', 'IVA: 21,00 EUR', 'TOTAL FACTURA: 121,00 EUR']
 
 
+def write_boiler_invoice(path, *, known_issuer):
+    if known_issuer:
+        header = ['Instalaciones Zaragoza S.L.', 'CIF B99091316', 'Factura Número # F260009',
+                  'Fecha: 25/05/2026']
+        amounts = ['Base imponible: 180,00 EUR', 'IVA: 37,80 EUR', 'TOTAL A PAGAR: 217,80 EUR']
+    else:
+        header = ['Taller de Prueba SL', 'CIF B00000018', 'Factura Número # A260301',
+                  'Fecha: 25/03/2026']
+        amounts = ['Base imponible: 262,00 EUR', 'IVA: 55,02 EUR', 'TOTAL A PAGAR: 317,02 EUR']
+    write_pdf(path, [header + ['MANTENIMIENTO DE SALAS DE CALDERAS'] + amounts])
+
+
 class ScanWorkflowTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -95,6 +107,25 @@ class ScanWorkflowTest(unittest.TestCase):
         result = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
         self.assertFalse(result['ok'])
         self.assertEqual('PROVEEDOR_DUDOSO', result['motivo'])
+
+    def test_boiler_maintenance_description_is_not_the_issuer(self):
+        from lector_pdf import procesar_archivo
+        write_boiler_invoice(self.path, known_issuer=False)
+        analysis = self.analyse()
+        self.assertIsNone(analysis.provider_key)
+        self.assertFalse(analysis.candidates.get('proveedor'))
+        self.assertIn('PROVIDER_UNKNOWN', [issue.code for issue in self.ingest(analysis)])
+        self.assertEqual(0, self.con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+        classic = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
+        self.assertEqual('PROVEEDOR_NO_IDENTIFICADO', classic.get('motivo'))
+
+        self.path = self.root / 'mayo.pdf'
+        write_boiler_invoice(self.path, known_issuer=True)
+        control = self.analyse()
+        self.assertEqual('MANTENIMIENTOS_ZARAGOZA', control.provider_key)
+        self.ingest(control)
+        rows = self.con.execute('SELECT num_factura, importe_total FROM facturas').fetchall()
+        self.assertEqual([('F260009', 217.80)], [tuple(row) for row in rows])
 
     def test_probable_issuer_requires_its_own_confirmation(self):
         write_pdf(self.path, [HEAD + ['Consumo facturado: 215 kWh']])

@@ -1,6 +1,7 @@
 """Ensayo del ejecutable por su interfaz en un escritorio Windows de GitHub."""
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import expedient_service
 import gestor_bd
 import office_settings
 from test_source_preview import write_pdf
+from test_scan_workflow import write_boiler_invoice
 
 
 def click_step(root, number, label):
@@ -103,7 +105,7 @@ def verify(database, case_id, filename, expected):
     return result
 
 
-def create_fixture():
+def create_fixture(boilers):
     paths = ApplicationPaths.resolve()
     temp = Path(os.environ["RUNNER_TEMP"]).resolve()
     assert paths.home == gui.HOME and temp in paths.home.parents and not paths.home.exists()
@@ -118,6 +120,17 @@ def create_fixture():
         con.commit()
     folder = gui.OUT / "facturas-sinteticas"
     folder.mkdir()
+    if boilers:
+        inputs = [(folder / "Marzo.pdf", None), (folder / "Mayo.pdf", "MANTENIMIENTOS_ZARAGOZA")]
+        for pdf, expected in inputs:
+            write_boiler_invoice(pdf, known_issuer=bool(expected))
+            with pdfplumber.open(pdf) as original:
+                printed = original.pages[0].extract_text()
+                assert "MANTENIMIENTO DE SALAS DE CALDERAS" in printed and "Emisor:" not in printed
+                assert ("Instalaciones Zaragoza" in printed) == bool(expected)
+                assert ("B99091316" if expected else "B00000018") in printed
+        return paths.database, case.id_case, inputs
+
     fixtures = [("Tiersan marzo.pdf", "Taller de Prueba SL", "B00000018", 3, None),
                 ("Abril.pdf", "Taller de Prueba SL", "B00000018", 4, None),
                 ("Control.pdf", "Emisor: Tiersan", "B00000026", 5, "TIERSAN")]
@@ -136,10 +149,53 @@ def create_fixture():
     return paths.database, case.id_case, inputs
 
 
+def check_historical_workbook(process, root, *, positive):
+    from openpyxl import load_workbook
+
+    book = gui.HOME / "Excels_Maestros" / "Historico" / "Comunidad_QA01.xlsx"
+    assert book.is_file() == positive, "El primer Excel debe crearse en el perfil limpio"
+    before = book.stat().st_mtime_ns if positive else None
+    gui.click(gui.find(root, "herramienta Coherencia", lambda rows: gui.phrase(rows, "Coherencia")), "Coherencia")
+    dialog = gui.wait(lambda: gui.window(process.pid, "Coherencia y facturas históricas"), "diálogo del histórico")
+    gui.win32gui.SetWindowPos(dialog, 0, 4, 6, 0, 0,
+                              gui.win32con.SWP_NOSIZE | gui.win32con.SWP_NOZORDER | gui.win32con.SWP_NOACTIVATE)
+    gui.click(gui.find(dialog, "regenerar el histórico",
+                       lambda rows: gui.phrase(rows, "Regenerar Excel") or gui.phrase(rows, "Regenerar")),
+              "Regenerar Excel histórico")
+    gui.wait(lambda: book.is_file() and book.stat().st_mtime_ns != before, "Excel histórico nuevo", 90)
+    snapshot = gui.OUT / ("historico-con-control.xlsx" if positive else "historico-factura-pendiente.xlsx")
+    shutil.copyfile(book, snapshot)
+    with closing(load_workbook(snapshot)) as wb:
+        sheet = wb["OTROS GASTOS"]
+        values = []
+        for tab in wb:
+            for row in tab.iter_rows():
+                for cell in row:
+                    if cell.value is not None or cell.comment:
+                        values.append(str(cell.value or "") + " " + (cell.comment.text if cell.comment else ""))
+        assert not any("A260301" in value or "Taller de Prueba" in value for value in values)
+        assert not any(value.strip() in {"317.02", "317,02"} for value in values)
+        result = dict(archivo=snapshot.name, factura_ajena_en_excel=False)
+        if positive:
+            header = next(cell for cell in sheet[5] if str(cell.value).strip() == "2026")
+            cell = sheet.cell(10, header.column)
+            assert cell.value == 217.80 and cell.comment, (cell.value, cell.coordinate)
+            comment = cell.comment.text
+            assert len(comment.splitlines()) == 1 and "Instalaciones Zaragoza" in comment and "F260009" in comment, comment
+            result.update(celda=f"{sheet.title}!{cell.coordinate}", importe=cell.value, comentario=comment)
+        else:
+            assert not any("instalaciones zaragoza" in value.casefold() for value in values)
+    print("EXCEL HISTÓRICO", json.dumps(result, ensure_ascii=False), flush=True)
+    gui.win32gui.PostMessage(dialog, gui.win32con.WM_CLOSE, 0, 0)
+    gui.wait(lambda: not gui.win32gui.IsWindow(dialog), "cierre del histórico")
+    return result
+
+
 def run():
     gui.OUT.mkdir(parents=True, exist_ok=True)
     gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
-    database, case_id, inputs = create_fixture()
+    boilers = os.environ.get("QA_CASO") == "calderas"
+    database, case_id, inputs = create_fixture(boilers)
     gui.screen_mode()
     process = subprocess.Popen([str(gui.EXE)], cwd=gui.EXE.parent)
     root = None
@@ -151,14 +207,25 @@ def run():
         for pdf, expected in inputs:
             scan(process, root, pdf)
             results.append(verify(database, case_id, pdf.name, expected))
-            if pdf.name == "Tiersan marzo.pdf":
+            if pdf.name in {"Tiersan marzo.pdf", "Marzo.pdf"}:
                 click_step(root, "2", "Validar")
                 detail = gui.wait(lambda: gui.window(process.pid, "Resolver incidencia"), "revisión del proveedor")
-                gui.find(detail, "revisión abierta", lambda rows: gui.phrase(rows, "Tiersan")
+                label = "Proveedor sin identificar" if boilers else "Tiersan"
+                gui.find(detail, "revisión abierta", lambda rows: gui.phrase(rows, label)
                          or gui.phrase(rows, "Revisa el dato pendiente"))
-                gui.capture(detail, "revision-tiersan")
+                gui.capture(detail, "revision-calderas" if boilers else "revision-tiersan")
                 gui.win32gui.PostMessage(detail, gui.win32con.WM_CLOSE, 0, 0)
                 gui.wait(lambda: not gui.win32gui.IsWindow(detail), "cierre sin confirmar al proveedor")
+            if boilers:
+                results[-1]["excel"] = check_historical_workbook(process, root, positive=expected is not None)
+        if boilers:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
+                rows = con.execute("SELECT num_factura, importe_total FROM facturas").fetchall()
+                assert rows == [("F260009", 217.80)], rows
+                pending = con.execute("""SELECT COUNT(*) FROM review_issues r JOIN source_documents d
+                    ON d.id_document=r.id_document WHERE d.original_name='Marzo.pdf'
+                    AND r.code='PROVIDER_UNKNOWN' AND r.status='open'""").fetchone()[0]
+                assert pending == 1
         (gui.OUT / "resultado.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         gui.ImageGrab.grab().save(gui.OUT / "fallo.png")
