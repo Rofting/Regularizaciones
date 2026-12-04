@@ -149,6 +149,31 @@ def create_fixture(boilers):
     return paths.database, case.id_case, inputs
 
 
+def historical_export_button(dialog):
+    """Los dos primeros botones verdes del panel son Regenerar y Actualizar, en ese orden."""
+    import customtkinter as ctk
+    import numpy as np
+    from PIL import ImageColor
+
+    ctk.set_default_color_theme("green")
+    theme = ctk.ThemeManager.theme["CTkButton"]
+    left, top, width, height = gui.bounds(dialog)
+    pixels = np.asarray(gui.ImageGrab.grab(bbox=(left, top, left + width // 2, top + height)).convert("RGB"))
+    mask = np.zeros(pixels.shape[:2], dtype=bool)
+    for color in (*theme["fg_color"], *theme["hover_color"]):
+        mask |= (pixels == ImageColor.getrgb(color)).all(axis=2)
+    bands = np.flatnonzero(np.diff(np.r_[False, mask.sum(axis=1) > 65, False])).reshape(-1, 2)
+    buttons = []
+    for start, end in bands:
+        if end - start >= 12:
+            y = (start + end) // 2
+            xs = np.flatnonzero(mask[y])
+            buttons.append((int(xs[0]), int(xs[-1]), int(y)))
+    if len(buttons) >= 2 and abs(buttons[0][0] - buttons[1][0]) < 8:
+        x1, x2, y = buttons[0]
+        return left + (x1 + x2) // 2, top + y
+
+
 def check_historical_workbook(process, root, *, positive):
     from openpyxl import load_workbook
 
@@ -159,8 +184,7 @@ def check_historical_workbook(process, root, *, positive):
     dialog = gui.wait(lambda: gui.window(process.pid, "Coherencia y facturas históricas"), "diálogo del histórico")
     gui.win32gui.SetWindowPos(dialog, 0, 4, 6, 0, 0,
                               gui.win32con.SWP_NOSIZE | gui.win32con.SWP_NOZORDER | gui.win32con.SWP_NOACTIVATE)
-    gui.click(gui.find(dialog, "regenerar el histórico",
-                       lambda rows: gui.phrase(rows, "Regenerar Excel") or gui.phrase(rows, "Regenerar")),
+    gui.click(gui.wait(lambda: historical_export_button(dialog), "botón de regenerar el histórico"),
               "Regenerar Excel histórico")
     gui.wait(lambda: book.is_file() and book.stat().st_mtime_ns != before, "Excel histórico nuevo", 90)
     snapshot = gui.OUT / ("historico-con-control.xlsx" if positive else "historico-factura-pendiente.xlsx")
