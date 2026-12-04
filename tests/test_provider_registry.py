@@ -188,6 +188,28 @@ class ProviderResolutionRobustnessTest(unittest.TestCase):
             resolve_provider(registry, "Energía XXI CIF B50123456", "f.pdf", "invoice")
         )
 
+    def test_filename_only_evidence_is_reviewed_even_for_a_known_tax_id(self):
+        registry = self.registry(ACME=self.profile(tax_ids=["B50000009"]))
+        match = resolve_provider(registry, "FACTURA Taller de Prueba SL", "B50000009.pdf", "invoice")
+        self.assertEqual(("ACME", "low", "provider:filename:v1"), (match.provider_key, match.confidence, match.rule_id))
+
+    def test_printed_issuer_wins_over_the_filename_and_multiline_customer(self):
+        registry = self.registry(TIERSAN=self.profile(aliases=["Tiersan"]),
+                                 OTRO=self.profile(aliases=["Taller de Prueba SL"]))
+        for filename in ("Tiersan marzo.pdf", "factura.pdf"):
+            match = resolve_provider(registry, "Taller de Prueba SL\nCIF B00000018\nCliente:\nTiersan\nFACTURA",
+                                     filename, "invoice")
+            self.assertEqual("OTRO", match.provider_key)
+        issuer = resolve_provider(registry, "Cliente:\nEmisor: Tiersan\nFACTURA", "factura.pdf", "invoice")
+        self.assertEqual("TIERSAN", issuer.provider_key)
+
+    def test_fuzzy_printed_name_cannot_be_promoted_by_a_matching_filename(self):
+        registry = self.registry(ACME=self.profile(aliases=["Ascensores Acme Levante"],
+                                                    required_signatures=[r"\bFACTURA\b"]))
+        match = resolve_provider(registry, "FACTURA ASCENS0RES ACME LEVANTF S.L.",
+                                 "Ascensores Acme Levante.pdf", "invoice")
+        self.assertEqual(("ACME", "medium", "provider:fuzzy:v1"), (match.provider_key, match.confidence, match.rule_id))
+
     def test_two_tax_ids_are_disambiguated_by_the_issuer_signature(self):
         registry = self.registry(
             ISSUER=self.profile(tax_ids=["B50123456"], aliases=["Comercial Norte"]),

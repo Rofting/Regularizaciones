@@ -47,6 +47,37 @@ class ScanWorkflowTest(unittest.TestCase):
         case_ingestion.finalize_case_source_intake(self.con,self.case.id_case)
         return document_review.list_open_issues(self.con,self.case.id_case)
 
+    def test_filename_cannot_assign_or_teach_a_supplier(self):
+        from lector_pdf import procesar_archivo
+        from source_analysis import load_learned_tax_ids
+
+        for month, filename in ((3, 'Tiersan marzo.pdf'), (4, 'Abril.pdf')):
+            with self.subTest(filename=filename):
+                self.path = self.root / filename
+                write_pdf(self.path, [['Taller de Prueba SL', 'CIF B00000018', 'FACTURA',
+                    f'Número de factura: QA202600{month}', f'Fecha de factura: 25/0{month}/2026',
+                    'Base imponible: 100,00 EUR', 'IVA: 21,00 EUR', 'TOTAL FACTURA: 121,00 EUR']])
+                analysis = self.analyse()
+                self.assertIsNone(analysis.provider_key)
+                if month == 3:
+                    self.assertEqual('provider_uncertain', analysis.disposition)
+                    self.assertEqual('Tiersan', analysis.candidates['proveedor'])
+                    classic = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
+                    self.assertEqual('PROVEEDOR_DUDOSO', classic.get('motivo'))
+                    manual = self.analyse(forced_provider='Taller de Prueba SL')
+                    self.assertEqual('Taller de Prueba SL', manual.candidates['proveedor'])
+                self.assertNotIn('B00000018', load_learned_tax_ids(self.con))
+                issues = self.ingest(analysis)
+                document = self.con.execute(
+                    "SELECT id_document,provider_key,eligibility_reason FROM source_documents WHERE original_name=?",
+                    (filename,),
+                ).fetchone()
+                self.assertEqual((None, 'provider_unknown'), tuple(document)[1:])
+                self.assertTrue(any(i.id_document == document[0] and i.code == 'PROVIDER_UNKNOWN' for i in issues))
+                self.assertEqual(0, self.con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+        with closing(gestor_bd.conectar(str(self.db))) as reopened:
+            self.assertNotIn('B00000018', load_learned_tax_ids(reopened))
+
     def test_probable_issuer_requires_its_own_confirmation(self):
         write_pdf(self.path, [HEAD + ['Consumo facturado: 215 kWh']])
         match = ProviderMatch('ENDESA_LUZ_GENERAL','medium','provider:fuzzy:v1',('endesa','91%'))

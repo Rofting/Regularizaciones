@@ -1,0 +1,160 @@
+"""Ensayo del ejecutable por su interfaz en un escritorio Windows de GitHub."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "soporte-gui" / "scripts"), str(ROOT / "tests"), str(ROOT / "core")]
+import ensayo_portable_incoherencias as gui
+import pdfplumber
+import win32clipboard
+from app_paths import ApplicationPaths
+import expedient_service
+import gestor_bd
+import office_settings
+from test_source_preview import write_pdf
+
+
+def click_step(root, number, label):
+    left = gui.bounds(root)[0]
+
+    def in_sidebar(rows):
+        for row in rows:
+            nav = [(text, x, y) for text, x, y in row if x < left + 210]
+            if any(word in {"paso", "siguiente", "reevaluar", "anadir"} for word, x, y in nav):
+                continue
+            for word, x, y in nav:
+                if word in {gui.norm(label), number + gui.norm(label)}:
+                    return x, y
+    gui.click(gui.find(root, label, in_sidebar), label)
+
+
+def scan(process, root, path):
+    click_step(root, "1", "Fuentes")
+    dialog = gui.wait(lambda: gui.window(process.pid, "Añadir fuentes"), "diálogo de fuentes")
+    gui.click(gui.find(dialog, "Añadir archivos", lambda rows: gui.phrase(rows, "Añadir archivos")), "Añadir archivos")
+    picker = gui.wait(lambda: gui.window(process.pid, "Seleccionar fuentes"), "selector de PDF")
+    time.sleep(.5)
+    gui.mouse.hotkey("alt", "n")
+    gui.mouse.hotkey("ctrl", "a")
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardText(str(path), gui.win32con.CF_UNICODETEXT)
+    finally:
+        win32clipboard.CloseClipboard()
+    gui.mouse.hotkey("ctrl", "v")
+    gui.mouse.press("enter")
+    result = gui.wait(lambda: gui.window(process.pid, "Fuentes analizadas"), "lectura de " + path.name, 150)
+    gui.win32gui.PostMessage(result, gui.win32con.WM_CLOSE, 0, 0)
+    gui.wait(lambda: not gui.win32gui.IsWindow(result), "cierre del resumen")
+
+
+def verify(database, case_id, filename, expected):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
+        con.row_factory = sqlite3.Row
+        doc = con.execute("""SELECT id_document,provider_key,eligibility_status,eligibility_reason
+                             FROM source_documents WHERE id_case=? AND original_name=?""",
+                          (case_id, filename)).fetchone()
+        assert doc is not None, filename
+        issues = [dict(row) for row in con.execute("""SELECT code,detected_value,message FROM review_issues
+                    WHERE id_document=? AND status='open' ORDER BY id_issue""", (doc["id_document"],))]
+        learned = [tuple(row) for row in con.execute(
+            "SELECT tax_id,provider_key FROM provider_learned_tax_ids ORDER BY tax_id")]
+        count = con.execute("SELECT COUNT(*) FROM facturas").fetchone()[0]
+    result = dict(archivo=filename, documento=dict(doc), incidencias=issues, cifs_aprendidos=learned, facturas=count)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    assert all(cif != "B00000018" for cif, _ in learned), result
+    assert doc["provider_key"] == expected, result
+    provider_issues = [issue for issue in issues if issue["code"] == "PROVIDER_UNKNOWN"]
+    if expected is None:
+        assert (doc["eligibility_status"], doc["eligibility_reason"]) == ("review_required", "provider_unknown"), result
+        assert len(provider_issues) == 1 and count == 0, result
+        suggestion = "Tiersan" if filename == "Tiersan marzo.pdf" else None
+        assert provider_issues[0]["detected_value"] == suggestion, result
+    else:
+        assert not provider_issues, result
+    return result
+
+
+def create_fixture():
+    paths = ApplicationPaths.resolve()
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+    assert paths.home == gui.HOME and temp in paths.home.parents and not paths.home.exists()
+    paths.prepare()
+    gestor_bd.crear_bd(str(paths.database))
+    with closing(gestor_bd.conectar(str(paths.database))) as con:
+        community = gestor_bd.obtener_o_crear_comunidad(con, "QA01", "Comunidad de prueba")
+        case = expedient_service.create_case(con, community, name="2026", start_date=date(2026, 1, 1),
+                                             end_date=date(2026, 12, 31))
+        expedient_service.link_case_to_period(con, case.id_case)
+        office_settings.save_office_settings(con, office_settings.OfficeSettings(name="Despacho de prueba"))
+        con.commit()
+    folder = gui.OUT / "facturas-sinteticas"
+    folder.mkdir()
+    fixtures = [("Tiersan marzo.pdf", "Taller de Prueba SL", "B00000018", 3, None),
+                ("Abril.pdf", "Taller de Prueba SL", "B00000018", 4, None),
+                ("Control.pdf", "Emisor: Tiersan", "B00000026", 5, "TIERSAN")]
+    inputs = []
+    for name, issuer, cif, month, expected in fixtures:
+        pdf = folder / name
+        write_pdf(pdf, [[issuer, "CIF " + cif, "FACTURA", f"Número de factura: QA202600{month}",
+                         f"Fecha de factura: 25/0{month}/2026",
+                         f"Periodo de facturación: del 01/0{month}/2026 al 25/0{month}/2026",
+                         "Servicio contratado", "Base imponible: 100,00 EUR",
+                         "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]])
+        with pdfplumber.open(pdf) as original:
+            printed = original.pages[0].extract_text()
+            assert issuer in printed and cif in printed and ("Tiersan" in printed) == bool(expected)
+        inputs.append((pdf, expected))
+    return paths.database, case.id_case, inputs
+
+
+def run():
+    gui.OUT.mkdir(parents=True, exist_ok=True)
+    gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+    database, case_id, inputs = create_fixture()
+    gui.screen_mode()
+    process = subprocess.Popen([str(gui.EXE)], cwd=gui.EXE.parent)
+    root = None
+    try:
+        root = gui.wait(lambda: gui.window(process.pid, "Regularizaci", prefix=True), "ventana del portable", 90)
+        gui.win32gui.ShowWindow(root, gui.win32con.SW_MAXIMIZE)
+        time.sleep(1)
+        results = []
+        for pdf, expected in inputs:
+            scan(process, root, pdf)
+            results.append(verify(database, case_id, pdf.name, expected))
+            if pdf.name == "Tiersan marzo.pdf":
+                click_step(root, "2", "Validar")
+                detail = gui.wait(lambda: gui.window(process.pid, "Resolver incidencia"), "revisión del proveedor")
+                gui.find(detail, "Tiersan en la revisión", lambda rows: gui.phrase(rows, "Tiersan"))
+                gui.capture(detail, "revision-tiersan")
+                gui.win32gui.PostMessage(detail, gui.win32con.WM_CLOSE, 0, 0)
+                gui.wait(lambda: not gui.win32gui.IsWindow(detail), "cierre sin confirmar al proveedor")
+        (gui.OUT / "resultado.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        gui.ImageGrab.grab().save(gui.OUT / "fallo.png")
+        last = gui.OUT / "ultima-lectura.txt"
+        if last.is_file():
+            print(last.read_text(encoding="utf-8"), flush=True)
+        print("Ventana activa:", gui.win32gui.GetWindowText(gui.win32gui.GetForegroundWindow()), flush=True)
+        raise
+    finally:
+        if root and gui.win32gui.IsWindow(root):
+            gui.win32gui.PostMessage(root, gui.win32con.WM_CLOSE, 0, 0)
+        try:
+            process.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    run()

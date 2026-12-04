@@ -330,7 +330,8 @@ def issuer_identity_text(text: str) -> tuple[str, bool]:
     # cannot supply its identity. Layout signatures still use the full text.
     third_party = (
         r"(?<!\w)(?:(?:empresa[ \t]+)?distribuidora?|cliente|beneficiario|"
-        r"destinatario|titular|banco)(?:[ \t]+(?:del?[ \t]+)?suministro)?[ \t]*:[^\n]*"
+        r"destinatario|titular|banco)(?:[ \t]+(?:del?[ \t]+)?suministro)?[ \t]*:[ \t]*"
+        r"(?:\r?\n(?![ \t]*(?:\r?$|[^:\r\n]{1,64}:)))?[^\r\n]*"
         r"(?:\n[ \t]*(?:CIF|NIF)[ \t]*[:.\-]?[^\n]*)?"
     )
     issuer_blocks = re.findall(
@@ -359,6 +360,25 @@ def issuer_identity_text(text: str) -> tuple[str, bool]:
 
 
 def resolve_provider(
+    registry: Mapping[str, ProviderProfile],
+    text: str,
+    filename: str,
+    document_kind: str,
+    learned_tax_ids: Mapping[str, str] | None = None,
+) -> ProviderMatch | None:
+    """En facturas, el nombre del archivo sólo puede proponer un emisor para revisión."""
+    if not filename or str(document_kind).lower() not in {"invoice", "credit_note"}:
+        return _match_provider(registry, text, filename, document_kind, learned_tax_ids)
+    printed = _match_provider(registry, text, "", document_kind, learned_tax_ids)
+    if printed is not None:
+        return printed
+    hint = _match_provider(registry, text, filename, document_kind, learned_tax_ids)
+    if hint is None:
+        return None
+    return ProviderMatch(hint.provider_key, "low", "provider:filename:v1", hint.evidence)
+
+
+def _match_provider(
     registry: Mapping[str, ProviderProfile],
     text: str,
     filename: str,
@@ -490,7 +510,7 @@ def resolve_provider(
 def provider_needs_confirmation(match, registry, text, kind, learned_tax_ids=None):
     if match is None or match.confidence == 'high':
         return False
-    if match.rule_id == 'provider:fuzzy:v1':
+    if match.rule_id in {'provider:fuzzy:v1', 'provider:filename:v1'}:
         return True
     identified = resolve_provider(registry, text, '', kind, learned_tax_ids=learned_tax_ids)
     return identified is None or identified.provider_key != match.provider_key

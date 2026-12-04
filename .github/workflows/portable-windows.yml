@@ -12,6 +12,7 @@ on:
       - "requirements*.txt"
       - "Regularizaciones.spec"
       - "scripts/build_windows.ps1"
+      - "scripts/probar_portable_emisor.py"
       - ".github/workflows/portable-windows.yml"
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - "requirements*.txt"
       - "Regularizaciones.spec"
       - "scripts/build_windows.ps1"
+      - "scripts/probar_portable_emisor.py"
       - ".github/workflows/portable-windows.yml"
   workflow_dispatch:
 
@@ -143,4 +145,57 @@ jobs:
             evidencias/verificado.json
             evidencias/Historico.xlsx
             evidencias/error.png
+          retention-days: 7
+
+  comprobar_emisor:
+    name: Identidad del emisor desde la interfaz del portable
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+      - name: Preparar controles de la interfaz de Windows
+        uses: actions/checkout@v5
+        with:
+          ref: 1e3ac8a9f9150779cf5d3e5f406ca6e7d6c35d32
+          path: soporte-gui
+          sparse-checkout: scripts/ensayo_portable_incoherencias.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/download-artifact@v6
+        with:
+          name: Regularizaciones-Windows-onedir
+          path: ${{ runner.temp }}/portable-emisor
+      - name: Escanear tres facturas y abrir la revisión del proveedor
+        shell: pwsh
+        env:
+          QA_EXE: ${{ runner.temp }}/portable-emisor/Regularizaciones.exe
+          QA_OUT: ${{ runner.temp }}/evidencias-emisor
+          REGULARIZACIONES_HOME: ${{ runner.temp }}/perfil-emisor
+          PYTHONUTF8: '1'
+        run: |
+          $py = Join-Path $env:pythonLocation 'python.exe'
+          & $py -m pip install -r requirements.txt pyautogui pywin32
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:TESSERACT_CMD = Join-Path $env:ProgramFiles 'Tesseract-OCR/tesseract.exe'
+          if (!(Test-Path $env:TESSERACT_CMD)) {
+            choco install tesseract --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $py scripts/probar_portable_emisor.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content (Join-Path $env:QA_OUT 'resultado.json') -Raw | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Conservar resultados del perfil ficticio
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: comprobacion-emisor-Windows
+          path: |
+            ${{ runner.temp }}/evidencias-emisor/*.json
+            ${{ runner.temp }}/evidencias-emisor/*.png
+            ${{ runner.temp }}/evidencias-emisor/*.txt
           retention-days: 7

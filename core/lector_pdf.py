@@ -1469,14 +1469,20 @@ def procesar_archivo(ruta_archivo: str, codigo_comunidad: str = None,
 
     # 2. Cargar proveedores e identificar proveedor
     proveedores = proveedores if proveedores is not None else cargar_proveedores(ruta_proveedores)
-    clave_prov, config_prov = identificar_proveedor(texto, nombre, proveedores)
+    invoice = kind in {'invoice', 'credit_note'}
+    clave_prov, config_prov = identificar_proveedor(texto, "" if invoice else nombre, proveedores)
 
-    if kind in {'invoice', 'credit_note'}:
-        from provider_registry import provider_needs_confirmation, provider_registry_from_payload, resolve_provider
+    if invoice:
+        from provider_registry import issuer_identity_text, provider_needs_confirmation, provider_registry_from_payload, resolve_provider
         registry = provider_registry_from_payload(proveedores)
         match = resolve_provider(registry, texto, nombre, kind)
-        if provider_needs_confirmation(match, registry, texto, kind):
-            return {'ok': False, 'motivo': 'PROVEEDOR_DUDOSO', 'detalle': registry[match.provider_key].display_name,
+        inconsistent = clave_prov and (
+            (match is not None and match.provider_key != clave_prov)
+            or (match is None and issuer_identity_text(texto)[1])
+        )
+        if inconsistent or provider_needs_confirmation(match, registry, texto, kind):
+            suggested = registry[match.provider_key].display_name if match else config_prov.get("nombre_display", clave_prov)
+            return {'ok': False, 'motivo': 'PROVEEDOR_DUDOSO', 'detalle': suggested,
                     'nombre_archivo': nombre, 'hash_md5': hash_md5}
 
     if not clave_prov:

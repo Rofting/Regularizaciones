@@ -806,9 +806,9 @@ def analyse_pdf_pipeline(
                                              load_learned_tax_ids(connection))
     if (match is None or uncertain) and forced_provider:
         confirmed = profile_for_name(provider_registry, forced_provider)
-        if confirmed is not None:
-            match = ProviderMatch(confirmed.key, "high", "provider:manual:v1", (forced_provider,))
-            uncertain = False
+        match = (ProviderMatch(confirmed.key, "high", "provider:manual:v1", (forced_provider,))
+                 if confirmed is not None else None)
+        uncertain = False
     if uncertain:
         suggested = provider_registry[match.provider_key].display_name
         message = f'El lector propone {suggested}, pero el emisor solo tiene una coincidencia aproximada o depende del nombre del archivo. Confirma el proveedor.'
