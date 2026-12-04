@@ -150,6 +150,48 @@ class MailServiceTest(unittest.TestCase):
             send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
         self.assertEqual([], transport.messages)
 
+    def test_return_to_first_address_creates_current_batch_and_preserves_audit(self):
+        f = self.fixture
+        runs = [self._prepare()]
+        for address in ("otra@example.org", "ana@example.org"):
+            f.connection.execute("UPDATE propietarios SET email=? WHERE id_propietario=?", (address, f.owner_one))
+            f.connection.commit()
+            runs.append(self._prepare())
+        ids = [r.id_mail_run for r in runs]
+        self.assertEqual(sorted(set(ids)), ids)
+        self.assertEqual(ids[-1], self._prepare().id_mail_run)
+        transport = FakeMailTransport()
+        for old_id in ids[:-1]:
+            with self.assertRaisesRegex(ValueError, "más reciente"):
+                send_mail_run(f.connection, old_id, transport, confirmed_by="prueba")
+        self.assertEqual([], transport.messages)
+        self.assertEqual((1, 0), send_mail_run(f.connection, ids[-1], transport, confirmed_by="prueba"))
+
+    def test_previously_missing_address_is_included_in_fresh_batch(self):
+        f = self.fixture
+        old = self._prepare()
+        f.connection.execute("UPDATE propietarios SET email=? WHERE id_propietario=?",
+                             ("bruno@example.org", f.owner_two))
+        f.connection.commit()
+        transport = FakeMailTransport()
+        with self.assertRaisesRegex(ValueError, "correo"):
+            send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
+        self.assertEqual([], transport.messages)
+        self.assertEqual(2, self._prepare().draft_count)
+
+    def test_withdrawn_reconciliation_or_changed_charge_blocks_existing_draft(self):
+        f = self.fixture
+        old = self._prepare()
+        transport = FakeMailTransport()
+        for sql in ("DELETE FROM reconciliations WHERE id_periodo=? AND concept_key='credit'",
+                    "UPDATE period_parameters SET numeric_value=1 WHERE id_periodo=? AND parameter_key='credit_actual'"):
+            with self.subTest(sql=sql):
+                f.connection.execute(sql, (f.period_id,))
+                with self.assertRaisesRegex(ValueError, "saldo"):
+                    send_mail_run(f.connection, old.id_mail_run, transport, confirmed_by="prueba")
+                self.assertEqual([], transport.messages)
+                f.connection.rollback()
+
     def test_smtp_errors_are_explained_without_server_details(self):
         import smtplib
         result = self._prepare()

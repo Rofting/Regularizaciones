@@ -99,21 +99,34 @@ def _safe_attachment(raw: object, run_directory: Path) -> Path:
 
 
 def _check_letter_balances(connection, case_id, letter_id):
+    from app_paths import ApplicationPaths
     from case_letter_service import mail_balance_hash
+    from excel_export_service import calculate_case_input_hash
+    from excel_profiles import load_profile
 
     letter = connection.execute(
-        """SELECT l.id_letter_run, l.id_periodo, l.input_sha256
+        """SELECT l.id_letter_run, l.id_periodo, l.input_sha256, e.input_sha256 AS excel_hash, t.profile_key
            FROM letter_generation_runs l JOIN regularization_cases c USING(id_case)
+           JOIN excel_export_runs e ON e.id_export_run=l.id_export_run
+           JOIN excel_template_profiles t ON t.id_template_profile=e.id_template_profile
            WHERE l.id_case=? AND l.id_periodo=c.id_periodo
              AND c.estado IN ('deliveries_generated','closed') AND l.status='completed'
              AND l.id_letter_run=(SELECT MAX(id_letter_run) FROM letter_generation_runs WHERE id_case=c.id_case)
              AND l.id_export_run=(SELECT e.id_export_run FROM excel_export_runs e
                  WHERE e.id_case=c.id_case ORDER BY e.created_at DESC,e.id_export_run DESC LIMIT 1)
-             AND EXISTS (SELECT 1 FROM excel_export_runs e WHERE e.id_export_run=l.id_export_run
-                         AND e.status='validated')""", (case_id,),
+             AND e.status='validated'
+             AND NOT EXISTS (SELECT 1 FROM review_issues i WHERE i.id_case=c.id_case AND i.status='open')""", (case_id,),
     ).fetchone()
     if letter is None or letter[0] != letter_id:
         raise ValueError("El lote de cartas ya no está vigente. Revisa las cartas y prepara nuevos borradores.")
+    root = ApplicationPaths.resolve().home
+    try:
+        profile = load_profile(letter["profile_key"], root)
+        excel_hash = calculate_case_input_hash(connection, id_case=case_id, project_root=root, profile=profile)
+    except (LookupError, OSError, ValueError) as error:
+        raise ValueError("No se pudo verificar el Excel de las cartas. Revisa el expediente.") from error
+    if excel_hash != letter["excel_hash"]:
+        raise ValueError("Han cambiado las entradas del saldo. Regenera el Excel, las cartas y los borradores.")
     expected = mail_balance_hash(connection, letter[1], letter[2])
     snapshots = connection.execute(
         "SELECT input_sha256 FROM generated_letters WHERE id_letter_run=?", (letter_id,),
@@ -123,18 +136,23 @@ def _check_letter_balances(connection, case_id, letter_id):
 
 
 def validate_mail_run(connection, mail_id):
+    connection.row_factory = sqlite3.Row
     run = connection.execute(
         "SELECT id_case,id_letter_run FROM mail_runs WHERE id_mail_run=?", (mail_id,),
     ).fetchone()
     if run is None:
         raise ValueError("No existe el lote de correo")
+    latest = connection.execute("SELECT MAX(id_mail_run) FROM mail_runs WHERE id_case=?", (run[0],)).fetchone()[0]
+    if latest != mail_id:
+        raise ValueError("Hay un lote de correo más reciente. Revisa los nuevos borradores.")
     _check_letter_balances(connection, run[0], run[1])
     recipients = connection.execute(
         """SELECT d.recipient,p.email FROM mail_deliveries d
            LEFT JOIN propietarios p ON p.id_propietario=d.id_propietario AND p.activo=1
-           WHERE d.id_mail_run=? AND d.status IN ('draft','failed')""", (mail_id,),
+           WHERE d.id_mail_run=? AND (d.status IN ('draft','failed','duplicate')
+                 OR (d.status='skipped' AND d.recipient IS NULL))""", (mail_id,),
     )
-    if any(not saved or _email(current) != saved for saved, current in recipients):
+    if any(_email(current) != saved for saved, current in recipients):
         raise ValueError("Ha cambiado el correo de un destinatario. Prepara nuevos borradores antes de enviar.")
 
 
@@ -199,10 +217,16 @@ def prepare_mail_run(
         for row, _pdf, recipient, _subject, _body, attachment_sha, fingerprint, status, _error
         in entries
     ]).encode("utf-8")).hexdigest()
-    existing = connection.execute(
-        "SELECT id_mail_run,output_path FROM mail_runs WHERE id_letter_run=? AND input_sha256=?",
-        (run["id_letter_run"], input_sha),
-    ).fetchone()
+    latest = connection.execute("SELECT MAX(id_mail_run) FROM mail_runs WHERE id_case=?", (id_case,)).fetchone()[0]
+    while True:
+        existing = connection.execute(
+            "SELECT id_mail_run,output_path FROM mail_runs WHERE id_letter_run=? AND input_sha256=?",
+            (run["id_letter_run"], input_sha),
+        ).fetchone()
+        if existing is None or existing["id_mail_run"] == latest:
+            break
+        # Volver a una dirección anterior abre una revisión nueva y conserva la auditoría.
+        input_sha = hashlib.sha256(f"{input_sha}:{existing['id_mail_run']}".encode("ascii")).hexdigest()
     if existing:
         counts = connection.execute(
             "SELECT status,COUNT(*) FROM mail_deliveries WHERE id_mail_run=? GROUP BY status",
@@ -399,6 +423,7 @@ def send_mail_run(connection: sqlite3.Connection, id_mail_run: int,
                                (detail[:300], row["id_mail_delivery"]),
             )
             failed += 1
+        connection.execute("UPDATE mail_runs SET status='partial' WHERE id_mail_run=?", (id_mail_run,))
         connection.commit()
     pending = connection.execute(
         # Sin correo, duplicados y exclusiones son decisiones registradas, no envíos pendientes.

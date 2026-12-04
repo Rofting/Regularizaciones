@@ -433,7 +433,12 @@ def mail_balance_hash(connection: sqlite3.Connection, period_id: int, letter_has
            WHERE r.id_periodo=? AND p.activo=1
            ORDER BY r.id_propietario, r.concept_key""", (period_id,),
     )
-    payload = json.dumps([letter_hash, [tuple(row) for row in rows]], ensure_ascii=False)
+    balances = [tuple(row) for row in rows]
+    reconciliations = connection.execute(
+        """SELECT concept_key,status,difference_cents FROM reconciliations
+           WHERE id_periodo=? ORDER BY concept_key""", (period_id,),
+    )
+    payload = json.dumps([letter_hash, balances, [tuple(row) for row in reconciliations]], ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
