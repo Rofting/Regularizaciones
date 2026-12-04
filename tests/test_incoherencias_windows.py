@@ -54,7 +54,11 @@ def comprobar_ventana():
         prueba.assertIn(destino, [widget, *hijos(widget)], "La fila elegida debe recibir el clic")
         punto = {"x": x - destino.winfo_rootx(), "y": y - destino.winfo_rooty()}
         destino.event_generate("<ButtonPress-1>", **punto)
-        destino.event_generate("<ButtonRelease-1>", **punto)
+        # Aceptar destruye su propio botón al pulsarlo. Tk entrega la suelta al widget actual.
+        receptor = ventana.winfo_containing(x, y)
+        if receptor is not None:
+            receptor.event_generate("<ButtonRelease-1>", x=x - receptor.winfo_rootx(),
+                                    y=y - receptor.winfo_rooty())
         ventana.update()
 
     def comprobar_rotulo(button, estado):
