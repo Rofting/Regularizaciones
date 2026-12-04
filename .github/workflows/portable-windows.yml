@@ -87,8 +87,9 @@ jobs:
             choco install libreoffice-still --yes --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'No se pudo instalar LibreOffice' }
           }
-          $env:PATH = (Split-Path $writer) + ';' + $env:PATH
-          python scripts/probar_portable_borradores.py dist/Regularizaciones/Regularizaciones.exe
+          $env:PATH += ';' + (Split-Path $writer)
+          $testPython = Join-Path $env:pythonLocation 'python.exe'
+          & $testPython scripts/probar_portable_borradores.py dist/Regularizaciones/Regularizaciones.exe
           if ($LASTEXITCODE -ne 0) { throw 'Falló la prueba de borradores del portable' }
       - name: Publicar distribución sin datos del despacho
         uses: actions/upload-artifact@v6
