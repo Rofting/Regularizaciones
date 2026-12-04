@@ -386,6 +386,37 @@ def issuer_identity_text(text: str) -> tuple[str, bool]:
     return identity, bool(issuer_blocks)
 
 
+def _verified_header_matches(profile: ProviderProfile, identity: str, explicit: bool) -> bool:
+    """Contrasta la razón social y el CIF de cabecera de una entidad verificada."""
+    lines = [line.strip() for line in identity.splitlines() if line.strip()]
+    if lines and not explicit and re.fullmatch(
+        r"(?:FACTURA(?: RECTIFICATIVA)?|ABONO)(?:\s+(?:(?:N[º°.]|NÚMERO)\s*)?[A-Z]*[-/]?\d[\w/-]*)?",
+        lines[0], re.IGNORECASE,
+    ):
+        lines = lines[1:]
+    if not lines:
+        return False
+
+    first = lines[0]
+    name = re.split(r"\b(?:CIF|NIF|VAT|FACTURA|ABONO)\b", first, maxsplit=1, flags=re.IGNORECASE)[0]
+    name = _issuer_name_without_tax(name)
+    registered_names = {_compact(alias) for alias in (profile.display_name, *profile.aliases)}
+    named = name in registered_names
+    if not named and (name or not explicit):
+        return False
+
+    header = first
+    if len(lines) > 1 and (re.match(r"^(?:CIF|NIF|VAT)\b", lines[1], re.IGNORECASE)
+                           or _TAX_ID_PATTERN.fullmatch(normalize_tax_id(lines[1]))):
+        header += "\n" + lines[1]
+    ids = find_tax_ids(header)
+    if ids:
+        return all(tax_id in profile.tax_ids for tax_id in ids)
+    if not named or re.search(r"\b(?:CIF|NIF|VAT)\b", header, re.IGNORECASE):
+        return False
+    return explicit or all(tax_id in profile.tax_ids for tax_id in find_tax_ids(identity))
+
+
 def resolve_provider(
     registry: Mapping[str, ProviderProfile],
     text: str,
@@ -430,6 +461,12 @@ def _match_provider(
     identity, explicit_issuer = issuer_identity_text(text)
     if explicit_issuer and not identity:
         return None
+    compatible = [
+        profile for profile in registry.values()
+        if kind in profile.document_types
+        and (not profile.legacy.get("verify_issuer_header")
+             or _verified_header_matches(profile, identity, explicit_issuer))
+    ]
     if not explicit_issuer:
         identity = f"{filename or ''}\n{identity}"
     identity_normalized = _normalize_words(identity)
@@ -437,10 +474,6 @@ def _match_provider(
 
     def identity_matches(pattern: str) -> bool:
         return _signature_matches(pattern, identity, identity_normalized, identity_compact)
-
-    compatible = [
-        profile for profile in registry.values() if kind in profile.document_types
-    ]
 
     learned_by_profile: dict[str, list[str]] = {}
     for tax_id, key in (learned_tax_ids or {}).items():

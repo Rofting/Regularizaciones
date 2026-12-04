@@ -540,7 +540,8 @@
     },
     "SCHINDLER": {
       "display_name": "Schindler",
-      "tax_ids": [],
+      "verify_issuer_header": true,
+      "tax_ids": ["A50001726"],
       "aliases": [
         "SCHINDLER",
         "SCHINDLER SA"

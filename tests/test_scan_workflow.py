@@ -37,6 +37,14 @@ def write_boiler_invoice(path, *, known_issuer):
     write_pdf(path, [header + ['MANTENIMIENTO DE SALAS DE CALDERAS'] + amounts])
 
 
+def write_lift_invoice(path, issuer, tax_id, month, description):
+    write_pdf(path, [[issuer, f'CIF {tax_id}', 'FACTURA', f'Número de factura: AS202600{month}',
+                      f'Fecha de factura: 25/0{month}/2026',
+                      f'Periodo de facturación: del 01/0{month}/2026 al 25/0{month}/2026',
+                      description, 'Base imponible: 100,00 EUR', 'IVA: 21,00 EUR',
+                      'TOTAL FACTURA: 121,00 EUR']])
+
+
 class ScanWorkflowTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -107,6 +115,28 @@ class ScanWorkflowTest(unittest.TestCase):
         result = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
         self.assertFalse(result['ok'])
         self.assertEqual('PROVEEDOR_DUDOSO', result['motivo'])
+
+    def test_lift_brand_does_not_teach_workshop_tax_id_after_committed_reanalysis(self):
+        from lector_pdf import procesar_archivo
+        from source_analysis import load_learned_tax_ids
+
+        write_lift_invoice(self.path, 'Taller de Prueba SL', 'B00000018', 3, 'repuesto para ascensor Schindler')
+        analysis = self.analyse()
+        self.assertIsNone(analysis.provider_key)
+        self.assertIn('PROVIDER_UNKNOWN', [issue.code for issue in self.ingest(analysis)])
+        classic = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
+        self.assertFalse(classic['ok'])
+        case_ingestion.reanalyze_case_documents(self.con, self.case.id_case, archive_root=self.root / 'archivo')
+        self.con.commit()
+        with closing(gestor_bd.conectar(str(self.db))) as reopened:
+            self.assertNotIn('B00000018', load_learned_tax_ids(reopened))
+            self.assertEqual(0, reopened.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+            self.assertIn('PROVIDER_UNKNOWN', [i.code for i in document_review.list_open_issues(reopened, self.case.id_case)])
+
+        # La decisión manual sobre una factura tampoco incorpora un nuevo CIF a la entidad verificada.
+        self.analyse(forced_provider='SCHINDLER')
+        self.con.commit()
+        self.assertNotIn('B00000018', load_learned_tax_ids(self.con))
 
     def test_boiler_maintenance_description_is_not_the_issuer(self):
         from lector_pdf import procesar_archivo

@@ -67,6 +67,28 @@ class ProviderRegistryTest(unittest.TestCase):
                     )
                 )
 
+    def test_schindler_requires_the_registered_issuer_not_a_product_brand(self):
+        registry = load_provider_registry(PROJECT_ROOT / "config" / "proveedores.json")
+        for heading, item in (
+            ("Taller de Prueba SL\nCIF B00000018", "repuesto para ascensor Schindler"),
+            ("Taller de Prueba SL", "repuesto para ascensor\nSchindler S.A.\nCIF A50001726"),
+            ("Taller de Prueba SL", "Cliente: Schindler S.A.\nCIF A50001726"),
+            ("Schindler Repuestos SL", "Marca: Schindler"),
+            ("Schindler S.A.\nCIF B00000018", "Servicio de ascensores"),
+            ("Taller de Prueba SL\nCIF B00000018", "Servicio de ascensores"),
+        ):
+            with self.subTest(heading=heading, item=item):
+                text = f"{heading}\nFACTURA F-1\n{item}\nBase imponible 100,00 IVA 21,00"
+                match = resolve_provider(registry, text, "Schindler marzo.pdf", "invoice",
+                                         learned_tax_ids={"B00000018": "SCHINDLER"})
+                self.assertIsNone(match)
+
+        for heading in ("Schindler S.A.\nCIF A50001726", "Emisor: Schindler SA",
+                        "FACTURA\nSchindler, S.A.", "CIF del emisor: A50001726"):
+            with self.subTest(heading=heading):
+                text = f"{heading}\nFACTURA F-1\nrepuesto para ascensor Schindler\nIVA 21%"
+                self.assertEqual("SCHINDLER", resolve_provider(registry, text, "", "invoice").provider_key)
+
     def test_tax_id_beats_customer_and_bank_names(self):
         registry = provider_registry_from_payload({"proveedores": {
             "EMISOR": {

@@ -20,7 +20,7 @@ import expedient_service
 import gestor_bd
 import office_settings
 from test_source_preview import write_pdf
-from test_scan_workflow import write_boiler_invoice
+from test_scan_workflow import write_boiler_invoice, write_lift_invoice
 
 
 def click_step(root, number, label):
@@ -105,7 +105,7 @@ def verify(database, case_id, filename, expected):
     return result
 
 
-def create_fixture(boilers):
+def create_fixture(scenario):
     paths = ApplicationPaths.resolve()
     temp = Path(os.environ["RUNNER_TEMP"]).resolve()
     assert paths.home == gui.HOME and temp in paths.home.parents and not paths.home.exists()
@@ -120,7 +120,24 @@ def create_fixture(boilers):
         con.commit()
     folder = gui.OUT / "facturas-sinteticas"
     folder.mkdir()
-    if boilers:
+    if scenario == "schindler":
+        samples = [
+            ("Repuesto.pdf", "Taller de Prueba SL", "B00000018", 3, "repuesto para ascensor Schindler", None),
+            ("Revision.pdf", "Taller de Prueba SL", "B00000018", 4, "ajuste de puertas", None),
+            ("Control.pdf", "Schindler, S.A.", "A50001726", 5, "repuesto para ascensor Schindler", "SCHINDLER"),
+        ]
+        inputs = []
+        for name, issuer, tax_id, month, description, expected in samples:
+            pdf = folder / name
+            write_lift_invoice(pdf, issuer, tax_id, month, description)
+            with pdfplumber.open(pdf) as original:
+                printed = original.pages[0].extract_text()
+                assert issuer in printed and tax_id in printed and description in printed
+                assert "Emisor:" not in printed
+            inputs.append((pdf, expected))
+        return paths.database, case.id_case, inputs
+
+    if scenario == "calderas":
         inputs = [(folder / "Marzo.pdf", None), (folder / "Mayo.pdf", "MANTENIMIENTOS_ZARAGOZA")]
         for pdf, expected in inputs:
             write_boiler_invoice(pdf, known_issuer=bool(expected))
@@ -147,6 +164,40 @@ def create_fixture(boilers):
             assert issuer in printed and cif in printed and ("Tiersan" in printed) == bool(expected)
         inputs.append((pdf, expected))
     return paths.database, case.id_case, inputs
+
+
+def reanalyse_workshop(process, root, database, case_id, filename, original):
+    right = gui.bounds(root)[0] + 210
+
+    def action(rows):
+        sidebar = [[word for word in row if word[1] < right] for row in rows]
+        button = gui.phrase(sidebar, "Reevaluar fuentes")
+        if button:
+            return button
+        # En Herramientas, este botón está entre Coherencia e Historial.
+        above = gui.phrase(sidebar, "Coherencia")
+        below = gui.phrase(sidebar, "Historial")
+        if above and below and below[1] > above[1]:
+            return (above[0] + below[0]) / 2, (above[1] + below[1]) / 2
+
+    folder = database.parent / "backups"
+    before = set(folder.glob("*.db.json"))
+    gui.click(gui.find(root, "herramienta Reevaluar fuentes", action), "Reevaluar fuentes")
+    done = gui.wait(lambda: gui.window(process.pid, "Fuentes reevaluadas"), "reanálisis terminado", 120)
+    messages = []
+    gui.win32gui.EnumChildWindows(done, lambda hwnd, _: messages.append(gui.win32gui.GetWindowText(hwnd)) or True, None)
+    if not any("1 factura detectada" in message for message in messages):
+        gui.find(done, "factura detectada", lambda rows: gui.phrase(rows, "factura detectada"))
+    gui.capture(done, "reanalisis-factura-taller")
+    gui.win32gui.PostMessage(done, gui.win32con.WM_CLOSE, 0, 0)
+    gui.wait(lambda: not gui.win32gui.IsWindow(done), "cierre del resultado del reanálisis")
+    manifests = [json.loads(p.read_text(encoding="utf-8")) for p in set(folder.glob("*.db.json")) - before]
+    assert any(m["reason"] == "before_reanalysis" for m in manifests), manifests
+    after = verify(database, case_id, filename, None)
+    assert after["documento"]["id_document"] == original["documento"]["id_document"]
+    after["resumen_portable"] = "1 factura detectada"
+    print("TRAS REANALIZAR", json.dumps(after, ensure_ascii=False), flush=True)
+    return after
 
 
 def historical_export_button(rows):
@@ -213,8 +264,9 @@ def check_historical_workbook(process, root, *, positive):
 def run():
     gui.OUT.mkdir(parents=True, exist_ok=True)
     gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
-    boilers = os.environ.get("QA_CASO") == "calderas"
-    database, case_id, inputs = create_fixture(boilers)
+    scenario = os.environ.get("QA_CASO", "tiersan")
+    boilers = scenario == "calderas"
+    database, case_id, inputs = create_fixture(scenario)
     gui.screen_mode()
     process = subprocess.Popen([str(gui.EXE)], cwd=gui.EXE.parent)
     root = None
@@ -226,17 +278,21 @@ def run():
         for pdf, expected in inputs:
             scan(process, root, pdf)
             results.append(verify(database, case_id, pdf.name, expected))
-            if pdf.name in {"Tiersan marzo.pdf", "Marzo.pdf"}:
+            if pdf.name in {"Tiersan marzo.pdf", "Marzo.pdf", "Repuesto.pdf"}:
                 click_step(root, "2", "Validar")
                 detail = gui.wait(lambda: gui.window(process.pid, "Resolver incidencia"), "revisión del proveedor")
-                label = "Proveedor sin identificar" if boilers else "Tiersan"
+                label = "Tiersan" if scenario == "tiersan" else "Proveedor sin identificar"
                 gui.find(detail, "revisión abierta", lambda rows: gui.phrase(rows, label)
                          or gui.phrase(rows, "Revisa el dato pendiente"))
-                gui.capture(detail, "revision-calderas" if boilers else "revision-tiersan")
+                gui.capture(detail, "revision-" + scenario)
                 gui.win32gui.PostMessage(detail, gui.win32con.WM_CLOSE, 0, 0)
                 gui.wait(lambda: not gui.win32gui.IsWindow(detail), "cierre sin confirmar al proveedor")
+            if scenario == "schindler" and pdf.name == "Repuesto.pdf":
+                results[-1]["tras_reanalizar"] = reanalyse_workshop(process, root, database, case_id, pdf.name, results[-1])
             if boilers:
                 results[-1]["excel"] = check_historical_workbook(process, root, positive=expected is not None)
+        if scenario == "schindler":
+            assert results[-1]["documento"]["eligibility_status"] == "eligible" and results[-1]["facturas"] == 1
         if boilers:
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
                 rows = con.execute("SELECT num_factura, importe_total FROM facturas").fetchall()

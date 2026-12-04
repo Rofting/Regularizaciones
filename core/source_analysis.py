@@ -454,7 +454,9 @@ def learn_issuer_tax_id(
     proveedor. Sólo se aprende si queda exactamente un candidato: una factura
     que menciona también a la distribuidora no debe enseñar un CIF ajeno.
     """
-    if connection is None:
+    profile = registry.get(provider_key)
+    if connection is None or (profile and profile.legacy.get("verify_issuer_header")):
+        # Esta entidad tiene CIF oficiales en el catálogo, incluso al confirmar una factura a mano.
         return None
     communities = _community_tax_ids(connection)
     learned = load_learned_tax_ids(connection)

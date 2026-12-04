@@ -158,6 +158,8 @@ jobs:
             evidencia: comprobacion-emisor-Windows
           - caso: calderas
             evidencia: comprobacion-calderas-Windows
+          - caso: schindler
+            evidencia: comprobacion-schindler-Windows
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
