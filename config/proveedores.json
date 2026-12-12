@@ -358,6 +358,11 @@
         "presupuestos@mantenimientoszaragoza.com"
       ],
       "regex_codigo_comunidad": "C[oó�]digo\\s+interno\\s+de\\s+cliente:\\s*(?P<valor>\\d{3,6})",
+      "regex_preferidos": {
+       "importe_total": [
+        "[A-Z]\\d{5,}\\s*-\\s*(?P<valor>[\\d.,]+)\\s*(?:EUR|€|�)\\s*Vencimiento"
+       ]
+      },
       "regex": {
         "num_factura": "(?:Factura\\s+N[úu]mero\\s*#?\\s*|FACTURA\\s+N[^:\\n]{0,3}:\\s*)(?P<valor>[A-Z]?\\d[\\w/-]*)",
         "fecha_factura": "Fecha(?:\\s+de\\s+emisi.n)?[:\\s]+(?P<valor>(?:\\d{1,2}[./-]\\d{1,2}[./-]\\d{2,4})|(?:\\d{1,2}\\s+de\\s+\\w+\\s+de\\s+\\d{4}))",

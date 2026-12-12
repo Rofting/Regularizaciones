@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
@@ -17,9 +19,6 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from excel_profiles import ExcelProfile, prepare_invoice_template
 from fixed_costs import matching_fixed_cost_cells
 
-
-# Columnas de años tras el importe de la tabla de reparaciones (G:L en el modelo).
-AMORTIZATION_SPAN = 6
 
 SUPPLY_IDENTITY_CELLS = {
     "GAS": ("C4", "C5"),
@@ -62,6 +61,23 @@ def _input_columns(table) -> Mapping[str, str]:
     return table.get("input_columns", table.get("columns", {}))
 
 
+REPAIR_YEAR_COLUMNS = 6
+
+
+def other_expense_year_columns(table) -> list[str]:
+    """Columnas «AÑO 1…AÑO 4» a la derecha del importe en «OTROS GASTOS».
+
+    El análisis no lee el importe de la reparación sino la parte que toca a
+    cada año, así que el exportador también rellena estas columnas.
+    """
+    from openpyxl.utils import column_index_from_string, get_column_letter
+    amount = _input_columns(table).get("amount")
+    if not amount:
+        return []
+    first = column_index_from_string(str(amount)) + 1
+    return [get_column_letter(first + offset) for offset in range(REPAIR_YEAR_COLUMNS)]
+
+
 def _mutable_addresses(profile: ExcelProfile) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     layout = profile.workbook_layout
@@ -82,13 +98,11 @@ def _mutable_addresses(profile: ExcelProfile) -> dict[str, set[str]]:
         for row in range(int(table["start_row"]), int(table["end_row"]) + 1):
             for column in (*_input_columns(table).values(), *table.get("derived_columns", {}).values()):
                 result.setdefault(sheet_name, set()).add(f"{column}{row}")
-            # Tabla de reparaciones: el exportador escribe la amortización en
-            # los años que siguen al importe (ver _write_other_expenses).
-            amount = table.get("columns", {}).get("amount")
-            if amount:
-                first = column_index_from_string(amount) + 1
-                for column in range(first, first + AMORTIZATION_SPAN):
-                    result.setdefault(sheet_name, set()).add(f"{get_column_letter(column)}{row}")
+    other = layout.get("tables", {}).get("OTROS_GASTOS")
+    if other:
+        for row in range(int(other["start_row"]), int(other["end_row"]) + 1):
+            for column in other_expense_year_columns(other):
+                result.setdefault(other["sheet"], set()).add(f"{column}{row}")
     # Dirección y CUPS de las hojas de suministro: identidad de la comunidad
     # que el exportador rellena en cualquier perfil (ver _write_supply_identity).
     for sheet_name, addresses in SUPPLY_IDENTITY_CELLS.items():
@@ -276,6 +290,20 @@ def _dimensions_preserved(esperadas, obtenidas) -> bool:
 
 
 
+_GUARDED_RATIO = re.compile(
+    r'^=IF\(\s*([A-Z]{1,3}\d+)\s*=\s*0\s*,\s*""\s*,\s*([A-Z]{1,3}\d+)\s*/\s*\1\s*\)$'
+)
+
+
+def _unguarded_ratio(value):
+    """El exportador protege los precios medios con IF(divisor=0;"";…): mismo diseño."""
+    if isinstance(value, str):
+        match = _GUARDED_RATIO.match(value.replace("$", ""))
+        if match:
+            return f"={match[2]}/{match[1]}"
+    return value
+
+
 def workbook_fingerprint(path: Path, profile: ExcelProfile, *, template: bool = False) -> WorkbookFingerprint:
     """Huella del diseño del libro, comparable entre Excel y LibreOffice.
 
@@ -329,7 +357,8 @@ def workbook_fingerprint(path: Path, profile: ExcelProfile, *, template: bool = 
                 # llevaba formato desaparece al recalcular y no es una pérdida.
                 if cell.value is not None:
                     immutable_cells.append((
-                        sheet.title, cell.coordinate, cell.value, cell.data_type,
+                        sheet.title, cell.coordinate, _unguarded_ratio(cell.value),
+                        cell.data_type,
                     ))
                     immutable_styles.append((
                         sheet.title, cell.coordinate, cell.style_id == 0,

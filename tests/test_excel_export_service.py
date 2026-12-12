@@ -389,8 +389,10 @@ class ExcelExportServiceTest(unittest.TestCase):
         self.assertIsInstance(workbook["LECTURAS ACS M3"]["B8"].value, date)
         self.assertIsNone(workbook["LECTURAS ACS M3"]["A8"].value)
         self.assertEqual("=D8-F8", workbook["LECTURAS ACS M3"]["G8"].value)
-        self.assertEqual(182, workbook["LECTURAS ACS M3"]["H8"].value)
-        self.assertEqual(78, workbook["LECTURAS ACS M3"]["I9"].value)
+        # La hoja de lecturas es la de lo COBRADO (ANALISIS!H66/J66 la suman):
+        # sin cuotas anotadas recibe los importes cobrados, no el coste real.
+        self.assertEqual(168, workbook["LECTURAS ACS M3"]["H8"].value)
+        self.assertEqual(112, workbook["LECTURAS ACS M3"]["I9"].value)
         self.assertEqual("=SUM(H8:I8)", workbook["LECTURAS ACS M3"]["J8"].value)
         self.assertEqual("=H8/G8", workbook["LECTURAS ACS M3"]["L8"].value)
         self.assertEqual("=I9/'DATOS'!$D$4", workbook["LECTURAS ACS M3"]["M9"].value)
@@ -774,11 +776,11 @@ class ExcelExportServiceTest(unittest.TestCase):
         workbook.close()
 
     def test_taxes_are_shared_between_fixed_and_variable_terms(self):
-        from excel_export_service import taxed_breakdown
+        from excel_export_service import invoice_components_with_taxes
 
-        self.assertEqual((19.82, 194.22), taxed_breakdown(15.42, 151.14, 214.04))
-        self.assertEqual((-180.65, -1086.07), taxed_breakdown(-180.65, -1086.07, -1266.72))
-        self.assertEqual((0.0, 0.0), taxed_breakdown(None, None, 99.0))
+        self.assertEqual((19.82, 194.22), invoice_components_with_taxes(15.42, 151.14, 214.04))
+        self.assertEqual((-180.65, -1086.07), invoice_components_with_taxes(-180.65, -1086.07, -1266.72))
+        self.assertEqual((0.0, 0.0), invoice_components_with_taxes(None, None, 99.0))
         self.connection.execute(
             """UPDATE facturas SET termino_fijo=15.42,termino_variable=151.14,importe_total=214.04
                WHERE tipo_suministro='ELECTRICIDAD'"""
@@ -893,9 +895,10 @@ class ExcelExportServiceTest(unittest.TestCase):
             self.assertAlmostEqual(150.0, sheet["B9"].value * 12)
             self.assertEqual(30.0, sheet["F13"].value)
             self.assertIn("F260009", sheet["E13"].value)
-            # El ejercicio cierra en 2026: se amortiza de 2026 (H) a 2030 (L).
+            # «Debe» lleva el importe entero; la parte de cada año va desde el
+            # ejercicio (2026, columna H) hasta 2030 (L).
             self.assertIsNone(sheet["G13"].value)
-            self.assertEqual(["=$F13/5"] * 5, [sheet[f"{c}13"].value for c in "HIJKL"])
+            self.assertEqual([6.0] * 5, [sheet[f"{c}13"].value for c in "HIJKL"])
             self.assertIsNone(sheet["F14"].value)
         finally:
             workbook.close()
