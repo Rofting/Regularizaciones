@@ -70,6 +70,35 @@ class CaseCoherenceTest(unittest.TestCase):
         inverted = next(f for f in self.report().pending if f.key.startswith('invoice_dates:'))
         self.assertFalse(inverted.can_accept)
 
+    def test_services_do_not_need_confirmation_for_one_day_or_another_provider(self):
+        for number, provider, start, end in (
+            ('M-1', 'Contadores SA', '2025-09-01', '2025-09-30'),
+            ('M-2', 'Calderas SL', '2025-09-15', '2025-10-15'),
+            ('M-3', 'Calderas SL', '2025-12-25', '2025-12-25'),
+        ):
+            self.connection.execute('''INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,
+                proveedor,num_factura,fecha_inicio,fecha_fin,importe_total)
+                VALUES (?,?,'MANTENIMIENTO',?,?,?,?,20)''',
+                                    (self.community_id, self.period_id, provider, number, start, end))
+        self.connection.commit()
+        self.assertEqual((), self.report().pending)
+        self.connection.execute("UPDATE facturas SET proveedor='Calderas SL' WHERE num_factura='M-1'")
+        self.assertTrue(any(f.key.startswith('overlap:') for f in self.report().pending))
+
+    def test_missing_months_and_implausible_balance_are_warned(self):
+        self.connection.execute("UPDATE facturas SET id_periodo=NULL WHERE tipo_suministro='GAS'")
+        self.connection.execute(
+            "UPDATE regularization_cases SET fecha_inicio='2025-09-01',fecha_fin='2026-08-31' WHERE id_case=?",
+            (self.case_id,))
+        self.connection.execute('''INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,
+            num_factura,fecha_inicio,fecha_fin,importe_total)
+            VALUES (?,?,'GAS','G-9','2025-09-01','2025-10-31',100)''', (self.community_id, self.period_id))
+        self.connection.commit()
+
+        warnings = case_coherence.plausibility_warnings(self.connection, self.case_id)
+
+        self.assertIn('No hay facturas de GAS del 01/11/2025 al 31/08/2026.', warnings)
+
     def test_credit_overlap_can_be_accepted_with_an_audited_reason(self):
         self.duplicate(amount=-100)
         finding = self.report().pending[0]
@@ -88,6 +117,20 @@ class CaseCoherenceTest(unittest.TestCase):
         self.connection.execute("UPDATE facturas SET importe_total=110 WHERE num_factura='G-2'")
         self.connection.commit()
         self.assertTrue(self.report().pending)
+
+    def test_unrelated_changes_keep_the_acceptance(self):
+        self.duplicate()
+        case_coherence.accept_finding(self.connection, self.case_id, self.profile,
+                                      self.report().pending[0].key, 'Rectificación verificada')
+        signature = self.report().signature
+        self.connection.execute('''INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,
+            num_factura,fecha_inicio,fecha_fin,importe_total)
+            VALUES (?,?,'MANTENIMIENTO','M-1','2025-11-01','2025-11-30',20)''',
+                                (self.community_id, self.period_id))
+        self.connection.execute("UPDATE propietarios SET coeficiente=coeficiente+0.5")
+        self.connection.commit()
+        self.assertNotEqual(signature, self.report().signature)
+        self.assertFalse(any(f.key.startswith('overlap:') for f in self.report().pending))
 
     def test_stale_panel_cannot_accept_new_data_with_an_old_reason(self):
         self.duplicate()

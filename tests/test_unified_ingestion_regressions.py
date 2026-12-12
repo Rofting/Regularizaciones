@@ -1126,6 +1126,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
     def test_positive_decrease_uses_last_reliable_value_without_manual_issue(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=16)
 
         case_ingestion.apply_confirmed_source(
@@ -1145,6 +1146,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
     def test_decrease_in_both_source_endpoints_uses_the_latest_reliable_history(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         self.connection.execute(
             """INSERT INTO propietarios
                (id_comunidad,codigo_vivienda,nombre_propietario)
@@ -1250,7 +1252,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertEqual(123.0, rows[0]["val_act"])
 
     def test_two_decreases_in_one_source_are_each_carried_forward(self):
-        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-02-28' WHERE id_case=?", (self.case.id_case,))
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))
         self.connection.execute("INSERT INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,'A','Vecino')", (self.community_id,))
         rows = [
             {"vivienda": "A", "tipo": "ACS", "fecha_ant": "2026-01-01", "val_ant": 100,
@@ -1269,6 +1271,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertFalse(document_review.case_has_unapplied_sources(self.connection, self.case.id_case))
 
     def test_automatic_decrease_does_not_create_counter_reset_targets(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))

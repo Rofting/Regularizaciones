@@ -40,6 +40,7 @@ class BatchEntry:
     readings: tuple[Path, ...] = ()
     invoices: tuple[Path, ...] = ()
     invoices_for_inbox: tuple[Path, ...] = ()
+    unreadable_readings: tuple[str, ...] = ()
     reasons: list[str] = field(default_factory=list)
     draft: object | None = None
     answers: dict[str, str] = field(default_factory=dict)
@@ -330,11 +331,21 @@ def scan_batch(
         converted = Path(work_directory) / f"lote_{entry.code}"
         try:
             owners = normalise_owner_list(entry.owners, converted)
-            entry.readings = tuple(
-                normalise_reading_source(path, converted, start=entry.start, end=entry.end,
-                                         text_reader=text_reader)
-                for path in entry.readings
-            )
+            # Un fichero de lecturas defectuoso se aparta; no frena el alta si
+            # quedan otros con los que crearla.
+            readings, unreadable = [], []
+            for path in entry.readings:
+                try:
+                    readings.append(normalise_reading_source(
+                        path, converted, start=entry.start, end=entry.end, text_reader=text_reader))
+                except ValueError as error:
+                    unreadable.append(path.name)
+                    entry.reasons.append(
+                        f"Lecturas sin incorporar ({error}). Corrígelas y añádelas después al expediente.")
+            if not readings:
+                entry.status = FAILED
+                continue
+            entry.readings, entry.unreadable_readings = tuple(readings), tuple(unreadable)
             arguments = dict(
                 community_code=entry.code, community_name=entry.name, owner_list_path=owners,
                 reading_paths=entry.readings, project_root=project_root,
@@ -420,7 +431,7 @@ def create_batch(
             outcomes.append(BatchOutcome(entry.folder, entry.code, "failed", f"No se pudo crear: {error}"))
             continue
         owners = readings = 0
-        notes = []
+        notes = [f"Lecturas sin incorporar: {name}" for name in entry.unreadable_readings]
         try:
             owner_source = next(source.path for source in entry.draft.sources if source.kind == "owner_list")
             profile = resolve_case_profile(

@@ -1261,7 +1261,11 @@ _PAT_AGUA_ZGZ_CUOTA_FIJA = re.compile(
     r"(?P<dias>\d+)\s+[\d.,]+\s+(?P<valor>[\d.,]+)",
     re.DOTALL,
 )
-_PAT_AGUA_ZGZ_CUOTA_VARIABLE = re.compile(r"(?i)Total\s+cuota\s+variable\s+(?P<valor>[\d.,]+)")
+# El OCR a veces lee «varíable»: la tilde no puede hacer perder el bloque.
+_PAT_AGUA_ZGZ_CUOTA_VARIABLE = re.compile(r"(?i)Total\s+cuota\s+var[iíì]able\s+(?P<valor>[\d.,]+)")
+_PAT_AGUA_ZGZ_TOTAL_BLOQUE = re.compile(
+    r"(?i)Total\s+(?:abastecimiento|saneamiento)\s+(?P<valor>\d+,\d{2})\s+\(Cuota\s+fija"
+)
 _PAT_AGUA_ZGZ_IVA = re.compile(r"(?i)IVA\s*\(\d+%\)\s*de\s*[\d.,]+\s+(?P<valor>[\d.,]+)")
 
 
@@ -1273,6 +1277,11 @@ def extraer_datos_agua_zaragoza(texto: str, config: dict) -> dict:
     fijos = [_limpiar_numero(m.group("valor")) for m in _PAT_AGUA_ZGZ_CUOTA_FIJA.finditer(texto)]
     variables = [_limpiar_numero(m.group("valor")) for m in _PAT_AGUA_ZGZ_CUOTA_VARIABLE.finditer(texto)]
     ivas = [_limpiar_numero(m.group("valor")) for m in _PAT_AGUA_ZGZ_IVA.finditer(texto)]
+    totales = [_limpiar_numero(m.group("valor")) for m in _PAT_AGUA_ZGZ_TOTAL_BLOQUE.finditer(texto)]
+    if fijos and len(variables) < len(fijos) and len(totales) == len(fijos):
+        # Cada bloque declara su total (cuota fija + cuota variable): si el OCR
+        # pierde una cuota variable se recupera restando la fija de su total.
+        variables = [round(total - fijo, 2) for total, fijo in zip(totales, fijos)]
 
     if fijos:
         datos["termino_fijo"] = sum(fijos)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 from copy import copy
@@ -16,10 +17,14 @@ from typing import Any, Callable, Mapping
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 import document_review
 import cuotas_servicio
-from fixed_costs import load_fixed_costs, write_fixed_costs, unconfirmed_template_costs, inherited_cost_message
+from fixed_costs import (
+    REPAIR, classify_maintenance_invoices, fixed_costs_with_invoices, inherited_cost_message,
+    load_fixed_costs, unconfirmed_template_costs, write_fixed_costs,
+)
 import case_coherence
 from excel_profiles import (
     ExcelProfile,
@@ -590,6 +595,10 @@ def _available_table_rows(sheet, table: Mapping[str, Any]) -> list[int]:
     return list(range(int(table["start_row"]), int(table["end_row"]) + 1))
 
 
+def _decimal_label(value: Decimal) -> str:
+    return f"{value.normalize():f}".replace(".", ",")
+
+
 def _write_derived_formula(
     sheet, row: int, columns: Mapping[str, str], total_value: float | None = None,
 ) -> None:
@@ -708,6 +717,26 @@ def _is_winter(day: date | None, start: tuple[int, int], end: tuple[int, int]) -
     return moment >= start or moment <= end
 
 
+def taxed_breakdown(fixed: Any, variable: Any, total: Any) -> tuple[float, float]:
+    """Término fijo y variable con su parte de impuestos, como pide el modelo.
+
+    Las facturas desglosan potencia (o término fijo) y energía antes de
+    impuestos, alquileres y descuentos; el modelo del despacho los anota con
+    IVA incluido y de forma que sumen el total. Si no, el análisis sólo reparte
+    la parte desglosada y el resto del coste no llega a ningún vecino. Los
+    impuestos se reparten en proporción a cada término; el variable es el
+    resto, para que la suma cuadre al céntimo.
+    """
+    fixed_value = Decimal(str(fixed or 0))
+    variable_value = Decimal(str(variable or 0))
+    total_value = Decimal(str(total or 0))
+    base = fixed_value + variable_value
+    if base == 0 or total_value == 0 or (base > 0) != (total_value > 0) or base == total_value:
+        return float(fixed_value), float(variable_value)
+    taxed_fixed = (fixed_value * total_value / base).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(taxed_fixed), float(total_value - taxed_fixed)
+
+
 def _write_invoice_table(
     connection: sqlite3.Connection,
     workbook,
@@ -738,11 +767,12 @@ def _write_invoice_table(
             "start_date": _safe_date(invoice["fecha_inicio"]),
             "end_date": _safe_date(invoice["fecha_fin"]),
             "consumption": float(invoice["consumo_total"] or 0),
-            "fixed": float(invoice["termino_fijo"] or 0),
-            "variable": float(invoice["termino_variable"] or 0),
             "total": float(invoice["importe_total"]),
             "provider": invoice["proveedor"] or "",
         }
+        values["fixed"], values["variable"] = taxed_breakdown(
+            invoice["termino_fijo"], invoice["termino_variable"], invoice["importe_total"],
+        )
         for key, column in columns.items():
             if key in values:
                 _set_cell_value(sheet[f"{column}{row_number}"], values[key])
@@ -762,16 +792,35 @@ def _write_invoice_table(
             _set_cell_value(sheet[f"{otra}{row_number}"], None)
 
 
-def _write_other_expenses(connection, workbook, case, table) -> None:
-    sheet = workbook[table["sheet"]]
-    available_rows = _available_table_rows(sheet, table)
-    _clear_table(sheet, table)
-    expenses = connection.execute(
+def _maintenance_invoices(connection, case, profile=None):
+    heating_only = bool(profile) and "CALEFACCION" in profile.active_modules \
+        and "ACS" not in profile.active_modules
+    return classify_maintenance_invoices(
+        connection, case["id_comunidad"], case["id_periodo"], heating_only=heating_only,
+    )
+
+
+def _case_fixed_costs(connection, case, profile=None):
+    """Gastos fijos del período: los guardados y, si faltan, sus facturas."""
+    return fixed_costs_with_invoices(
+        load_fixed_costs(connection, case["id_comunidad"], case["id_periodo"]),
+        _maintenance_invoices(connection, case, profile),
+    )
+
+
+def _other_expense_rows(connection, case, profile=None) -> list[tuple[Any, str, float]]:
+    """Filas de la tabla de mantenimiento correctivo (reparaciones).
+
+    Son los gastos extraordinarios anotados y las facturas de MANTENIMIENTO
+    que no son un gasto periódico. La misma lista alimenta la hoja y su
+    conciliación, para que ninguna factura confirmada se quede fuera.
+    """
+    expenses = [tuple(row) for row in connection.execute(
         """SELECT fecha,descripcion,importe_total FROM gastos_extra
            WHERE id_comunidad=? AND activo=1 AND fecha BETWEEN ? AND ?
            ORDER BY fecha,id_gasto""",
         (case["id_comunidad"], case["fecha_inicio"], case["fecha_fin"]),
-    ).fetchall()
+    ).fetchall()]
     if not expenses:
         parameter = connection.execute(
             """SELECT numeric_value FROM period_parameters
@@ -779,15 +828,67 @@ def _write_other_expenses(connection, workbook, case, table) -> None:
                  AND parameter_key='extraordinary_expense_actual'""",
             (case["id_comunidad"], case["id_periodo"]),
         ).fetchone()
-        if parameter is not None:
+        if parameter is not None and parameter[0] is not None:
             expenses = [(case["fecha_fin"], "Total de otros gastos", parameter[0])]
+    for invoice in _maintenance_invoices(connection, case, profile):
+        if invoice.destino != REPAIR:
+            continue
+        # Un gasto extraordinario que ya cita la factura no se cuenta dos veces.
+        if invoice.numero and any(
+            round(float(amount), 2) == float(invoice.importe)
+            and re.search(rf"(?<!\w){re.escape(invoice.numero)}(?!\w)", str(text or ""), re.I)
+            for _date, text, amount in expenses
+        ):
+            continue
+        description = " · ".join(part for part in (invoice.proveedor, invoice.numero) if part)
+        expenses.append((invoice.fecha or case["fecha_fin"], description or "Reparación", float(invoice.importe)))
+    return expenses
+
+
+def _write_other_expenses(connection, workbook, case, table, profile=None) -> None:
+    sheet = workbook[table["sheet"]]
+    available_rows = _available_table_rows(sheet, table)
+    _clear_table(sheet, table)
+    expenses = _other_expense_rows(connection, case, profile)
     if len(expenses) > len(available_rows):
         raise ExportBlockedError("La plantilla no tiene filas suficientes para otros gastos")
     columns = _input_columns(table)
+    amortization = _amortization_columns(sheet, table, case)
     for row_number, expense in zip(available_rows, expenses):
         _set_cell_value(sheet[f"{columns['date']}{row_number}"], _safe_date(expense[0]))
         _set_cell_value(sheet[f"{columns['description']}{row_number}"], expense[1])
         _set_cell_value(sheet[f"{columns['amount']}{row_number}"], float(expense[2]))
+        # El análisis toma la cuota del año en curso de la tabla amortizada:
+        # sin estas fórmulas la reparación quedaba anotada pero valía cero.
+        for column in amortization:
+            cell = sheet[f"{column}{row_number}"]
+            if cell.value in (None, ""):
+                _set_cell_value(cell, f"=${columns['amount']}{row_number}/{len(amortization)}")
+
+
+def _amortization_columns(sheet, table, case, years: int = 5) -> list[str]:
+    """Columnas de los cinco años de amortización que empiezan en el ejercicio.
+
+    El modelo rotula los años en la fila de «EJERCICIO», dos por encima de la
+    tabla. El ejercicio que cierra en el año N se amortiza desde la columna N.
+    Si la plantilla no tiene esa cabecera no se escribe nada.
+    """
+    header_row = int(table["start_row"]) - 2
+    if header_row < 1:
+        return []
+    end_year = _safe_date(case["fecha_fin"]).year
+    for cell in sheet[header_row]:
+        try:
+            year = int(cell.value)
+        except (TypeError, ValueError):
+            continue
+        if year == end_year:
+            first = cell.column
+            return [
+                get_column_letter(column) for column in range(first, first + years)
+                if isinstance(sheet.cell(row=header_row, column=column).value, (int, float))
+            ]
+    return []
 
 
 def _boundary_reading_dates(
@@ -959,6 +1060,26 @@ def _write_meter_readings(
         cierre.setdefault("final_date", _safe_date(fecha_final))
         cierre.setdefault("initial_date", _safe_date(fecha_inicial))
         cierre["final"], cierre["initial"] = final, initial
+        # Como en el libro del despacho, cada liquidación anota los m³ que
+        # cobró y su suma es el consumo del período. Si además se escribía el
+        # consumo leído en la fila de cierre, se contaba dos veces.
+        liquidados = [
+            fila["consumption"] for fila in filas
+            if "variable_fee" in fila and fila is not cierre and fila.get("consumption") is not None
+        ]
+        if liquidados or cierre.get("consumption") is not None:
+            leido = Decimal(str(final)) - Decimal(str(initial))
+            anotado = sum(Decimal(str(valor)) for valor in liquidados)
+            if cierre.get("consumption") is None:
+                cierre["consumption"] = float(leido - anotado)
+            anotado += Decimal(str(cierre["consumption"]))
+            if cierre["consumption"] < 0 or abs(anotado - leido) > Decimal("0.001"):
+                raise ExportBlockedError(
+                    f"Las liquidaciones de {module} de «Cuotas cobradas» suman "
+                    f"{_decimal_label(anotado)} m³ y las lecturas de los contadores "
+                    f"{_decimal_label(leido)} m³. Corrige el consumo de las liquidaciones "
+                    "o déjalo vacío en la última para que se complete con las lecturas."
+                )
     else:
         filas = [
             {
@@ -996,7 +1117,7 @@ def _write_meter_readings(
             )
         es_variable = "variable_fee" in values
         if es_variable and consumption:
-            if "final" in values and "initial" in values:
+            if "final" in values and "initial" in values and values.get("consumption") is None:
                 _set_cell_value(
                     sheet[f"{consumption}{row}"],
                     final - initial
@@ -1159,7 +1280,7 @@ def _write_workbook(
                 _set_cell_value(lecturas["P6"], metadata_values["meter_period_label"])
         write_fixed_costs(
             workbook,
-            load_fixed_costs(connection, case["id_comunidad"], case["id_periodo"]),
+            _case_fixed_costs(connection, case, profile),
             _set_cell_value,
         )
 
@@ -1172,7 +1293,7 @@ def _write_workbook(
             if module in ("GAS", "ELECTRICIDAD", "AGUA"):
                 _write_invoice_table(connection, workbook, case, module, table)
             elif module == "OTROS_GASTOS":
-                _write_other_expenses(connection, workbook, case, table)
+                _write_other_expenses(connection, workbook, case, table, profile)
             elif module in ("ACS", "CALEFACCION"):
                 _write_meter_readings(
                     connection,
@@ -1338,14 +1459,33 @@ def _expected_totals(connection, case, profile) -> dict[str, int]:
             ).fetchone()[0]
         elif key.startswith("invoice_component:"):
             _, module, component = key.split(":", 2)
-            value = connection.execute(
-                """SELECT COALESCE(SUM(c.amount),0)
-                   FROM invoice_components c
-                   JOIN facturas f ON f.id_factura=c.id_factura
-                   WHERE f.id_comunidad=? AND f.id_periodo=?
-                     AND f.tipo_suministro=? AND c.component_key=?""",
-                (case["id_comunidad"], case["id_periodo"], module, component),
-            ).fetchone()[0]
+            if component in ("fixed", "variable"):
+                # Lo mismo que escribe _write_invoice_table: términos con impuestos.
+                position = 0 if component == "fixed" else 1
+                value = sum(
+                    taxed_breakdown(row[0], row[1], row[2])[position]
+                    for row in connection.execute(
+                        """SELECT termino_fijo,termino_variable,importe_total FROM facturas
+                           WHERE id_comunidad=? AND id_periodo=? AND tipo_suministro=?""",
+                        (case["id_comunidad"], case["id_periodo"], module),
+                    )
+                )
+            else:
+                value = connection.execute(
+                    """SELECT COALESCE(SUM(c.amount),0)
+                       FROM invoice_components c
+                       JOIN facturas f ON f.id_factura=c.id_factura
+                       WHERE f.id_comunidad=? AND f.id_periodo=?
+                         AND f.tipo_suministro=? AND c.component_key=?""",
+                    (case["id_comunidad"], case["id_periodo"], module, component),
+                ).fetchone()[0]
+        elif key == "parameter:extraordinary_expense_actual" and "OTROS_GASTOS" in profile.active_modules:
+            rows = _other_expense_rows(connection, case, profile)
+            if not rows and "extraordinary_expense_actual" in required_parameters:
+                raise ExportBlockedError(
+                    "Falta el parámetro de conciliación extraordinary_expense_actual"
+                )
+            value = sum(float(row[2]) for row in rows)
         elif key.startswith("parameter:"):
             parameter_key = key.split(":", 1)[1]
             if parameter_key in calculados_por_el_libro:
@@ -1511,7 +1651,7 @@ def generate_official_excel(
     if "OTROS_GASTOS" in profile.active_modules and (project_root / profile.template_relative_path).is_file():
         findings = unconfirmed_template_costs(
             project_root / profile.template_relative_path,
-            load_fixed_costs(connection, case["id_comunidad"], case["id_periodo"]),
+            _case_fixed_costs(connection, case, profile),
         )
         if findings:
             raise ExportBlockedError(inherited_cost_message(findings))

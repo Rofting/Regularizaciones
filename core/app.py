@@ -625,8 +625,29 @@ class AppGestionFincas(ctk.CTk):
             )
             return
         selected = self._dialogo_conceptos_cartas(concepts=concepts)
-        if selected is not None:
+        if selected is not None and self._confirmar_datos_para_cartas():
             self._en_hilo(lambda: self._generar_cartas_expediente_impl(selected))
+
+    def _confirmar_datos_para_cartas(self) -> bool:
+        """Avisa si faltan meses de suministro o el saldo es inverosímil."""
+        from case_coherence import plausibility_warnings
+
+        try:
+            with closing(sqlite3.connect(str(self.ruta_bd_expedientes))) as connection:
+                connection.row_factory = sqlite3.Row
+                warnings = plausibility_warnings(connection, self.id_expediente)
+        except (ValueError, sqlite3.Error) as error:
+            self.log(f"No se pudo comprobar si faltan datos: {error}", "aviso")
+            return True
+        if not warnings:
+            return True
+        for warning in warnings:
+            self.log(warning, "aviso")
+        return messagebox.askyesno(
+            "Revisa antes de generar las cartas",
+            "\n\n".join(warnings) + "\n\n¿Generar las cartas de todos modos?",
+            default="no", icon="warning", parent=self,
+        )
 
     def _accion_preparar_correo(self):
         if not self._validar_expediente_activo():

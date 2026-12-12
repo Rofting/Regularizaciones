@@ -12,10 +12,14 @@ from zipfile import ZipFile
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 from excel_profiles import ExcelProfile, prepare_invoice_template
 from fixed_costs import matching_fixed_cost_cells
 
+
+# Columnas de años tras el importe de la tabla de reparaciones (G:L en el modelo).
+AMORTIZATION_SPAN = 6
 
 SUPPLY_IDENTITY_CELLS = {
     "GAS": ("C4", "C5"),
@@ -78,6 +82,13 @@ def _mutable_addresses(profile: ExcelProfile) -> dict[str, set[str]]:
         for row in range(int(table["start_row"]), int(table["end_row"]) + 1):
             for column in (*_input_columns(table).values(), *table.get("derived_columns", {}).values()):
                 result.setdefault(sheet_name, set()).add(f"{column}{row}")
+            # Tabla de reparaciones: el exportador escribe la amortización en
+            # los años que siguen al importe (ver _write_other_expenses).
+            amount = table.get("columns", {}).get("amount")
+            if amount:
+                first = column_index_from_string(amount) + 1
+                for column in range(first, first + AMORTIZATION_SPAN):
+                    result.setdefault(sheet_name, set()).add(f"{get_column_letter(column)}{row}")
     # Dirección y CUPS de las hojas de suministro: identidad de la comunidad
     # que el exportador rellena en cualquier perfil (ver _write_supply_identity).
     for sheet_name, addresses in SUPPLY_IDENTITY_CELLS.items():

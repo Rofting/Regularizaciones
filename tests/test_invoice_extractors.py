@@ -8,7 +8,7 @@ CORE_DIR = PROJECT_ROOT / "core"
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
-from invoice_extractors import extract_invoice_fields
+from invoice_extractors import extract_invoice_fields, period_consumption
 from provider_registry import ProviderProfile
 
 
@@ -167,3 +167,49 @@ class InvoiceExtractorsRobustnessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GasConversionFactorTest(unittest.TestCase):
+    def test_the_conversion_factor_is_not_a_second_consumption(self):
+        text = """Consumo gas 347kWh 0,062484€/kWh 21,68€
+Consumo kWh:30 m³ x 11,567 kWh* 347kWh
+*Conversión: 1 m³ = 11,567 kWh"""
+
+        status, value, _fragment = period_consumption(text, "consumo_kwh")
+
+        self.assertEqual(("found", "347"), (status, str(value)))
+
+
+class ZaragozaWaterBillTest(unittest.TestCase):
+    """El recibo del agua de Zaragoza es uno: portada AB y detalle SC."""
+
+    PORTADA = (
+        "FACTURA N° 00000038887AB00092500237479\n"
+        "Importe total abastecimiento\n85,25\nTOTAL A PAGAR\n175,14\n"
+    )
+    DETALLE = (
+        "Detalle abastecimiento\nCuota fija\nDías\n€/día Colectivo Tarifa bonif. Importe (€)\n"
+        "30\n1,744129\n52,32\nCuota variable\nImporte €\n42,82\nTotal cuota varíable\n42,82\n"
+        "Total abastecimiento\n95,14\n(Cuota fija + Cuota variable)\n"
+        "CUOTA FIJA ECOCIUDAD ZARAGOZA\nFACTURA N°00000038887SC00092500237479\n"
+        "Días\n€/día\nColectivo Tarifa bonif. Importe (€)\n30\n1,228943\n36,87\n"
+        "Total cuota variable\n50,37\nTotal saneamiento\n87,24\n(Cuota fija + Cuota variable)\n"
+    )
+
+    def test_concept_numbers_of_the_same_bill_are_not_separate_invoices(self):
+        from invoice_extractors import batched_invoice_numbers
+
+        self.assertEqual((), batched_invoice_numbers(self.PORTADA + self.DETALLE))
+        other = self.DETALLE.replace("00000038887SC", "00000099999SC")
+        self.assertNotEqual((), batched_invoice_numbers(self.PORTADA + other))
+
+    def test_ocr_accent_does_not_lose_the_supply_variable_quota(self):
+        from lector_pdf import extraer_datos_agua_zaragoza
+
+        datos = extraer_datos_agua_zaragoza(
+            self.PORTADA + self.DETALLE, {"regex": {"importe_total": r"TOTAL A PAGAR\s+([\d.,]+)"}},
+        )
+
+        # (52,32 + 36,87) fijo y (42,82 + 50,37) variable, escalados al total.
+        self.assertAlmostEqual(175.14, datos["termino_fijo"] + datos["termino_variable"], places=2)
+        self.assertAlmostEqual(85.65, datos["termino_fijo"], places=2)

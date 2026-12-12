@@ -1,3 +1,4 @@
+import re
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ if str(CORE_DIR) not in sys.path:
 
 from provider_registry import (
     load_provider_registry,
+    profile_for_name,
     provider_registry_from_payload,
     resolve_provider,
 )
@@ -66,6 +68,30 @@ class ProviderRegistryTest(unittest.TestCase):
                         "quote",
                     )
                 )
+
+    def test_manual_confirmation_accepts_the_company_name_as_printed(self):
+        registry = load_provider_registry(PROJECT_ROOT / "config" / "proveedores.json")
+
+        for typed in ("Gómez Group Metering", "GOMEZ GROUP METERING",
+                      "Gómez Group Metering, S.L.U."):
+            with self.subTest(typed=typed):
+                self.assertEqual("GOMEZ_GROUP_METERING", profile_for_name(registry, typed).key)
+        self.assertIsNone(profile_for_name(registry, "Zaragoza"))
+
+    def test_metering_invoice_with_the_number_under_its_header_is_recognised(self):
+        registry = load_provider_registry(PROJECT_ROOT / "config" / "proveedores.json")
+        text = (
+            "FACTURA\nNº FACTURA F.FACTURA F. VCTO. RAZÓN SOCIAL\n"
+            "LF25000001 01/09/2025 05/09/2025\nCIF H00000000\n"
+            "SERVICIO DE LECTURA, FACTURACIÓN Y MANTENIMIENTO\n"
+            "TOTAL FACTURA ... 121,00 €\nGOMEZ GROUP METERING, S.L.U. - C.I.F. B80853237"
+        )
+
+        match = resolve_provider(registry, text, "", "invoice")
+
+        self.assertEqual(("GOMEZ_GROUP_METERING", "high"), (match.provider_key, match.confidence))
+        number = registry[match.provider_key].legacy["regex"]["num_factura"]
+        self.assertEqual("LF25000001", re.search(number, text).group("valor"))
 
     def test_schindler_requires_the_registered_issuer_not_a_product_brand(self):
         registry = load_provider_registry(PROJECT_ROOT / "config" / "proveedores.json")

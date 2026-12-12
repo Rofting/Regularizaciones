@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 from copy import copy
 from contextlib import redirect_stdout
-from datetime import date
+from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -772,6 +772,154 @@ class ExcelExportServiceTest(unittest.TestCase):
         workbook = load_workbook(result.output_path, data_only=False)
         self.assertIsNone(workbook["OTROS GASTOS"]["F13"].value)
         workbook.close()
+
+    def test_taxes_are_shared_between_fixed_and_variable_terms(self):
+        from excel_export_service import taxed_breakdown
+
+        self.assertEqual((19.82, 194.22), taxed_breakdown(15.42, 151.14, 214.04))
+        self.assertEqual((-180.65, -1086.07), taxed_breakdown(-180.65, -1086.07, -1266.72))
+        self.assertEqual((0.0, 0.0), taxed_breakdown(None, None, 99.0))
+        self.connection.execute(
+            """UPDATE facturas SET termino_fijo=15.42,termino_variable=151.14,importe_total=214.04
+               WHERE tipo_suministro='ELECTRICIDAD'"""
+        )
+        for key, amount in (("fixed", 15.42), ("variable", 151.14), ("total", 214.04)):
+            self.connection.execute(
+                """UPDATE invoice_components SET amount=? WHERE component_key=? AND id_factura IN
+                   (SELECT id_factura FROM facturas WHERE tipo_suministro='ELECTRICIDAD')""",
+                (amount, key),
+            )
+        self.connection.commit()
+
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+
+        self.assertEqual("validated", result.stage)
+        workbook = load_workbook(result.output_path, data_only=False)
+        try:
+            sheet = workbook["ELECTRICIDAD"]
+            self.assertEqual((19.82, 194.22), (sheet["F10"].value, sheet["G10"].value))
+            self.assertEqual("=F10+G10", sheet["H10"].value)
+        finally:
+            workbook.close()
+
+    def _register_fees(self, *consumptions):
+        import cuotas_servicio
+
+        cuotas_servicio.registrar_cuota(
+            self.connection, community_id=self.community_id, period_id=self.period_id,
+            servicio="ACS", concepto="fija", fecha="2025-10-01", importe="112",
+        )
+        for month, consumption in enumerate(consumptions, start=11):
+            cuotas_servicio.registrar_cuota(
+                self.connection, community_id=self.community_id, period_id=self.period_id,
+                servicio="ACS", concepto="variable", fecha=f"2025-{month}-05", importe="84",
+                consumo=consumption,
+            )
+        self.connection.commit()
+
+    def test_liquidated_consumption_is_not_counted_twice(self):
+        # Lecturas: (125-100) + (215-200) = 40 m³. La primera liquidación cobró 15.
+        self._register_fees("15", None)
+
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+
+        self.assertEqual("validated", result.stage)
+        workbook = load_workbook(result.output_path, data_only=False)
+        try:
+            sheet = workbook["LECTURAS ACS M3"]
+            consumos = [sheet[f"G{row}"].value for row in range(8, 26)
+                        if isinstance(sheet[f"H{row}"].value, (int, float))]
+            self.assertEqual([15.0, 25.0], consumos)
+        finally:
+            workbook.close()
+
+    def test_liquidations_that_disagree_with_readings_block_with_a_clear_message(self):
+        self._register_fees("15", "30")
+
+        with self.assertRaisesRegex(ExportBlockedError, "suman 45 m³ y las lecturas de los contadores 40 m³"):
+            generate_official_excel(
+                self.connection, id_case=self.case_id, project_root=self.project_root,
+                output_root=self.output_root, recalculator=DeterministicRecalculator(),
+            )
+
+    def _add_maintenance_invoice(self, provider, amount, start, file_name, number=None):
+        self.connection.execute(
+            """INSERT INTO facturas
+               (id_comunidad,id_periodo,tipo_suministro,proveedor,num_factura,
+                fecha_factura,fecha_inicio,fecha_fin,importe_total,archivo_origen)
+               VALUES (?,?,'MANTENIMIENTO',?,?,?,?,?,?,?)""",
+            (self.community_id, self.period_id, provider, number, start, start,
+             (date.fromisoformat(start) + timedelta(days=3)).isoformat(),
+             amount, f"C:/archivo/{file_name}"),
+        )
+
+    def test_maintenance_invoices_reach_fixed_costs_and_amortized_repairs(self):
+        workbook = load_workbook(self.template)
+        sheet = workbook["OTROS GASTOS"]
+        sheet["A6"] = "LECTURAS CONTADORES ACS"
+        sheet["A9"] = "MANTENIMIENTO SALA CALDERAS"
+        for offset, year in enumerate(range(2025, 2031)):
+            sheet.cell(row=11, column=7 + offset, value=year)
+        workbook.save(self.template)
+        workbook.close()
+        self.connection.execute(
+            "DELETE FROM period_parameters WHERE parameter_key='extraordinary_expense_actual'"
+        )
+        for start in ("2025-10-01", "2026-02-01"):
+            self._add_maintenance_invoice("GOMEZ GROUP METERING", 120.0, start, "658_00577930.PDF")
+        for start in ("2025-10-25", "2025-11-25", "2025-12-25"):
+            self._add_maintenance_invoice("Instalaciones Zaragoza S.L. Mantenimiento y reparaciones", 50.0, start, f"F{start}.pdf")
+        self._add_maintenance_invoice("Instalaciones Zaragoza S.L. Mantenimiento y reparaciones", 30.0, "2026-01-13",
+                                      "MIZAR_Fra_F260009_Rep_Fuga.pdf", "F260009")
+        self.connection.commit()
+
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+
+        self.assertEqual("validated", result.stage)
+        workbook = load_workbook(result.output_path, data_only=False)
+        sheet = workbook["OTROS GASTOS"]
+        try:
+            self.assertAlmostEqual(240.0, sheet["B6"].value * 12)
+            self.assertEqual("=B6*12", sheet["C6"].value)
+            self.assertAlmostEqual(150.0, sheet["B9"].value * 12)
+            self.assertEqual(30.0, sheet["F13"].value)
+            self.assertIn("F260009", sheet["E13"].value)
+            # El ejercicio cierra en 2026: se amortiza de 2026 (H) a 2030 (L).
+            self.assertIsNone(sheet["G13"].value)
+            self.assertEqual(["=$F13/5"] * 5, [sheet[f"{c}13"].value for c in "HIJKL"])
+            self.assertIsNone(sheet["F14"].value)
+        finally:
+            workbook.close()
+
+    def test_saved_fixed_cost_wins_over_maintenance_invoices(self):
+        workbook = load_workbook(self.template)
+        workbook["OTROS GASTOS"]["A6"] = "LECTURAS CONTADORES ACS"
+        workbook.save(self.template)
+        workbook.close()
+        fixed_costs.save_fixed_costs(self.connection, self.community_id, self.period_id,
+                                     {"fixed_cost_meter_reading_acs": "10"})
+        self._add_maintenance_invoice("GOMEZ GROUP METERING", 120.0, "2025-10-01", "x.pdf")
+        self.connection.commit()
+
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+
+        workbook = load_workbook(result.output_path, data_only=False)
+        try:
+            self.assertEqual(10.0, workbook["OTROS GASTOS"]["B6"].value)
+        finally:
+            workbook.close()
 
     def test_validator_rejects_wrong_declared_total(self):
         result = generate_official_excel(

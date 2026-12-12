@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ import document_review
 import excel_generator
 import expedient_service
 import gestor_bd
+import plantilla_comunidad
 from excel_profiles import (
     MODULE_REQUIRED_SHEETS,
     canonical_concepts_for_module,
@@ -465,6 +467,11 @@ def confirm_onboarding(
     archives = Path(archive_root).resolve()
     configuration = resolve_onboarding_configuration(draft, answers)
     payload = build_profile_payload(draft, configuration)
+    office_model = _office_model_payload(
+        root, draft.community_code, str(payload["key"]), configuration.active_modules,
+    )
+    if office_model is not None:
+        payload.update(office_model)
     invoice_decisions = {
         item.source_sha256: item for item in configuration.invoice_decisions
     }
@@ -511,12 +518,16 @@ def confirm_onboarding(
             suffix=".tmp.xlsx", delete=False,
         ) as temporary:
             template_temporary = Path(temporary.name)
-        layout = excel_generator.create_canonical_community_template(
-            template_temporary,
-            community_code=draft.community_code,
-            community_name=draft.community_name,
-            active_modules=tuple(payload["active_modules"]),
-        )
+        if office_model is not None:
+            shutil.copy2(root / plantilla_comunidad.MODELO_RELATIVO, template_temporary)
+            layout = office_model["workbook_layout"]
+        else:
+            layout = excel_generator.create_canonical_community_template(
+                template_temporary,
+                community_code=draft.community_code,
+                community_name=draft.community_name,
+                active_modules=tuple(payload["active_modules"]),
+            )
         payload["workbook_layout"] = layout
         profile = validate_profile_payload(payload, root)
         _validate_generated_template(template_temporary, profile)
@@ -667,6 +678,34 @@ def _verify_source_fingerprints(sources: tuple[SourceCandidate, ...]) -> None:
     for source in sources:
         if _sha256(source.path) != source.sha256:
             raise ValueError(f"La fuente cambió desde el análisis: {source.path.name}")
+
+
+def _office_model_payload(
+    root: Path, community_code: str, key: str, meter_modules: tuple[str, ...],
+) -> dict[str, object] | None:
+    """Partes del perfil que vienen del modelo de estudio del despacho.
+
+    El libro canónico mínimo sólo tiene las hojas de lecturas: con él las
+    facturas de gas, electricidad, agua y mantenimiento quedaban como «no
+    aplica» y el coste de ACS no podía salir de ellas. Si el despacho tiene su
+    modelo de ACS configurado —el mismo que usa el registro rápido—, la
+    comunidad nace con él y con todos sus módulos.
+    """
+    if tuple(meter_modules) != ("ACS",):
+        return None
+    if not (root / plantilla_comunidad.PERFIL_BASE_RELATIVO).is_file():
+        return None
+    if not (root / plantilla_comunidad.MODELO_RELATIVO).is_file():
+        return None
+    base = plantilla_comunidad._perfil_para(root, community_code, key)
+    return {
+        field: base[field]
+        for field in (
+            "active_modules", "required_sheets", "required_formula_cells",
+            "concepts", "workbook_layout", "template_relative_path",
+        )
+        if field in base
+    }
 
 
 def _validate_generated_template(path: Path, profile) -> None:

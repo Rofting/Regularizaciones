@@ -118,6 +118,31 @@ class CaseReadinessTest(unittest.TestCase):
         self.connection.commit()
         return int(owner_id)
 
+    def test_supply_invoice_without_fixed_or_variable_blocks_the_excel(self):
+        from types import SimpleNamespace
+        from case_readiness import _case, _invoices_without_breakdown
+
+        profile = SimpleNamespace(active_modules=("AGUA", "ACS"))
+
+        invoice = self.connection.execute(
+            """INSERT INTO facturas
+               (id_comunidad,id_periodo,tipo_suministro,num_factura,fecha_inicio,fecha_fin,
+                termino_fijo,termino_variable,importe_total)
+               VALUES (?,?,'AGUA','AB-1','2025-09-01','2025-09-30',0,0,175.14)""",
+            (self.community_id, self.period_id),
+        ).lastrowid
+        self.connection.commit()
+
+        pending = lambda: _invoices_without_breakdown(
+            self.connection, _case(self.connection, self.case_id), profile)
+        self.assertEqual(["AGUA AB-1 (175,14 €)"], pending())
+
+        self.connection.execute(
+            "UPDATE facturas SET termino_fijo=104.66,termino_variable=70.48 WHERE id_factura=?", (invoice,),
+        )
+        self.connection.commit()
+        self.assertEqual([], pending())
+
     def test_case_without_owners_is_not_excel_ready_even_without_open_issues(self):
         self._register_profile("equal")
         from case_readiness import evaluate_case_readiness

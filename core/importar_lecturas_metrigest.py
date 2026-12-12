@@ -280,6 +280,10 @@ def apply_confirmed_readings(
         (community_id,),
     ).fetchall()
     owners_by_code = {str(row["codigo_vivienda"]): row for row in owner_rows}
+    case_row = con.execute(
+        "SELECT fecha_fin FROM regularization_cases WHERE id_case=?", (case_id,),
+    ).fetchone()
+    case_end = str(case_row["fecha_fin"]) if case_row is not None and case_row["fecha_fin"] else None
     pending_review = False
     unmatched: list[str] = []
 
@@ -397,6 +401,27 @@ def apply_confirmed_readings(
                     pending_review = True
             continue
 
+        if final_value < effective_initial_value and case_end and final_date >= case_end:
+            # La lectura que cierra el período no tiene una lectura posterior
+            # que recupere la continuidad: arrastrar la anterior dejaba el
+            # consumo de todo el ejercicio en cero sin que nadie lo decidiera.
+            # Como en el alta guiada, es un reinicio de contador que el gestor
+            # resuelve con una estimación o con el arrastre aprobado.
+            if reset_status in {"resolved", "dismissed"}:
+                continue
+            _record_closing_reset(
+                con, owner_id=owner_id, period_id=period_id, service=service,
+                reading_date=final_date, value=final_value, source_path=source_path,
+                observation_id=final_observation,
+            )
+            _create_reading_issue(
+                con, case_id, document_id, "COUNTER_RESET", field_name,
+                "El contador disminuye en la lectura de cierre y requiere una estimación aprobada",
+                f"{_number_text(effective_initial_value)} -> {_number_text(final_value)}",
+            )
+            pending_review = True
+            continue
+
         if final_value < effective_initial_value:
             # Un contador que baja suele ser una lectura provisional rota. La
             # cifra recibida permanece en reading_observations, pero para el
@@ -447,6 +472,62 @@ def apply_confirmed_readings(
         )
 
     return pending_review
+
+
+def _number_text(value: float) -> str:
+    return f"{value:g}"
+
+
+def _record_closing_reset(
+    con: sqlite3.Connection,
+    *,
+    owner_id: int,
+    period_id: int,
+    service: str,
+    reading_date: str,
+    value: float,
+    source_path: str,
+    observation_id: int,
+) -> None:
+    """Guarda la lectura de cierre que baja tal cual, marcada como averiada.
+
+    No entra en el reparto hasta que se apruebe una estimación: el motor
+    rechaza un consumo negativo y la incidencia COUNTER_RESET queda abierta.
+    """
+    current = con.execute(
+        """SELECT id_lectura,estado,metodo_estimacion,approved_by FROM lecturas_vecino
+           WHERE id_propietario=? AND tipo=? AND fecha_lectura=?""",
+        (owner_id, service, reading_date),
+    ).fetchone()
+    notes = "lectura inferior a la anterior; pendiente de estimación aprobada"
+    if current is None:
+        cursor = con.execute(
+            """INSERT INTO lecturas_vecino
+               (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado,fuente,notas)
+               VALUES (?,?,?,?,?,'contador_averiado',?,?)""",
+            (owner_id, period_id, service, reading_date, value, source_path, notes),
+        )
+        reading_id = int(cursor.lastrowid)
+    else:
+        reading_id = int(current["id_lectura"])
+        if not str(current["approved_by"] or "").strip():
+            con.execute(
+                """UPDATE lecturas_vecino
+                   SET valor_acumulado=?,estado='contador_averiado',metodo_estimacion=NULL,
+                       fuente=?,notas=?,approved_by=NULL,approved_at=NULL
+                   WHERE id_lectura=?""",
+                (value, source_path, notes, reading_id),
+            )
+    con.execute(
+        "INSERT OR IGNORE INTO reading_periods(id_lectura,id_periodo) VALUES (?,?)",
+        (reading_id, period_id),
+    )
+    con.execute(
+        "UPDATE reading_observations SET status='review_required',effective_reading_id=? WHERE id_observation=?",
+        (reading_id, observation_id),
+    )
+    counter_field = "estado_contador_acs" if service == "ACS" else "estado_contador_cal"
+    con.execute(f"UPDATE propietarios SET {counter_field}='averiado' WHERE id_propietario=?", (owner_id,))
 
 
 def record_reading_observation(

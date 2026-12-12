@@ -64,22 +64,33 @@ def _active_modules_for_case(
     return tuple(matching[0].active_modules)
 
 
+def _default_modules() -> tuple[str, ...]:
+    """Sin perfil aún no se sabe qué servicios usará: se admiten todos."""
+    from source_eligibility import SERVICE_MODULES
+    return tuple(sorted({module for values in SERVICE_MODULES.values() for module in values}))
+
+
 def _invoice_eligibility_for_case(
     connection: sqlite3.Connection,
     case_id: int,
     candidates: Mapping[str, str | None],
 ) -> tuple[str, str | None] | None:
     modules = _active_modules_for_case(connection, case_id)
+    if modules is None:
+        # Sin perfil propio (p. ej. Registro rápido antes del primer Excel)
+        # el servicio no se puede filtrar, pero el período sí: una factura de
+        # otro ejercicio no debe aplicarse en silencio.
+        modules = _default_modules()
     service = str(candidates.get("tipo_suministro") or "").strip()
     start_value = str(candidates.get("fecha_inicio") or "").strip()
     end_value = str(candidates.get("fecha_fin") or "").strip()
-    if modules is None or not service or not start_value or not end_value:
+    if not service or not start_value or not end_value:
         return None
     try:
         period_start = date.fromisoformat(start_value)
         period_end = date.fromisoformat(end_value)
     except ValueError:
-        return None
+        return "review_required", "period_unknown"
     case = connection.execute(
         """SELECT communities.codigo,cases.fecha_inicio,cases.fecha_fin
              FROM regularization_cases cases
@@ -279,6 +290,7 @@ def _persist_analysis(
     analysis: SourceAnalysis,
     *,
     reanalysis: bool,
+    recover_omitted: bool = False,
 ) -> None:
     analysis = _normalised_analysis(analysis)
     candidates = {
@@ -327,6 +339,10 @@ def _persist_analysis(
         ).fetchone()
         if stored is None:
             raise LookupError("El documento no pertenece al expediente")
+        if stored['eligibility_reason'] == document_review.OMITTED_BY_USER and not recover_omitted:
+            # Volver a añadir la carpeta no recupera lo que el gestor omitió;
+            # «Reevaluar fuentes» sí, porque es una petición expresa.
+            return
         if stored['eligibility_reason'] == 'mixed_energy_split':
             if analysis.disposition == 'mixed_energy_supply':
                 from mixed_energy_review import recover_missing_consumption
@@ -653,7 +669,7 @@ def auto_apply_case_sources(connection: sqlite3.Connection, case_id: int) -> tup
     """
     rows = connection.execute(
         """SELECT id_document FROM source_documents
-           WHERE id_case=? AND classification_confidence='high'
+           WHERE id_case=? AND classification_confidence='high' AND status<>'not_applicable'
              AND document_kind IN ('invoice','reading','owners')""",
         (case_id,),
     ).fetchall()
@@ -709,7 +725,7 @@ def list_pending_sources(
         """SELECT d.id_document
            FROM source_documents AS d
            WHERE d.id_case=? AND d.classification_confidence IS NOT NULL
-             AND d.document_kind<>'other' AND (
+             AND d.document_kind<>'other' AND d.status<>'not_applicable' AND (
                d.status<>'validated' OR d.document_kind='unknown'
                OR NOT EXISTS (
                    SELECT 1 FROM archivos_procesados AS a
@@ -1473,6 +1489,7 @@ def reanalyze_case_documents(
             document,
             active_analyser(document.archived_path),
             reanalysis=True,
+            recover_omitted=True,
         )
         results.append(IngestionResult(
             _source_document(connection, document.id_document),

@@ -993,6 +993,40 @@ class CommunityOnboardingTest(unittest.TestCase):
             project_root=self.project_root,
         ).key)
 
+    def test_confirm_onboarding_uses_the_office_model_with_every_service(self):
+        import shutil
+        import plantilla_comunidad
+        real_root = Path(__file__).resolve().parents[1]
+        for relative in (plantilla_comunidad.MODELO_RELATIVO, plantilla_comunidad.PERFIL_BASE_RELATIVO):
+            source = real_root / relative
+            if not source.is_file():
+                self.skipTest(f"Falta {relative} en el repositorio")
+            target = self.project_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+        result = community_onboarding.confirm_onboarding(
+            self.connection, **self._confirmation_arguments()
+        )
+
+        profile = excel_profiles.load_profile("900_v1", self.project_root)
+        for module in ("GAS", "ELECTRICIDAD", "AGUA", "OTROS_GASTOS", "ACS"):
+            self.assertIn(module, profile.active_modules)
+        template_path = self.project_root / "plantillas/comunidades/900/900_v1.xlsx"
+        workbook = load_workbook(template_path, read_only=True)
+        try:
+            self.assertIn("OTROS GASTOS", workbook.sheetnames)
+            self.assertIn("AGUA", workbook.sheetnames)
+        finally:
+            workbook.close()
+        self.assertEqual("Lectura", profile.onboarding_configuration["reading_column"])
+        self.assertEqual("900_v1", case_workflow_actions.resolve_case_profile(
+            self.connection,
+            id_case=result.case_id,
+            active_community_id=result.community_id,
+            project_root=self.project_root,
+        ).key)
+
     def test_invoice_selected_during_onboarding_requires_review_before_calculation(self):
         result = community_onboarding.confirm_onboarding(
             self.connection, **self._confirmation_arguments()

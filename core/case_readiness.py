@@ -187,6 +187,33 @@ def _eligible_owners(
     ).fetchall())
 
 
+def _invoices_without_breakdown(connection, case, profile) -> list[str]:
+    """Facturas de suministro con importe y sin fijo ni variable.
+
+    El análisis del modelo reparte cada suministro por su término fijo y su
+    término variable; una factura con sólo el total quedaría anotada en la
+    hoja pero su coste no llegaría a ningún vecino.
+    """
+    if case["id_periodo"] is None:
+        return []
+    modules = [m for m in ("GAS", "ELECTRICIDAD", "AGUA") if m in profile.active_modules]
+    if not modules:
+        return []
+    rows = connection.execute(
+        f"""SELECT tipo_suministro,num_factura,id_factura,importe_total FROM facturas
+            WHERE id_comunidad=? AND id_periodo=? AND tipo_suministro IN ({",".join("?" * len(modules))})
+              AND ABS(COALESCE(importe_total,0)) >= 0.01
+              AND ABS(COALESCE(termino_fijo,0)) < 0.01 AND ABS(COALESCE(termino_variable,0)) < 0.01
+            ORDER BY fecha_inicio,id_factura""",
+        (case["id_comunidad"], case["id_periodo"], *modules),
+    ).fetchall()
+    return [
+        f"{row['tipo_suministro']} {row['num_factura'] or '#' + str(row['id_factura'])} "
+        f"({format(row['importe_total'], '.2f').replace('.', ',')} €)"
+        for row in rows
+    ]
+
+
 def _required_parameter_missing(
     connection: sqlite3.Connection,
     case: sqlite3.Row,
@@ -388,7 +415,12 @@ def evaluate_case_readiness(
         if "OTROS_GASTOS" in profile.active_modules and template.is_file() and case["id_periodo"] is not None:
             try:
                 findings = fixed_costs.unconfirmed_template_costs(
-                    template, fixed_costs.load_fixed_costs(connection, case["id_comunidad"], case["id_periodo"]),
+                    template, fixed_costs.fixed_costs_with_invoices(
+                        fixed_costs.load_fixed_costs(connection, case["id_comunidad"], case["id_periodo"]),
+                        fixed_costs.classify_maintenance_invoices(
+                            connection, case["id_comunidad"], case["id_periodo"],
+                        ),
+                    ),
                 )
             except fixed_costs.TemplateCostReviewError as error:
                 blockers.append(ReadinessBlocker("UNREADABLE_TEMPLATE", "excel", str(error), "prepare_excel"))
@@ -398,6 +430,14 @@ def evaluate_case_readiness(
                         "UNCONFIRMED_FIXED_COSTS", "excel",
                         fixed_costs.inherited_cost_message(findings), "review_fixed_costs", len(findings),
                     ))
+        unsplit = _invoices_without_breakdown(connection, case, profile)
+        if unsplit:
+            blockers.append(ReadinessBlocker(
+                "INVOICE_WITHOUT_BREAKDOWN", "excel",
+                "Sin término fijo ni variable (el análisis no repartiría su importe): "
+                + "; ".join(unsplit[:5]) + ("…" if len(unsplit) > 5 else ""),
+                "review_sources", len(unsplit),
+            ))
         missing_parameters = _required_parameter_missing(connection, case, profile)
         if missing_parameters:
             blockers.append(ReadinessBlocker(

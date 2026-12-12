@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from datetime import date
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
@@ -76,6 +77,26 @@ class CommunityBatchTest(unittest.TestCase):
         self.assertEqual("Año 2026", entry.period_name)
         self.assertIn("ACS: contador C-11, 31/12/2026, lectura 130", entry.summary)
         self.assertEqual("lecturas_lecturas.xlsx", entry.readings[0].name)
+
+    def test_a_defective_reading_file_is_set_aside_and_the_community_is_created(self):
+        path = self.community("901 - CP Uno")
+        (path / "lecturas rotas.xlsx").write_bytes((path / "lecturas.xlsx").read_bytes())
+        real = community_batch.normalise_reading_source
+
+        def normalise(source, *args, **kwargs):
+            if source.name == "lecturas rotas.xlsx":
+                raise ValueError(f"{source.name}: no se reconoce la tabla de lecturas")
+            return real(source, *args, **kwargs)
+
+        with patch.object(community_batch, "normalise_reading_source", normalise):
+            entries = self.scan()
+        entry = entries["901 - CP Uno"]
+        self.assertEqual(community_batch.READY, entry.status, entry.reasons)
+        self.assertEqual(("lecturas rotas.xlsx",), entry.unreadable_readings)
+        self.assertIn("no se reconoce la tabla", " ".join(entry.reasons))
+        outcome = self.create(entries)[0]
+        self.assertEqual("created", outcome.status)
+        self.assertIn("Lecturas sin incorporar: lecturas rotas.xlsx", outcome.message)
 
     def test_creates_each_community_with_owners_readings_and_case(self):
         self.community("901 - CP Uno")

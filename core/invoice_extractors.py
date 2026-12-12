@@ -377,10 +377,28 @@ def invoice_header_numbers(text: str) -> tuple[str, ...]:
     return tuple(numbers.values())
 
 
+_WATER_CONCEPT_NUMBER = re.compile(r"^(?P<prefix>\d{6,})(?P<concept>AB|SC)(?P<suffix>\d{6,})$", re.IGNORECASE)
+
+
+def _same_water_bill(numbers: tuple[str, ...]) -> bool:
+    """El recibo del agua de Zaragoza numera cada concepto del mismo recibo.
+
+    La portada lleva el número del Ayuntamiento (…AB…) y el detalle el de
+    Ecociudad (…SC…), con las mismas cifras: es un único recibo de
+    abastecimiento y saneamiento, no dos facturas que haya que separar.
+    """
+    parts = [_WATER_CONCEPT_NUMBER.match(number.strip()) for number in numbers]
+    if len(parts) < 2 or not all(parts):
+        return False
+    return len({(m["prefix"], m["suffix"]) for m in parts}) == 1
+
+
 def batched_invoice_numbers(text: str) -> tuple[str, ...]:
     """Distingue facturas independientes de los dos conceptos de una portada conjunta."""
     numbers = invoice_header_numbers(text)
     if not numbers:
+        return ()
+    if _same_water_bill(numbers):
         return ()
     from document_classifier import is_totalenergies_dual_invoice
     if not is_totalenergies_dual_invoice(text):
@@ -742,7 +760,9 @@ def period_consumption(text: str, field_name: str):
             tariff_band = re.search(r'\bconsumo\s+(?:en\s+)?(?:p[1-6]|punta|llano|valle)\b', prefix)
             forbidden = (tariff_band or _HISTORICAL.search(_strip_accents(fragment).casefold()) or
                          (history_section and not explicit) or re.match(r'\s*/', line[number.end():]) or
-                         re.search(r'\b(?:precio|coste unitario|potencia)\b', prefix))
+                         re.search(r'\b(?:precio|coste unitario|potencia)\b', prefix) or
+                         # «30 m³ x 11,567 kWh»: lo que multiplica es el factor.
+                         (field_name == 'consumo_kwh' and re.search(r'm(?:3|³)\s*[x×]\s*$', prefix)))
             if forbidden:
                 excluded = True
             elif _CONSUMPTION.search(prefix):

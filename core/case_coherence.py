@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 
@@ -15,6 +15,30 @@ class Finding:
     message: str
     can_accept: bool = True
     accepted: bool = False
+    fingerprint: str = ''
+
+
+# Lo que el usuario mira al justificar un aviso sobre una factura.
+_REVIEWED_INVOICE_FIELDS = (
+    'tipo_suministro', 'proveedor', 'num_factura', 'cups_o_referencia', 'fecha_factura',
+    'fecha_inicio', 'fecha_fin', 'importe_total', 'termino_fijo', 'termino_variable',
+    'consumo_total', 'unidad_consumo',
+)
+
+
+# Estos se facturan por un consumo a lo largo de unos días; el resto son
+# servicios, que pueden ser de un solo día y de varios proveedores a la vez.
+_METERED_SUPPLIES = {'GAS', 'GASOLEO', 'COMBUSTIBLE', 'ELECTRICIDAD', 'AGUA'}
+
+
+def _is_metered(invoice):
+    return str(invoice['tipo_suministro']).upper() in _METERED_SUPPLIES
+
+
+def _fingerprint(key, message, invoices):
+    """Identifica los datos de un aviso: otros cambios no anulan su aceptación."""
+    data = [key, message, [[invoice[name] for name in _REVIEWED_INVOICE_FIELDS] for invoice in invoices]]
+    return hashlib.sha256(json.dumps(data, default=str).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -135,12 +159,18 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
     reviews = _read(con, case, f'coherence_reviews:{case_id}', [])
     if not isinstance(reviews, list):
         raise ValueError('El registro de decisiones de coherencia no es válido')
-    accepted = {r.get('key') for r in reviews if isinstance(r, dict) and r.get('signature') == signature and r.get('reason')}
+    reviews = [r for r in reviews if isinstance(r, dict) and r.get('reason')]
     findings = []
     notes = []
 
-    def add(key, message, can_accept=True):
-        findings.append(Finding(key, message, can_accept, can_accept and key in accepted))
+    def add(key, message, can_accept=True, basis=()):
+        fingerprint = _fingerprint(key, message, basis)
+        # Las decisiones antiguas sólo guardaban la firma de todo el expediente.
+        accepted = can_accept and any(
+            r.get('key') == key and (r.get('finding_signature') == fingerprint or r.get('signature') == signature)
+            for r in reviews
+        )
+        findings.append(Finding(key, message, can_accept, accepted, fingerprint))
 
     def uses_coefficients(concept):
         if concept.allocation_method != 'coefficient':
@@ -181,11 +211,13 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
                 f'Factura {invoice["num_factura"] or invoice["id_factura"]}: el inicio debe ser anterior al fin.', False)
             continue
         if start == end:
-            # Un servicio puntual (reparación, revisión) puede durar un día; en
-            # un suministro suele ser un error de lectura. Se pide confirmarlo.
-            add(f'invoice_single_day:{invoice["id_factura"]}',
-                f'Factura {invoice["num_factura"] or invoice["id_factura"]} de {invoice["tipo_suministro"]}: '
-                f'empieza y termina el {start}. Confirma que es un servicio puntual o corrige el período.')
+            # Un servicio puntual (reparación, revisión) dura un día y no hay
+            # nada que confirmar; en un suministro suele ser un error de lectura.
+            if _is_metered(invoice):
+                add(f'invoice_single_day:{invoice["id_factura"]}',
+                    f'Factura {invoice["num_factura"] or invoice["id_factura"]} de {invoice["tipo_suministro"]}: '
+                    f'empieza y termina el {start}. Confirma que es un servicio puntual o corrige el período.',
+                    basis=(invoice,))
             continue
         dated.append((invoice, start, end))
     for index, (first, start, end) in enumerate(dated):
@@ -195,12 +227,18 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
             a, b = (normalise_cups(r['cups_o_referencia']) for r in (first, second))
             if a and b and a != b:
                 continue
+            if not _is_metered(first):
+                # Dos proveedores distintos no se duplican entre sí.
+                providers = {str(r['proveedor'] or '').strip().casefold() for r in (first, second)}
+                if len(providers) == 2 and '' not in providers:
+                    continue
             if max(start, other_start) < min(end, other_end):
                 certainty = 'Solape' if a and b else 'Posible solape (falta identificar el punto de suministro)'
                 add(f'overlap:{first["id_factura"]}:{second["id_factura"]}',
                     f'{certainty}: {first["num_factura"] or first["id_factura"]} y '
                     f'{second["num_factura"] or second["id_factura"]} de {first["tipo_suministro"]}, '
-                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa duplicados, abonos o rectificaciones.')
+                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa duplicados, abonos o rectificaciones.',
+                    basis=(first, second))
 
     if not settings['comparisons']:
         notes.append('Consumos no comparados: declara qué suministro y contador son equivalentes y sus unidades. Agua general y ACS pueden medir consumos diferentes.')
@@ -242,15 +280,62 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
         tolerance = abs(billed) * Decimal(settings['consumption_tolerance_percent']) / 100
         message = f'{label}, {initial} a {final}: facturas {billed} {rule["invoice_unit"]}; viviendas {measured} {rule["reading_unit"]}; diferencia {difference}.'
         if difference > tolerance:
-            add(f'consumption_difference:{index}', message + f' Supera la tolerancia del {settings["consumption_tolerance_percent"]} %. Revisa lecturas, usos comunes o pérdidas.')
+            add(f'consumption_difference:{index}', message + f' Supera la tolerancia del {settings["consumption_tolerance_percent"]} %. Revisa lecturas, usos comunes o pérdidas.',
+                basis=selected)
         else:
             notes.append(message + ' Dentro de la tolerancia.')
     historical_findings, historical_notes = case_year_comparison.evaluate(
         con, case, profile, settings, invoices, owners, reference)
+    by_id = {str(invoice['id_factura']): invoice for invoice in invoices}
     for key, message in historical_findings:
-        add(key, message)
+        kind, identifier = key.split(':')[:2]
+        basis = (by_id[identifier],) if kind == 'historical_invoice' and identifier in by_id else ()
+        add(key, message, basis=basis)
     notes.extend(historical_notes)
     return CoherenceReport(signature, tuple(findings), tuple(notes))
+
+
+# Un hueco menor puede ser el ritmo normal de facturación (bimestral).
+_GAP_DAYS = 45
+
+
+def plausibility_warnings(con, case_id) -> tuple[str, ...]:
+    """Señales de que faltan datos. No bloquean: se confirman antes de las cartas."""
+    case = _case(con, case_id)
+    first, last = (date.fromisoformat(str(case[key])) for key in ('fecha_inicio', 'fecha_fin'))
+    warnings = []
+    for supply in ('GAS', 'ELECTRICIDAD', 'AGUA'):
+        intervals = []
+        for row in con.execute(
+            '''SELECT fecha_inicio,fecha_fin FROM facturas
+               WHERE id_comunidad=? AND id_periodo=? AND upper(tipo_suministro)=?''',
+            (case['id_comunidad'], case['id_periodo'], supply),
+        ):
+            try:
+                intervals.append((date.fromisoformat(str(row[0])), date.fromisoformat(str(row[1]))))
+            except ValueError:
+                continue
+        if not intervals:
+            continue
+        covered_until = first
+        gaps = []
+        for start, end in [*sorted(intervals), (last + timedelta(days=1), last + timedelta(days=1))]:
+            if (min(start, last + timedelta(days=1)) - covered_until).days > _GAP_DAYS:
+                gap_end = min(start - timedelta(days=1), last)
+                gaps.append(f'del {covered_until:%d/%m/%Y} al {gap_end:%d/%m/%Y}')
+            covered_until = max(covered_until, end + timedelta(days=1))
+        if gaps:
+            warnings.append(f'No hay facturas de {supply} ' + ' ni '.join(gaps) + '.')
+    billed, actual = con.execute(
+        'SELECT SUM(billed_cents),SUM(actual_cents) FROM owner_concept_results WHERE id_periodo=?',
+        (case['id_periodo'],),
+    ).fetchone()
+    if billed and actual is not None and billed > 0 and not billed / 2 <= actual <= billed * 2:
+        def euros(cents):
+            return f'{cents / 100:,.2f}'.translate(str.maketrans(',.', '.,')) + ' €'
+        warnings.append(f'El coste real que se reparte ({euros(actual)}) y lo cobrado ({euros(billed)}) '
+                        'difieren más del doble. Comprueba que no falten facturas o cuotas.')
+    return tuple(warnings)
 
 
 def save_settings(con, case_id, settings, coefficients=None):
@@ -283,7 +368,8 @@ def accept_finding(con, case_id, profile, key, reason, actor='usuario_local', *,
         raise ValueError('Este aviso debe corregirse o ya no corresponde a los datos actuales')
     case = _case(con, case_id)
     history = _read(con, case, f'coherence_reviews:{case_id}', [])
-    history.append(dict(key=key, signature=report.signature, reason=reason, actor=actor,
+    history.append(dict(key=key, signature=report.signature, finding_signature=finding.fingerprint,
+                        reason=reason, actor=actor,
                         reviewed_at=datetime.now(UTC).isoformat()))
     from database_backup import backup_connection
     backup_connection(con, reason='before_coherence_review')

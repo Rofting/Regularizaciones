@@ -101,7 +101,12 @@ def find_tax_ids(text: str) -> tuple[str, ...]:
 def profile_for_name(
     registry: Mapping[str, "ProviderProfile"], value: str,
 ) -> "ProviderProfile | None":
-    """Localiza un proveedor por clave, nombre visible o alias (sin acentos)."""
+    """Localiza un proveedor por clave, nombre visible o alias (sin acentos).
+
+    Quien confirma a mano escribe la razón social como la lee en la factura:
+    sin la descripción del servicio, o con la forma jurídica. Esas variantes
+    sólo valen si apuntan a un único proveedor del catálogo.
+    """
     wanted = _normalize_words(value)
     if not wanted:
         return None
@@ -109,7 +114,30 @@ def profile_for_name(
         names = (profile.key, profile.display_name, *profile.aliases)
         if any(_normalize_words(name) == wanted for name in names):
             return profile
-    return None
+    bare = _normalize_words(re.sub(
+        r"[\s,]+S\.?\s*(?:L\.?\s*U|L|A\.?\s*U|A)\.?\s*$", "", value.strip(), flags=re.IGNORECASE,
+    ))
+    if not bare:
+        return None
+
+    def names_it(profile: "ProviderProfile") -> bool:
+        if bare in (
+            _normalize_words(profile.key.replace("_", " ")),
+            _normalize_words(re.split(r"\s+[—–-]\s+", profile.display_name)[0]),
+        ):
+            return True
+        for alias in profile.aliases:
+            try:
+                if "\\" in alias and any(
+                    re.fullmatch(alias, text, re.IGNORECASE) for text in (bare, value.strip())
+                ):
+                    return True
+            except re.error:
+                continue
+        return False
+
+    matches = [profile for profile in registry.values() if names_it(profile)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _as_strings(value: object) -> tuple[str, ...]:

@@ -18,6 +18,7 @@ _MISSING_FIELD_CODE = "MISSING_REQUIRED_FIELD"
 _COUNTER_RESET_CODE = "COUNTER_RESET"
 _READING_ZERO_CODE = "READING_ZERO_REVIEW"
 _INVOICE_OUTSIDE_PERIOD_CODE = "INVOICE_OUTSIDE_PERIOD"
+OMITTED_BY_USER = "omitted_by_user"
 _CLASSIFICATION_REQUIRED_CODE = "DOCUMENT_CLASSIFICATION_REQUIRED"
 _ARCHIVED_SOURCE_DUPLICATE_CODE = "ARCHIVED_SOURCE_DUPLICATE"
 _ARCHIVED_SOURCE_MISSING_CODE = "ARCHIVED_SOURCE_MISSING"
@@ -1265,10 +1266,7 @@ def dismiss_invoice_outside_period(
                    WHERE id_factura=? AND id_periodo=?""",
                 (marker["id_factura"], marker["id_periodo"]),
             )
-        connection.execute(
-            "UPDATE source_documents SET status='not_applicable' WHERE id_document=?",
-            (issue["id_document"],),
-        )
+        _mark_omitted(connection, issue["id_document"])
         dismissed = _issue_row(connection, issue_id)
     return review_issue_from_row(dismissed)
 
@@ -1287,8 +1285,9 @@ def ignore_source_document(
     que sólo sirve de consulta bloqueaban el expediente entero: sus incidencias
     eran obligatorias y no había forma de saltarlas. Omitir cierra todas sus
     incidencias abiertas y marca el documento como ignorado, de modo que deja
-    de contar como fuente pendiente de aplicar. El archivo y sus extracciones
-    se conservan, así que la decisión es reversible reanalizando la fuente.
+    de contar como fuente pendiente de aplicar. Si ya había aportado facturas
+    al período, dejan de contar. El archivo, sus extracciones y la factura se
+    conservan, así que la decisión es reversible reanalizando la fuente.
 
     Devuelve cuántas incidencias se han cerrado.
     """
@@ -1325,11 +1324,49 @@ def ignore_source_document(
                WHERE id_document=? AND status='open'""",
             (document_id,),
         )
-        connection.execute(
-            "UPDATE source_documents SET status='not_applicable' WHERE id_document=?",
-            (document_id,),
-        )
+        _detach_source_invoices(connection, case_id, document_id)
+        _mark_omitted(connection, document_id)
     return len(issues)
+
+
+def _mark_omitted(connection: sqlite3.Connection, document_id: int) -> None:
+    """La decisión es del gestor: volver a añadir el archivo no la deshace."""
+    connection.execute(
+        """UPDATE source_documents SET status='not_applicable',
+               eligibility_status='not_applicable',eligibility_reason=?
+           WHERE id_document=?""",
+        (OMITTED_BY_USER, document_id),
+    )
+
+
+def _detach_source_invoices(
+    connection: sqlite3.Connection, case_id: int, document_id: int,
+) -> None:
+    """Saca del período las facturas que sólo respalda la fuente omitida."""
+    base = f"source_document:{document_id}"
+    rows = connection.execute(
+        """SELECT DISTINCT processed.id_factura,cases.id_periodo
+           FROM archivos_procesados AS processed
+           JOIN regularization_cases AS cases ON cases.id_case=?
+           WHERE processed.nombre_archivo IN (?,?,?) AND processed.id_factura IS NOT NULL""",
+        (case_id, base, f"{base}:GAS", f"{base}:MANTENIMIENTO"),
+    ).fetchall()
+    for row in rows:
+        # Otra copia vigente de la misma factura la sigue justificando.
+        other = connection.execute(
+            """SELECT 1 FROM archivos_procesados AS processed
+               JOIN source_documents AS d ON processed.nombre_archivo IN (
+                    'source_document:' || d.id_document,
+                    'source_document:' || d.id_document || ':GAS',
+                    'source_document:' || d.id_document || ':MANTENIMIENTO')
+               WHERE processed.id_factura=? AND d.id_document<>? AND d.status<>'not_applicable'""",
+            (row["id_factura"], document_id),
+        ).fetchone()
+        if other is None:
+            connection.execute(
+                "UPDATE facturas SET id_periodo=NULL WHERE id_factura=? AND id_periodo=?",
+                (row["id_factura"], row["id_periodo"]),
+            )
 
 
 def restore_ignored_source(
@@ -1338,7 +1375,8 @@ def restore_ignored_source(
     """Devuelve al circuito una fuente omitida, para volver a analizarla."""
     with _transaction(connection):
         connection.execute(
-            """UPDATE source_documents SET status='registered'
+            """UPDATE source_documents SET status='registered',
+                   eligibility_status='pending',eligibility_reason=NULL
                WHERE id_document=? AND id_case=? AND status='not_applicable'""",
             (document_id, case_id),
         )

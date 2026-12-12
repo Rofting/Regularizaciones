@@ -227,6 +227,116 @@ class ExpedientFlowTest(unittest.TestCase):
         )
         self.assertEqual(("123.45", "high", "synthetic:total:v1"), tuple(stored))
 
+    def _clean_invoice_analysis(self):
+        return SourceAnalysis.invoice(
+            {
+                "tipo_suministro": "GAS",
+                "fecha_factura": "2026-01-31",
+                "fecha_inicio": "2026-01-01",
+                "fecha_fin": "2026-01-31",
+                "num_factura": "OMIT-1",
+                "proveedor": "SINTETICA",
+                "importe_total": "123.45",
+            },
+            provider_key="SYNTHETIC",
+        )
+
+    def _add_clean_invoice(self):
+        return case_ingestion.add_analysed_document_to_case(
+            self.connection,
+            self.case.id_case,
+            source_path=self.source_path,
+            archive_root=self.archive_root,
+            analysis=self._clean_invoice_analysis(),
+        )
+
+    def _invoice_period(self):
+        return self.connection.execute(
+            "SELECT id_periodo FROM facturas WHERE num_factura='OMIT-1'",
+        ).fetchone()[0]
+
+    def test_omitting_a_source_removes_its_invoice_and_it_stays_out(self):
+        document_id = self._add_clean_invoice().document.id_document
+        self.assertIsNotNone(self._invoice_period())
+
+        document_review.ignore_source_document(
+            self.connection, self.case.id_case, document_id,
+            reason="No corresponde", dismissed_by="usuario_local",
+        )
+
+        self.assertIsNone(self._invoice_period())
+        case_ingestion.auto_apply_case_sources(self.connection, self.case.id_case)
+        self._add_clean_invoice()
+        self.assertEqual(0, case_ingestion.ensure_pending_source_issues(
+            self.connection, self.case.id_case,
+        ))
+        self.assertIsNone(self._invoice_period())
+        self.assertEqual("not_applicable", self.connection.execute(
+            "SELECT status FROM source_documents WHERE id_document=?", (document_id,),
+        ).fetchone()[0])
+
+    def test_reanalysing_recovers_an_omitted_source(self):
+        document_id = self._add_clean_invoice().document.id_document
+        document_review.ignore_source_document(
+            self.connection, self.case.id_case, document_id,
+            reason="Error al omitir", dismissed_by="usuario_local",
+        )
+
+        case_ingestion.reanalyze_case_documents(
+            self.connection, self.case.id_case,
+            analyser=lambda _path: self._clean_invoice_analysis(),
+            archive_root=self.archive_root,
+        )
+        case_ingestion.auto_apply_case_sources(self.connection, self.case.id_case)
+
+        self.assertIsNotNone(self._invoice_period())
+
+    def _ingest_without_profile(self, start, end):
+        with patch("case_ingestion._active_modules_for_case", return_value=None):
+            result = case_ingestion.add_analysed_document_to_case(
+                self.connection,
+                self.case.id_case,
+                source_path=self.source_path,
+                archive_root=self.archive_root,
+                analysis=SourceAnalysis.invoice(
+                    {
+                        "tipo_suministro": "GAS",
+                        "fecha_inicio": start,
+                        "fecha_fin": end,
+                        "importe_total": "123.45",
+                    },
+                    provider_key="SYNTHETIC",
+                    field_evidence={
+                        "importe_total": FieldEvidence(
+                            value="123.45", confidence="high", source="text",
+                            locator={"fragment": "Total 123,45 EUR"},
+                            rule_id="synthetic:total:v1",
+                        ),
+                    },
+                ),
+            )
+        return self.connection.execute(
+            """SELECT eligibility_status,eligibility_reason
+                 FROM source_documents WHERE id_document=?""",
+            (result.document.id_document,),
+        ).fetchone()
+
+    def test_invoice_outside_the_period_needs_review_even_without_a_profile(self):
+        stored = self._ingest_without_profile("2024-01-01", "2024-01-31")
+
+        self.assertEqual(("review_required", "period_outside_case"), tuple(stored))
+        self.assertEqual(0, self.connection.execute(
+            "SELECT COUNT(*) FROM facturas",
+        ).fetchone()[0])
+
+    def test_unreadable_invoice_dates_need_review_instead_of_being_applied(self):
+        stored = self._ingest_without_profile("31/01/2026", "2026-01-31")
+
+        self.assertEqual(("review_required", "period_unknown"), tuple(stored))
+        self.assertEqual(0, self.connection.execute(
+            "SELECT COUNT(*) FROM facturas",
+        ).fetchone()[0])
+
     def test_invoice_for_inactive_module_is_archived_without_affecting_case(self):
         with patch(
             "case_ingestion._active_modules_for_case", return_value=("GAS",),
@@ -581,6 +691,7 @@ class ExpedientFlowTest(unittest.TestCase):
         self.assertNotEqual("validated", self.document_status(document))
 
     def test_counter_decrease_is_carried_forward_without_negative_use(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
         final = self.connection.execute(
@@ -591,6 +702,7 @@ class ExpedientFlowTest(unittest.TestCase):
         self.assertEqual("validated", self.document_status(document))
 
     def test_normalized_owner_code_allows_automatic_decrease_carry_forward(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
         self.connection.execute(
             "UPDATE propietarios SET codigo_vivienda='A.' WHERE id_comunidad=?",
@@ -607,6 +719,54 @@ class ExpedientFlowTest(unittest.TestCase):
         ).fetchone()[0])
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
         self.assertEqual("validated", self.document_status(document))
+
+    def test_closing_reading_decrease_requires_an_approved_estimate(self):
+        document = self.add_confirmed_reading(final=5)  # 31/01/2026 cierra el expediente
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+
+        issues = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(["COUNTER_RESET"], [issue.code for issue in issues])
+        self.assertEqual("100 -> 5", issues[0].detected_value)
+        final = self.connection.execute(
+            "SELECT valor_acumulado,estado FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()
+        self.assertEqual((5.0, "contador_averiado"), tuple(final))
+        self.assertNotEqual("validated", self.document_status(document))
+
+        document_review.approve_counter_reset_estimate(
+            self.connection, issues[0].id_issue, consumption="7",
+            reason="Contador sustituido", approved_by="gestor",
+        )
+
+        final = self.connection.execute(
+            """SELECT valor_acumulado,estado,metodo_estimacion FROM lecturas_vecino
+               WHERE fecha_lectura='2026-01-31'"""
+        ).fetchone()
+        self.assertEqual((107.0, "estimado", "counter_reset_manual"), tuple(final))
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        # Reaplicar la fuente respeta la estimación aprobada y la valida.
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        self.assertEqual(107.0, self.connection.execute(
+            "SELECT valor_acumulado FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()[0])
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        self.assertEqual("validated", self.document_status(document))
+
+    def test_closing_reading_decrease_can_be_carried_forward_with_approval(self):
+        document = self.add_confirmed_reading(final=5)
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+
+        approved = document_review.carry_forward_counter_resets_for_source(
+            self.connection, case_id=self.case.id_case, document_id=document.id_document,
+            reason="Sin datos del contador nuevo", approved_by="gestor",
+        )
+
+        self.assertEqual(1, approved)
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        final = self.connection.execute(
+            "SELECT valor_acumulado,approved_by FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()
+        self.assertEqual((100.0, "gestor"), tuple(final))
 
     def test_unmatched_owner_reading_retries_after_owner_resolution(self):
         document = self.add_confirmed_reading()

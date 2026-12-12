@@ -393,7 +393,10 @@ def _onboarding_configuration(
     configured_modules = _string_tuple(
         value["active_modules"], "onboarding_configuration.active_modules"
     )
-    if configured_modules != active_modules:
+    # El alta decide los servicios con contador; el perfil puede sumar los
+    # módulos de facturas del modelo del despacho (gas, luz, agua, otros).
+    meter_modules = tuple(module for module in active_modules if module in {"ACS", "CALEFACCION"})
+    if configured_modules != meter_modules:
         raise ValueError(
             "onboarding_configuration.active_modules no coincide con el perfil"
         )
@@ -451,7 +454,7 @@ def _onboarding_configuration(
         ):
             raise ValueError(f"Binding de lectura no válido para {binding.get('module')}")
         bound_modules.append(binding["module"])
-    if tuple(bound_modules) != active_modules:
+    if tuple(bound_modules) != meter_modules:
         raise ValueError("Cada módulo activo debe tener un binding de lectura")
     invoice_decisions = value.get("invoice_decisions", [])
     if not isinstance(invoice_decisions, list):
@@ -617,14 +620,22 @@ def validate_profile_payload(payload: Mapping[str, Any], project_root: Path) -> 
             "Todo perfil de onboarding debe declarar un workbook_layout canónico no vacío"
         )
     workbook_layout = _workbook_layout(layout_payload)
+    # La plantilla mínima del alta tiene conceptos y celdas fijos; el modelo
+    # del despacho trae los suyos (con gas, luz, agua y otros gastos) y se
+    # valida como cualquier perfil.
+    canonical_onboarding = (
+        onboarding_configuration
+        if set(active_modules) <= {"ACS", "CALEFACCION"}
+        else {}
+    )
     _validate_onboarding_concepts(
-        onboarding_configuration, active_modules, concepts
+        canonical_onboarding, active_modules, concepts
     )
     _validate_onboarding_parameter_cells(
-        onboarding_configuration, active_modules, workbook_layout
+        canonical_onboarding, active_modules, workbook_layout
     )
     _validate_onboarding_bootstrap_marker(
-        onboarding_configuration, workbook_layout
+        canonical_onboarding, workbook_layout
     )
     return ExcelProfile(
         key=profile_key,
