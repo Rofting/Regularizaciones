@@ -188,6 +188,27 @@ def _eligible_owners(
     ).fetchall())
 
 
+def _invoices_without_issue_date(connection, case, profile) -> list[str]:
+    """Facturas de suministro sin fecha de emisión.
+
+    El Excel la necesita en cada fila y el ejercicio de las reparaciones se
+    decide por ella; sin este aviso el fallo sólo aparecía al generar el libro.
+    """
+    if case["id_periodo"] is None:
+        return []
+    modules = [m for m in ("GAS", "ELECTRICIDAD", "AGUA") if m in profile.active_modules]
+    if not modules:
+        return []
+    rows = connection.execute(
+        f"""SELECT tipo_suministro,num_factura,id_factura FROM facturas
+            WHERE id_comunidad=? AND id_periodo=? AND tipo_suministro IN ({",".join("?" * len(modules))})
+              AND (fecha_factura IS NULL OR TRIM(fecha_factura)='')
+            ORDER BY fecha_inicio,id_factura""",
+        (case["id_comunidad"], case["id_periodo"], *modules),
+    ).fetchall()
+    return [f"{row['tipo_suministro']} {row['num_factura'] or '#' + str(row['id_factura'])}" for row in rows]
+
+
 def _invoices_without_breakdown(connection, case, profile) -> list[str]:
     """Facturas de suministro con importe y sin fijo ni variable.
 
@@ -436,6 +457,13 @@ def evaluate_case_readiness(
                         "UNCONFIRMED_FIXED_COSTS", "excel",
                         fixed_costs.inherited_cost_message(findings), "review_fixed_costs", len(findings),
                     ))
+        undated = _invoices_without_issue_date(connection, case, profile)
+        if undated:
+            blockers.append(ReadinessBlocker(
+                "INVOICE_WITHOUT_DATE", "excel",
+                "Sin fecha de factura: " + "; ".join(undated[:5]) + ("…" if len(undated) > 5 else ""),
+                "review_sources", len(undated),
+            ))
         unsplit = _invoices_without_breakdown(connection, case, profile)
         if unsplit:
             blockers.append(ReadinessBlocker(

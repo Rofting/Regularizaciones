@@ -1041,6 +1041,33 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         ).fetchone()
         self.assertEqual(599.0, final["valor_acumulado"])
 
+    def test_omitting_a_readings_file_removes_only_what_it_alone_supported(self):
+        self._prepare_zero_chain_case()
+        first = self._reading_document([("2025-07-31", 579, "2025-11-30", 590)])
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, first.id_document)
+        second = self._reading_document([("2025-11-30", 590, "2026-01-31", 599)])
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, second.id_document)
+
+        def dates():
+            return [row["fecha_lectura"] for row in self.connection.execute(
+                """SELECT fecha_lectura FROM lecturas_vecino l
+                   JOIN propietarios p USING(id_propietario)
+                   WHERE p.codigo_vivienda='B' ORDER BY fecha_lectura"""
+            )]
+
+        self.assertEqual(["2025-07-31", "2025-11-30", "2026-01-31"], dates())
+        document_review.ignore_source_document(
+            self.connection, self.case.id_case, first.id_document,
+            reason="Informe equivocado", dismissed_by="gestor",
+        )
+        # La de 30/11 la respalda también el segundo informe.
+        self.assertEqual(["2025-11-30", "2026-01-31"], dates())
+        document_review.ignore_source_document(
+            self.connection, self.case.id_case, second.id_document,
+            reason="Informe equivocado", dismissed_by="gestor",
+        )
+        self.assertEqual([], dates())
+
     def test_confirming_zeroes_preserves_an_approved_counter_reset_reading(self):
         self.connection.execute(
             """UPDATE regularization_cases

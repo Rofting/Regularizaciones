@@ -550,7 +550,8 @@ def _convert_letter_to_pdf(document: Path, output_directory: Path) -> tuple[Path
                 [str(executable), "--headless", f"-env:UserInstallation={profile}",
                  "--convert-to", "pdf:writer_pdf_Export", "--outdir", str(output_directory),
                  str(document)],
-                capture_output=True, text=True, timeout=90, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=90, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"No se pudo convertir la carta a PDF: {error}") from error

@@ -143,6 +143,29 @@ class CaseReadinessTest(unittest.TestCase):
         self.connection.commit()
         self.assertEqual([], pending())
 
+    def test_supply_invoice_without_issue_date_is_flagged_before_the_excel(self):
+        from types import SimpleNamespace
+        from case_readiness import _case, _invoices_without_issue_date
+
+        profile = SimpleNamespace(active_modules=("GAS", "ACS"))
+        invoice = self.connection.execute(
+            """INSERT INTO facturas
+               (id_comunidad,id_periodo,tipo_suministro,num_factura,fecha_inicio,fecha_fin,importe_total)
+               VALUES (?,?,'GAS','G-7','2025-09-01','2025-09-30',80)""",
+            (self.community_id, self.period_id),
+        ).lastrowid
+        self.connection.commit()
+
+        pending = lambda: _invoices_without_issue_date(
+            self.connection, _case(self.connection, self.case_id), profile)
+        self.assertEqual(["GAS G-7"], pending())
+
+        self.connection.execute(
+            "UPDATE facturas SET fecha_factura='2025-10-05' WHERE id_factura=?", (invoice,),
+        )
+        self.connection.commit()
+        self.assertEqual([], pending())
+
     def test_case_without_owners_is_not_excel_ready_even_without_open_issues(self):
         self._register_profile("equal")
         from case_readiness import evaluate_case_readiness

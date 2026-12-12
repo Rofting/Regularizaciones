@@ -211,7 +211,8 @@ class LibreOfficeRecalculator:
             try:
                 completed = subprocess.run(
                     [str(executable), f"-env:UserInstallation={Path(profile_root).resolve().as_uri()}", "--version"],
-                    capture_output=True, text=True, timeout=self._timeout_seconds, check=False,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=self._timeout_seconds, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise RecalculationError(f"No se pudo consultar la versión de LibreOffice: {error}") from error
@@ -266,6 +267,8 @@ class LibreOfficeRecalculator:
                         command,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=self._timeout_seconds,
                         check=False,
                     )

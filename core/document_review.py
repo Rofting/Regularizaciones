@@ -1517,8 +1517,65 @@ def ignore_source_document(
             (document_id,),
         )
         _detach_source_invoices(connection, case_id, document_id)
+        _detach_source_readings(connection, document_id)
         _mark_omitted(connection, document_id)
     return len(issues)
+
+
+def _detach_source_readings(connection: sqlite3.Connection, document_id: int) -> None:
+    """Retira las lecturas que sólo respalda la fuente omitida.
+
+    Un informe de lecturas omitido seguía alimentando el reparto con lo que
+    ya había aplicado. Se quitan las lecturas que salieron únicamente de él y
+    que nadie ha aprobado a mano; las que además respalda otro documento o
+    llevan una aprobación del gestor se conservan. Las lecturas conservadas
+    de después se recalculan con lo que queda.
+    """
+    observations = connection.execute(
+        """SELECT id_observation,id_propietario,tipo,effective_reading_id
+           FROM reading_observations WHERE id_document=?""",
+        (document_id,),
+    ).fetchall()
+    if not observations:
+        return
+    connection.execute(
+        """DELETE FROM counter_reset_targets WHERE id_issue IN
+           (SELECT id_issue FROM review_issues WHERE id_document=?)""",
+        (document_id,),
+    )
+    touched: set[tuple[int, str]] = set()
+    for observation in observations:
+        reading_id = observation["effective_reading_id"]
+        touched.add((int(observation["id_propietario"]), str(observation["tipo"])))
+        if reading_id is None:
+            continue
+        supported_elsewhere = connection.execute(
+            """SELECT 1 FROM reading_observations o
+               LEFT JOIN source_documents d ON d.id_document=o.id_document
+               WHERE o.effective_reading_id=? AND o.id_document IS NOT ?
+                 AND (d.id_document IS NULL OR d.status<>'not_applicable')""",
+            (reading_id, document_id),
+        ).fetchone()
+        reading = connection.execute(
+            "SELECT approved_by FROM lecturas_vecino WHERE id_lectura=?", (reading_id,),
+        ).fetchone()
+        if supported_elsewhere or reading is None or str(reading["approved_by"] or "").strip():
+            continue
+        connection.execute(
+            "UPDATE reading_observations SET effective_reading_id=NULL WHERE effective_reading_id=?",
+            (reading_id,),
+        )
+        connection.execute(
+            "UPDATE reading_observations SET previous_reading_id=NULL WHERE previous_reading_id=?",
+            (reading_id,),
+        )
+        connection.execute("DELETE FROM counter_reset_targets WHERE initial_reading_id=? OR final_reading_id=?",
+                           (reading_id, reading_id))
+        connection.execute("DELETE FROM lecturas_vecino WHERE id_lectura=?", (reading_id,))
+    connection.execute("DELETE FROM reading_observations WHERE id_document=?", (document_id,))
+    from importar_lecturas_metrigest import refresh_carry_forward_readings
+    for owner_id, service in touched:
+        refresh_carry_forward_readings(connection, owner_id, service)
 
 
 def _mark_omitted(connection: sqlite3.Connection, document_id: int) -> None:
