@@ -1480,5 +1480,30 @@ class ProviderLearningTest(unittest.TestCase):
         self.assertIsNone(result.provider_key)
         self.assertEqual("Talleres Pepe", result.candidates["proveedor"])
 
+    def test_provider_outside_the_catalog_is_learned_from_its_tax_id(self):
+        first = self.analyse(self.INVOICE.format(n=6), "f.pdf", forced_provider="Talleres Pepe")
+        self.assertEqual("Talleres Pepe", first.candidates["proveedor"])
+        self.assertEqual(
+            {"A95758389": "Talleres Pepe"}, source_analysis.load_custom_issuers(self.connection),
+        )
+
+        # La siguiente factura del mismo emisor ya no pide confirmación.
+        later = self.analyse(self.INVOICE.format(n=7), "g.pdf")
+        self.assertEqual("Talleres Pepe", later.candidates["proveedor"])
+        self.assertEqual("provider_learned", later.disposition)
+        self.assertIsNone(later.provider_key)
+
+    def test_a_learned_issuer_is_not_renamed_by_a_later_confirmation(self):
+        self.analyse(self.INVOICE.format(n=8), "h.pdf", forced_provider="Talleres Pepe")
+        self.analyse(self.INVOICE.format(n=9), "i.pdf", forced_provider="Otro nombre")
+        self.assertEqual(
+            {"A95758389": "Talleres Pepe"}, source_analysis.load_custom_issuers(self.connection),
+        )
+
+    def test_ambiguous_tax_ids_do_not_teach_a_custom_issuer(self):
+        text = self.INVOICE.format(n=10) + " Distribuidora CIF B50000009"
+        self.analyse(text, "j.pdf", forced_provider="Talleres Pepe")
+        self.assertEqual({}, source_analysis.load_custom_issuers(self.connection))
+
 if __name__ == "__main__":
     unittest.main()

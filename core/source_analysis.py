@@ -442,6 +442,71 @@ def _community_tax_ids(connection: sqlite3.Connection | None) -> set[str]:
     return result
 
 
+def load_custom_issuers(connection: sqlite3.Connection | None) -> dict[str, str]:
+    """CIF -> nombre de los emisores fuera del catálogo ya confirmados a mano."""
+    if connection is None:
+        return {}
+    try:
+        rows = connection.execute("SELECT tax_id, provider_name FROM provider_custom_issuers").fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _issuer_tax_id_candidates(
+    connection: sqlite3.Connection, text: str, registry: Mapping[str, ProviderProfile],
+) -> list[str]:
+    """CIF del emisor: ni de comunidad ni del despacho ni de un proveedor del catálogo."""
+    communities = _community_tax_ids(connection)
+    owners = {tax_id for profile in registry.values() for tax_id in profile.tax_ids}
+    owners.update(load_learned_tax_ids(connection))
+    identity, _ = issuer_identity_text(text)
+    return [
+        tax_id for tax_id in find_tax_ids(identity)
+        if not tax_id.startswith("H") and tax_id not in communities and tax_id not in owners
+    ]
+
+
+def learn_custom_issuer(
+    connection: sqlite3.Connection | None, text: str, provider_name: str,
+    registry: Mapping[str, ProviderProfile],
+) -> str | None:
+    """Recuerda el proveedor que el gestor confirmó cuando no está en el catálogo.
+
+    Sólo se aprende si el texto trae exactamente un CIF de emisor posible y
+    ese CIF no estaba ya asociado a otro nombre: una factura que menciona
+    también a otra empresa no debe enseñar un CIF ajeno.
+    """
+    name = provider_name.strip()
+    if connection is None or not name:
+        return None
+    candidates = _issuer_tax_id_candidates(connection, text, registry)
+    if len(candidates) != 1 or candidates[0] in load_custom_issuers(connection):
+        return None
+    try:
+        connection.execute(
+            "INSERT OR IGNORE INTO provider_custom_issuers(tax_id,provider_name,source) VALUES (?,?,'manual')",
+            (candidates[0], name),
+        )
+    except sqlite3.OperationalError:
+        return None
+    return candidates[0]
+
+
+def known_custom_issuer(
+    connection: sqlite3.Connection | None, text: str, registry: Mapping[str, ProviderProfile],
+) -> str | None:
+    """Nombre confirmado antes para el emisor de este texto, si es uno solo."""
+    known = load_custom_issuers(connection)
+    if not known:
+        return None
+    names = {
+        known[tax_id]
+        for tax_id in _issuer_tax_id_candidates(connection, text, registry) if tax_id in known
+    }
+    return next(iter(names)) if len(names) == 1 else None
+
+
 def learn_issuer_tax_id(
     connection: sqlite3.Connection | None,
     text: str,
@@ -814,6 +879,11 @@ def analyse_pdf_pipeline(
         match = (ProviderMatch(confirmed.key, "high", "provider:manual:v1", (forced_provider,))
                  if confirmed is not None else None)
         uncertain = False
+    learned_name = None
+    if match is None and forced_provider:
+        learn_custom_issuer(connection, extraction.text, forced_provider, provider_registry)
+    elif match is None and not forced_provider:
+        learned_name = known_custom_issuer(connection, extraction.text, provider_registry)
     if uncertain:
         suggested = provider_registry[match.provider_key].display_name
         message = f'El lector propone {suggested}, pero el emisor solo tiene una coincidencia aproximada o depende del nombre del archivo. Confirma el proveedor.'
@@ -829,12 +899,14 @@ def analyse_pdf_pipeline(
         if is_totalenergies_dual_invoice(generic_text):
             return _mixed_energy_analysis(locator, generic_text)
         bundle = extract_invoice_fields(generic_profile, generic_text)
-        return SourceAnalysis.invoice(
-            {"proveedor": forced_provider} if forced_provider else None,
+        generic = SourceAnalysis.invoice(
+            {"proveedor": forced_provider or learned_name} if (forced_provider or learned_name) else None,
             confidence="medium",
             locator=locator,
             field_evidence=bundle.fields,
         )
+        # Un emisor ya confirmado a mano antes no vuelve a pedir confirmación.
+        return replace(generic, disposition="provider_learned") if learned_name else generic
     if match.confidence == "high" and match.rule_id != "provider:tax-id:v1":
         learn_issuer_tax_id(
             connection, extraction.text, match.provider_key, provider_registry,

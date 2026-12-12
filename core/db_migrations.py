@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 
-CURRENT_SCHEMA_VERSION = 23
+CURRENT_SCHEMA_VERSION = 24
 
 
 MIGRATION_1_SQL = (
@@ -955,6 +955,21 @@ def _migration_23(connection: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_24(connection: sqlite3.Connection) -> None:
+    """Emisores que no están en el catálogo y que el gestor ya confirmó a mano.
+
+    El catálogo no los conoce, así que su CIF no puede apuntar a un perfil:
+    se guarda con el nombre que se confirmó para reconocerlos en las
+    siguientes facturas sin volver a preguntar.
+    """
+    connection.execute("""CREATE TABLE IF NOT EXISTS provider_custom_issuers (
+        tax_id TEXT PRIMARY KEY,
+        provider_name TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        learned_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )""")
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migration_1,
     2: _migration_2,
@@ -979,6 +994,7 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     21: _migration_21,
     22: _migration_22,
     23: _migration_23,
+    24: _migration_24,
 }
 
 

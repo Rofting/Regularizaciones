@@ -67,6 +67,26 @@ class ScanWorkflowTest(unittest.TestCase):
         case_ingestion.finalize_case_source_intake(self.con,self.case.id_case)
         return document_review.list_open_issues(self.con,self.case.id_case)
 
+    def test_confirmed_supplier_outside_the_catalog_is_not_asked_again(self):
+        def invoice(filename, month):
+            self.path = self.root / filename
+            write_pdf(self.path, [['Taller de Prueba SL', 'CIF B00000018', 'FACTURA',
+                f'Número de factura: QA202600{month}', f'Fecha de factura: 25/0{month}/2026',
+                f'Periodo de facturación: del 01/0{month}/2026 al 25/0{month}/2026',
+                'Base imponible: 100,00 EUR', 'IVA: 21,00 EUR', 'TOTAL FACTURA: 121,00 EUR']])
+
+        invoice('primera.pdf', 3)
+        self.analyse(forced_provider='Taller de Prueba SL')  # confirmación del gestor
+        invoice('segunda.pdf', 4)
+        analysis = self.analyse()
+        self.assertEqual('provider_learned', analysis.disposition)
+        issues = self.ingest(analysis)
+        self.assertFalse([issue for issue in issues if issue.code == 'PROVIDER_UNKNOWN'])
+        reason = self.con.execute(
+            "SELECT eligibility_reason FROM source_documents WHERE original_name='segunda.pdf'"
+        ).fetchone()[0]
+        self.assertNotEqual('provider_unknown', reason)
+
     def test_filename_cannot_assign_or_teach_a_supplier(self):
         from lector_pdf import procesar_archivo
         from source_analysis import load_learned_tax_ids
@@ -84,7 +104,11 @@ class ScanWorkflowTest(unittest.TestCase):
                     self.assertEqual('Tiersan', analysis.candidates['proveedor'])
                     classic = procesar_archivo(str(self.path), 'ALBA', proveedores=CATALOG)
                     self.assertEqual('PROVEEDOR_DUDOSO', classic.get('motivo'))
-                    manual = self.analyse(forced_provider='Taller de Prueba SL')
+                    # Sin conexión: la confirmación de ejemplo no debe enseñar nada a la base.
+                    manual = analyse_pdf_pipeline(
+                        self.path, connection=None, community_code='ALBA', providers=CATALOG,
+                        forced_provider='Taller de Prueba SL',
+                    )
                     self.assertEqual('Taller de Prueba SL', manual.candidates['proveedor'])
                 self.assertNotIn('B00000018', load_learned_tax_ids(self.con))
                 issues = self.ingest(analysis)

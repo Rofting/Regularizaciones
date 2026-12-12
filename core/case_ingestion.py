@@ -339,6 +339,7 @@ def _persist_analysis(
         eligibility_status, eligibility_reason = "review_required", "document_unknown"
     elif (
         analysis.kind == "invoice" and analysis.field_evidence and not analysis.provider_key
+        and analysis.disposition != "provider_learned"
         and not _manual_provider(connection, document.id_document)
     ):
         eligibility_status, eligibility_reason = "review_required", "provider_unknown"
