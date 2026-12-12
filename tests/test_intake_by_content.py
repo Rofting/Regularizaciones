@@ -87,6 +87,36 @@ class IntakeByContentTest(unittest.TestCase):
         self.assertIn("658 por CIF", proposal.reason_for(conflict))
         self.assertIn("Sin código", proposal.reason_for(unknown))
 
+    def test_files_in_a_no_community_folder_are_identified_only_by_their_content(self):
+        folder = self.inbox / "Sin_Comunidad"
+        folder.mkdir()
+
+        def pdf(name, *lines):
+            path = folder / name
+            write_pdf(path, [lines])
+            return path
+
+        by_cif = pdf("factura_luz.pdf", f"Cliente: Comunidad de propietarios CIF {CIF_658}")
+        # El código del nombre no cuenta en esa carpeta: sólo el contenido.
+        by_name = pdf("701_gas.pdf", "Factura gas sin CIF de comunidad")
+        blank = pdf("presupuesto.pdf", "Presupuesto sin datos de comunidad")
+        # Un CIF que no es de comunidad de propietarios no atrae facturas ajenas.
+        company = gestor_bd.obtener_o_crear_comunidad(self.connection, "631", "CP 631", cif="B72733520")
+        expedient_service.create_case(
+            self.connection, company, name="Año 2026",
+            start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+        supplier = pdf("factura_proveedor.pdf", "Factura mantenimiento", "Emisor CIF B72733520")
+
+        proposal = community_discovery.build_global_intake(
+            sorted(folder.iterdir()), connection=self.connection)
+
+        groups = {group.community_code: group for group in proposal.groups}
+        self.assertEqual({"658"}, set(groups))
+        self.assertEqual((by_cif,), groups["658"].source_paths)
+        self.assertIn(f"CIF: {CIF_658} de la comunidad 658", dict(groups["658"].evidence)[by_cif])
+        self.assertEqual({by_name, blank, supplier}, set(proposal.unassigned_paths))
+        self.assertIn("sin comunidad", proposal.reason_for(by_name))
+
     def test_adding_to_a_case_sets_aside_files_of_another_community_by_content(self):
         by_cif = self.pdf("factura_luz.pdf", f"Cliente CIF {CIF_658}")
         conflict = self.pdf("701_gas.pdf", f"Cliente CIF {CIF_658}")

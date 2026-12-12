@@ -178,17 +178,23 @@ def _known_community_cifs(connection: sqlite3.Connection) -> dict[str, str]:
 
 def identify_source(
     path: Path, connection: sqlite3.Connection | None = None, *, include_archived: bool = True,
+    content_only: bool = False,
 ) -> SourceIdentity:
     """Reúne evidencias de comunidad y sólo asigna si todas coinciden.
 
     Evidencias: código en el nombre o la carpeta, el mismo archivo ya archivado
     en un expediente, CUPS confirmado y CIF de comunidad en el texto (de la
     caché de texto). Contradicción o ausencia de evidencias: sin asignar.
+
+    Con ``content_only`` el nombre y la carpeta no cuentan (un archivo que el
+    operador dejó en «sin comunidad») y sólo valen pruebas del contenido, con
+    el CIF restringido a los de comunidad de propietarios (letra H): el CIF de
+    una empresa mal dado de alta como comunidad no debe atraer sus facturas.
     """
     path = Path(path)
     votes: dict[str, list[str]] = defaultdict(list)
     learned = None
-    code = code_from_path(path)
+    code = None if content_only else code_from_path(path)
     if code:
         votes[code].append(f"nombre: «{path.name}» indica {code}")
     if connection is None or not path.is_file():
@@ -225,7 +231,7 @@ def identify_source(
         if cifs:
             from provider_registry import find_tax_ids
             for tax_id in dict.fromkeys(find_tax_ids(text)):
-                if tax_id in cifs:
+                if tax_id in cifs and not (content_only and not tax_id.startswith("H")):
                     votes[cifs[tax_id]].append(f"CIF: {tax_id} de la comunidad {cifs[tax_id]}")
     return _decide(votes, conflict, learned)
 
@@ -268,11 +274,19 @@ def build_global_intake(
     for raw_path in paths:
         path = Path(raw_path)
         evidence = filename_evidence(path)
-        identity = identify_source(path, connection)
         if evidence.category == "unassigned":
-            unassigned.append(path)
-            reasons.append((path, "Está en una carpeta «sin comunidad»"))
-            continue
+            # La carpeta dice «sin comunidad»: el nombre no vale, pero el
+            # contenido (CIF de comunidad, CUPS confirmado, archivo ya visto)
+            # sí puede identificarla.
+            identity = identify_source(path, connection, content_only=True)
+            if identity.code is None:
+                unassigned.append(path)
+                reasons.append((path, "Está en una carpeta «sin comunidad»"
+                                + (f" y {identity.reason[0].lower()}{identity.reason[1:]}"
+                                   if identity.reason else "")))
+                continue
+        else:
+            identity = identify_source(path, connection)
         if identity.code is None:
             unassigned.append(path)
             reasons.append((path, identity.reason or "Sin evidencia de comunidad"))
