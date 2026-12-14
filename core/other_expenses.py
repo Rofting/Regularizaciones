@@ -120,12 +120,20 @@ def automatic_fixed_costs(
     return {key: total / 12 for key, total in totals.items() if total}
 
 
+def exercise_start_before(start: date, years: int) -> date:
+    try:
+        return start.replace(year=start.year - years)
+    except ValueError:
+        # El 29 de febrero no existe en el ejercicio de destino.
+        return start.replace(year=start.year - years, day=28)
+
+
 def repair_shares(
     connection: sqlite3.Connection, community_id: int, start: str, end: str,
 ) -> list[RepairShare]:
     """Quinta parte de cada reparación facturada en este ejercicio o en los cuatro anteriores."""
     exercise_start = date.fromisoformat(start)
-    window_start = date(exercise_start.year - (REPAIR_YEARS - 1), exercise_start.month, min(exercise_start.day, 28))
+    window_start = exercise_start_before(exercise_start, REPAIR_YEARS - 1)
     shares = []
     for invoice in _maintenance_invoices(connection, community_id, window_start.isoformat(), end):
         if classify(connection, invoice) != "repair":
@@ -144,5 +152,5 @@ def repair_shares(
 
 __all__ = [
     "METER_READING_KEY", "MAINTENANCE_KEY", "REPAIR_YEARS", "RepairShare",
-    "automatic_fixed_costs", "classify", "repair_shares",
+    "automatic_fixed_costs", "classify", "exercise_start_before", "repair_shares",
 ]

@@ -160,6 +160,8 @@ jobs:
             evidencia: comprobacion-calderas-Windows
           - caso: schindler
             evidencia: comprobacion-schindler-Windows
+          - caso: dos-cif
+            evidencia: comprobacion-dos-cif-amortizaciones-Windows
     runs-on: windows-2025
     timeout-minutes: 18
     steps:

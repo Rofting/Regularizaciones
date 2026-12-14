@@ -549,7 +549,7 @@ def _input_hash(
     if derived:
         payload['derived_fixed_costs'] = derived
     shares = [
-        (item.invoice_id, str(item.share))
+        (item.invoice_id, str(item.share), str(item.total), item.years)
         for item in other_expenses.repair_shares(
             connection, case["id_comunidad"], case["fecha_inicio"], case["fecha_fin"],
         )
@@ -863,7 +863,7 @@ def _other_expense_rows(connection, case) -> list[tuple[str, str, float, float, 
             float(share.share), float(share.total), share.years,
         ))
     start = _safe_date(case["fecha_inicio"])
-    window = date(start.year - (other_expenses.REPAIR_YEARS - 1), start.month, min(start.day, 28))
+    window = other_expenses.exercise_start_before(start, other_expenses.REPAIR_YEARS - 1)
     for expense in connection.execute(
         """SELECT fecha,descripcion,importe_total,COALESCE(años_amortizacion,1) AS years
            FROM gastos_extra
@@ -873,13 +873,14 @@ def _other_expense_rows(connection, case) -> list[tuple[str, str, float, float, 
     ).fetchall():
         years = max(int(expense["years"] or 1), 1)
         spent = _safe_date(expense["fecha"])
-        if years > 1 and spent.year + years <= _safe_date(case["fecha_fin"]).year:
+        if years > 1 and spent < other_expenses.exercise_start_before(start, years - 1):
             continue  # ya terminó de amortizarse
         if years == 1 and expense["fecha"] < case["fecha_inicio"]:
             continue
         total = float(expense["importe_total"])
         description = expense["descripcion"] if years == 1 else f"{expense['descripcion']} (a {years} años)"
-        rows.append((expense["fecha"], description, round(total / years, 2), round(total, 2), years))
+        annual = (Decimal(str(total)) / years).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        rows.append((expense["fecha"], description, float(annual), round(total, 2), years))
     rows.sort(key=lambda row: row[0])
     return rows
 
@@ -903,6 +904,18 @@ def _exercise_year_column(sheet, table, case) -> tuple[list[str], int]:
             except (TypeError, ValueError):
                 continue
     return columns, min(1, len(columns) - 1)
+
+
+def _annual_amount(total, share, years, offset):
+    """El último ejercicio absorbe el redondeo, incluso al exportar años posteriores."""
+    cents = _cents(total)
+    regular = _cents(share)
+    last = cents - regular * (years - 1)
+    if last * cents < 0:
+        # Para importes diminutos, evita una última cuota de signo contrario.
+        units, extra = divmod(abs(cents), years)
+        return (1 if cents >= 0 else -1) * (units + int(offset < extra)) / 100
+    return (last if offset == years - 1 else regular) / 100
 
 
 def _write_other_expenses(connection, workbook, case, table) -> None:
@@ -938,15 +951,14 @@ def _write_other_expenses(connection, workbook, case, table) -> None:
         # Ejercicios transcurridos desde el de la factura hasta el actual.
         spent = _safe_date(when)
         elapsed = 0
-        while elapsed < years - 1 and spent < date(
-            exercise_start.year - elapsed, exercise_start.month, min(exercise_start.day, 28),
-        ):
+        while elapsed < years - 1 and spent < other_expenses.exercise_start_before(exercise_start, elapsed):
             elapsed += 1
         first = current - elapsed
         for offset in range(years):
             index = first + offset
             if 0 <= index < len(year_columns):
-                _set_cell_value(sheet[f"{year_columns[index]}{row_number}"], float(share))
+                amount = _annual_amount(total, share, years, offset)
+                _set_cell_value(sheet[f"{year_columns[index]}{row_number}"], amount)
 
 
 def _boundary_reading_dates(

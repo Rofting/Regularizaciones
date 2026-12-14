@@ -903,6 +903,24 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             workbook.close()
 
+    def test_repair_instalments_match_invoice_totals_to_the_cent(self):
+        self._add_maintenance_invoice("Taller", 370.47, "2026-01-13", "Fuga.pdf", "F9")
+        self._add_maintenance_invoice("Taller", 179.94, "2026-05-07", "Averia.pdf", "F10")
+        self.connection.commit()
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+        workbook = load_workbook(result.output_path)
+        try:
+            sheet = workbook["OTROS GASTOS"]
+            for row, expected in ((13, [7409] * 4 + [7411]), (14, [3599] * 4 + [3598])):
+                amounts = [round(sheet[f"{column}{row}"].value * 100) for column in "HIJKL"]
+                self.assertEqual(expected, amounts)
+                self.assertEqual(round(sheet[f"F{row}"].value * 100), sum(amounts))
+        finally:
+            workbook.close()
+
     def test_saved_fixed_cost_wins_over_maintenance_invoices(self):
         workbook = load_workbook(self.template)
         workbook["OTROS GASTOS"]["A6"] = "LECTURAS CONTADORES ACS"

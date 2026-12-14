@@ -2456,6 +2456,32 @@ if __name__ == "__main__":
                 for message in transport.messages]
         with Path(report).open("x", encoding="utf-8") as output:
             json.dump({"blocked": bool(reason), "reason": reason, "sent": sent}, output, ensure_ascii=False)
+    elif sys.argv[1:2] == ["--self-test-repairs"]:
+        from openpyxl import Workbook
+        from excel_export_service import _write_other_expenses
+
+        # Ensayo aislado del escritor incluido en el portable, sin abrir el perfil del despacho.
+        with closing(sqlite3.connect(":memory:")) as connection, closing(Workbook()) as book:
+            connection.row_factory = sqlite3.Row
+            connection.execute("""CREATE TABLE facturas(id_factura INTEGER PRIMARY KEY,
+                id_comunidad, tipo_suministro, proveedor, fecha_factura, importe_total,
+                archivo_origen, notas, num_factura)""")
+            connection.execute("""CREATE TABLE gastos_extra(id_gasto, id_comunidad, activo,
+                fecha, descripcion, importe_total, años_amortizacion)""")
+            connection.executemany("""INSERT INTO facturas VALUES
+                (NULL,1,'MANTENIMIENTO','Taller',?,?,NULL,'Reparación',?)""",
+                [("2026-01-13", 370.47, "F9"), ("2026-05-07", 179.94, "F10")])
+            sheet = book.active
+            sheet.title = "OTROS GASTOS"
+            for index in range(6):
+                sheet.cell(11, 7 + index, 2025 + index)
+            table = {"sheet": sheet.title, "start_row": 13, "end_row": 23,
+                     "columns": {"date": "D", "description": "E", "amount": "F"}}
+            case = {"id_comunidad": 1, "id_periodo": 1,
+                    "fecha_inicio": "2025-09-01", "fecha_fin": "2026-08-31"}
+            _write_other_expenses(connection, book, case, table)
+            with Path("amortizaciones.xlsx").open("xb") as output:
+                book.save(output)
     elif "--self-test" in sys.argv:
         APP_PATHS.prepare()
         from gestor_bd import conectar, crear_bd

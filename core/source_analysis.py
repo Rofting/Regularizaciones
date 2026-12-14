@@ -500,11 +500,10 @@ def known_custom_issuer(
     known = load_custom_issuers(connection)
     if not known:
         return None
-    names = {
-        known[tax_id]
-        for tax_id in _issuer_tax_id_candidates(connection, text, registry) if tax_id in known
-    }
-    return next(iter(names)) if len(names) == 1 else None
+    candidates = _issuer_tax_id_candidates(connection, text, registry)
+    if len(candidates) != 1:
+        return None
+    return known.get(candidates[0])
 
 
 def learn_issuer_tax_id(

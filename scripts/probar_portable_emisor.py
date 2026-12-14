@@ -117,9 +117,26 @@ def create_fixture(scenario):
                                              end_date=date(2026, 12, 31))
         expedient_service.link_case_to_period(con, case.id_case)
         office_settings.save_office_settings(con, office_settings.OfficeSettings(name="Despacho de prueba"))
+        if scenario == "dos-cif":
+            from source_analysis import learn_custom_issuer
+            from provider_registry import load_provider_registry
+            registry = load_provider_registry(paths.home / "config" / "proveedores.json")
+            learned = learn_custom_issuer(con, "Taller Uno SL\nCIF B00000018", "Taller Uno SL", registry)
+            assert learned == "B00000018"
         con.commit()
     folder = gui.OUT / "facturas-sinteticas"
     folder.mkdir()
+    if scenario == "dos-cif":
+        pdf = folder / "Dos CIF.pdf"
+        write_pdf(pdf, [["Taller Dos SL", "CIF B00000026", "FACTURA", "Número de factura: FX2026003",
+                         "Fecha de factura: 25/03/2026", "Periodo de facturación: del 01/03/2026 al 25/03/2026",
+                         "Subcontratista CIF B00000018", "Base imponible: 100,00 EUR",
+                         "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]])
+        with pdfplumber.open(pdf) as original:
+            printed = original.pages[0].extract_text()
+            assert "B00000026" in printed and "B00000018" in printed
+        return paths.database, case.id_case, [(pdf, None)]
+
     if scenario == "schindler":
         samples = [
             ("Repuesto.pdf", "Taller de Prueba SL", "B00000018", 3, "repuesto para ascensor Schindler", None),
@@ -261,6 +278,22 @@ def check_historical_workbook(process, root, *, positive):
     return result
 
 
+def check_repairs():
+    from openpyxl import load_workbook
+
+    subprocess.run([str(gui.EXE), "--self-test-repairs"], cwd=gui.OUT, check=True, timeout=90)
+    rows = []
+    with closing(load_workbook(gui.OUT / "amortizaciones.xlsx", data_only=True)) as book:
+        sheet = book["OTROS GASTOS"]
+        for row, total, last in ((13, 37047, 7411), (14, 17994, 3598)):
+            amounts = [round(sheet[f"{col}{row}"].value * 100) for col in "HIJKL"]
+            assert round(sheet[f"F{row}"].value * 100) == total == sum(amounts), amounts
+            assert amounts[-1] == last
+            rows.append(dict(fila=row, cuotas_centimos=amounts, suma_centimos=sum(amounts)))
+    print("AMORTIZACIONES", rows, flush=True)
+    return rows
+
+
 def run():
     gui.OUT.mkdir(parents=True, exist_ok=True)
     gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
@@ -278,7 +311,7 @@ def run():
         for pdf, expected in inputs:
             scan(process, root, pdf)
             results.append(verify(database, case_id, pdf.name, expected))
-            if pdf.name in {"Tiersan marzo.pdf", "Marzo.pdf", "Repuesto.pdf"}:
+            if pdf.name in {"Tiersan marzo.pdf", "Marzo.pdf", "Repuesto.pdf", "Dos CIF.pdf"}:
                 click_step(root, "2", "Validar")
                 detail = gui.wait(lambda: gui.window(process.pid, "Resolver incidencia"), "revisión del proveedor")
                 label = "Tiersan" if scenario == "tiersan" else "Proveedor sin identificar"
@@ -291,6 +324,12 @@ def run():
                 results[-1]["tras_reanalizar"] = reanalyse_workshop(process, root, database, case_id, pdf.name, results[-1])
             if boilers:
                 results[-1]["excel"] = check_historical_workbook(process, root, positive=expected is not None)
+        if scenario == "dos-cif":
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
+                known = con.execute("SELECT tax_id,provider_name FROM provider_custom_issuers").fetchall()
+                assert known == [("B00000018", "Taller Uno SL")], known
+                print("CIF propios tras escanear", known, flush=True)
+            results[-1]["amortizaciones"] = check_repairs()
         if scenario == "schindler":
             assert results[-1]["documento"]["eligibility_status"] == "eligible" and results[-1]["facturas"] == 1
         if boilers:

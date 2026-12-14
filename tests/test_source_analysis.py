@@ -1500,6 +1500,16 @@ class ProviderLearningTest(unittest.TestCase):
             {"A95758389": "Talleres Pepe"}, source_analysis.load_custom_issuers(self.connection),
         )
 
+    def test_known_custom_issuer_cannot_win_by_eliminating_an_unknown_tax_id(self):
+        self.analyse(self.INVOICE.format(n=10), "a.pdf", forced_provider="Talleres Pepe")
+        for first, second in (("A95758389", "B00000018"), ("B00000018", "A95758389")):
+            with self.subTest(first=first):
+                text = f"Otro Taller SL\nCIF {first}\nFACTURA F-11\nSubcontratista CIF {second}\nIVA 21%\nTOTAL 121 EUR"
+                result = self.analyse(text, "b.pdf")
+                self.assertEqual("invoice", result.kind)
+                self.assertNotEqual("provider_learned", result.disposition)
+                self.assertFalse(result.candidates.get("proveedor"))
+
     def test_ambiguous_tax_ids_do_not_teach_a_custom_issuer(self):
         text = self.INVOICE.format(n=10) + " Distribuidora CIF B50000009"
         self.analyse(text, "j.pdf", forced_provider="Talleres Pepe")
