@@ -2480,6 +2480,21 @@ if __name__ == "__main__":
             case = {"id_comunidad": 1, "id_periodo": 1,
                     "fecha_inicio": "2025-09-01", "fecha_fin": "2026-08-31"}
             _write_other_expenses(connection, book, case, table)
+            import excel_writer
+            historical = book.create_sheet("HISTÓRICO")
+            invoice = {"num_factura": "R-42", "importe_total": 500, "notas": "Reparación caldera"}
+            repair = {"fecha": "2026-03-01", "descripcion": "Factura R-42",
+                      "importe_total": 500, "años_amortizacion": 5}
+            try:
+                excel_writer._actualizar_otros_gastos(historical, "2026", [
+                    dict(invoice, num_factura="M-1", importe_total=100, notas="Caldera ACS")], [])
+            except excel_writer.RevisionMantenimiento as error:
+                historical["A1"] = str(error)
+            else:
+                raise RuntimeError("Se aceptó una partida ambigua")
+            excel_writer._actualizar_otros_gastos(historical, "2026", [
+                invoice, dict(invoice, num_factura="R-43", notas="Mantenimiento solar")], [repair])
+            excel_writer._escribir_bloque_reparaciones(historical, "2026", [repair])
             with Path("amortizaciones.xlsx").open("xb") as output:
                 book.save(output)
     elif "--self-test" in sys.argv:

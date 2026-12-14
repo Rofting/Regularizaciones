@@ -290,6 +290,14 @@ def check_repairs():
             assert round(sheet[f"F{row}"].value * 100) == total == sum(amounts), amounts
             assert amounts[-1] == last
             rows.append(dict(fila=row, cuotas_centimos=amounts, suma_centimos=sum(amounts)))
+    with closing(load_workbook(gui.OUT / "amortizaciones.xlsx")) as book:
+        sheet = book["HISTÓRICO"]
+        assert "Factura M-1" in sheet["A1"].value
+        assert [sheet[f"F{i}"].value for i in range(6, 11)] == [None, None, 500, None, None]
+        assert sheet["F15"].value == 500 and sheet["G15"].data_type == "f"
+        assert sheet["F16"].data_type == "f"
+        print("HISTÓRICO", sheet["A1"].value, "R-43 solar", sheet["F8"].value,
+              "R-42 caldera", sheet["F9"].value, "reparación", sheet["F15"].value, flush=True)
     print("AMORTIZACIONES", rows, flush=True)
     return rows
 

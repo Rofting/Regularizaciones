@@ -947,6 +947,50 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             book.close()
 
+    def test_ambiguous_maintenance_requires_review_before_writing(self):
+        import excel_writer as writer
+        book = Workbook()
+        for notes in ("Caldera ACS", "Lectura ACS y calefacción"):
+            invoice = dict(num_factura="M-1", notas=notes, importe_total=100)
+            with self.assertRaisesRegex(writer.RevisionMantenimiento, "M-1"):
+                writer._actualizar_otros_gastos(book.active, "2026", [invoice], [])
+            self.assertIsNone(book.active["F5"].value)
+        book.close()
+
+    def test_one_repair_cannot_absorb_two_invoices(self):
+        import excel_writer as writer
+        invoice = dict(num_factura="R-42", notas="Caldera", importe_total=500)
+        repair = dict(descripcion="Factura R-42", importe_total=500)
+        with self.assertRaises(writer.RevisionMantenimiento):
+            writer._clasificar_mantenimiento([invoice, invoice], [repair])
+        with self.assertRaises(writer.RevisionMantenimiento):
+            writer._clasificar_mantenimiento([invoice], [repair, repair])
+
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_repair_is_not_charged_as_maintenance_too(self):
+        import excel_writer as writer
+        book = Workbook()
+        invoice = dict(num_factura="R-42", notas="Reparación caldera ACS", importe_total=500)
+        other = dict(invoice, num_factura="R-43", notas="Mantenimiento solar")
+        repair = dict(descripcion="Factura R-42", fecha="2026-03-01", importe_total=500,
+                      años_amortizacion=5)
+        col = writer._actualizar_otros_gastos(book.active, "2026", [invoice, other], [repair])
+        block = writer._escribir_bloque_reparaciones(book.active, "2026", [repair])
+        path = self.root / "mantenimiento.xlsx"
+        book.save(path)
+        book.close()
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo")
+        book = load_workbook(path, data_only=True)
+        try:
+            fixed = [book.active[f"{col}{i}"].value or 0 for i in range(6, 11)]
+            annual = [book.active[f"{c}{block['fila_total']}"].value for c in "GHIJK"]
+            self.assertEqual([0, 0, 500, 0, 0], fixed)
+            self.assertEqual([100] * 5, annual)
+            print("R-43 mantenimiento", fixed, "R-42 cuotas", annual)
+        finally:
+            book.close()
+
     def test_saved_fixed_cost_wins_over_maintenance_invoices(self):
         workbook = load_workbook(self.template)
         workbook["OTROS GASTOS"]["A6"] = "LECTURAS CONTADORES ACS"

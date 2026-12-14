@@ -658,6 +658,40 @@ def _escribir_bloque_lecturas(ws, fila_inicio_datos: int,
 # ESCRITURA EN PESTAÑA OTROS GASTOS
 # ---------------------------------------------------------------------------
 
+class RevisionMantenimiento(ValueError):
+    """El resumen no se puede generar sin aclarar una factura."""
+
+
+def _clasificar_mantenimiento(facturas_mto, gastos_extra):
+    marcas = {"ACS": 6, "CALEF": 7, "SOLAR": 8, "CALDERA": 9}
+    totales = dict.fromkeys(marcas.values(), 0)
+    otros = []
+    usados = set()
+    for factura in facturas_mto:
+        numero = (factura.get("num_factura") or "").strip()
+        notas = (factura.get("notas") or "").upper()
+        importe = factura["importe_total"]
+        coincidencias = [
+            i for i, gasto in enumerate(gastos_extra)
+            if numero and round(gasto["importe_total"], 2) == round(importe, 2)
+            and re.search(rf"(?<!\w){re.escape(numero)}(?!\w)", gasto.get("descripcion") or "", re.I)
+        ]
+        if coincidencias:
+            if len(coincidencias) > 1 or coincidencias[0] in usados:
+                raise RevisionMantenimiento(f"Factura {numero}: revisa la vinculación con las reparaciones.")
+            usados.add(coincidencias[0])
+            continue
+        destinos = [fila for marca, fila in marcas.items() if marca in notas]
+        if len(destinos) > 1:
+            numero = numero or f"ID {factura.get('id_factura')}"
+            raise RevisionMantenimiento(f"Factura {numero}: aclara la partida de mantenimiento. Notas: {notas}")
+        if destinos:
+            totales[destinos[0]] += importe
+        else:
+            otros.append(factura)
+    return totales, otros
+
+
 def _actualizar_otros_gastos(ws, nombre_año: str,
                               facturas_mto: list[dict],
                               gastos_extra: list[dict]) -> str:
@@ -676,6 +710,7 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
     columnas de amortización (vienen de gastos_extra, no de facturas), no
     un simple total de la fila 5.
     """
+    totales, otros = _clasificar_mantenimiento(facturas_mto, gastos_extra)
     # Buscar la columna del año en la fila de cabecera (fila 5)
     col_año = None
     for col in range(1, ws.max_column + 1):
@@ -697,27 +732,7 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
 
     col_letra = get_column_letter(col_año)
 
-    # Actualizar totales de resumen (filas 6-9)
-    total_lecturas_acs  = sum(f["importe_total"] for f in facturas_mto if "ACS" in (f.get("notas") or "").upper())
-    total_lecturas_cal  = sum(f["importe_total"] for f in facturas_mto if "CALEF" in (f.get("notas") or "").upper())
-    total_mto_solar     = sum(f["importe_total"] for f in facturas_mto
-                               if "SOLAR" in (f.get("notas") or "").upper())
-    total_mto_calderas  = sum(f["importe_total"] for f in facturas_mto
-                               if "CALDERA" in (f.get("notas") or "").upper())
 
-    otros = []
-    for factura in facturas_mto:
-        notas = (factura.get('notas') or '').upper()
-        if any(marca in notas for marca in ('ACS', 'CALEF', 'SOLAR', 'CALDERA')):
-            continue
-        numero = (factura.get('num_factura') or '').strip()
-        if numero and any(
-            round(g['importe_total'], 2) == round(factura['importe_total'], 2)
-            and re.search(rf'(?<!\w){re.escape(numero)}(?!\w)', g.get('descripcion') or '', re.I)
-            for g in gastos_extra
-        ):
-            continue
-        otros.append(factura)
     if otros:
         ws['A10'] = 'OTROS MANTENIMIENTOS'
         celda = ws[f'{col_letra}10']
@@ -727,14 +742,9 @@ def _actualizar_otros_gastos(ws, nombre_año: str,
             for f in otros
         ), 'Regularizaciones')
 
-    if total_lecturas_acs:
-        ws[f"{col_letra}6"] = round(total_lecturas_acs, 2)
-    if total_lecturas_cal:
-        ws[f"{col_letra}7"] = round(total_lecturas_cal, 2)
-    if total_mto_solar:
-        ws[f"{col_letra}8"] = round(total_mto_solar, 2)
-    if total_mto_calderas:
-        ws[f"{col_letra}9"] = round(total_mto_calderas, 2)
+    for fila, importe in totales.items():
+        if importe:
+            ws[f"{col_letra}{fila}"] = round(importe, 2)
 
     return col_letra
 
@@ -1596,6 +1606,10 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
             if gastos_reparacion_periodo:
                 _escribir_bloque_reparaciones(ws, nombre_año, gastos_reparacion_periodo)
             pestañas_actualizadas.append("OTROS GASTOS")
+        except RevisionMantenimiento as e:
+            wb.close()
+            return {"ok": False, "requiere_revision": True, "errores": [str(e)],
+                    "archivo": None, "filas_escritas": 0, "pestañas_actualizadas": []}
         except Exception as e:
             errores.append(f"OTROS GASTOS: {e}")
 
