@@ -804,10 +804,7 @@ def _escribir_bloque_reparaciones(ws, nombre_año: str,
 
     Los gastos con años_amortizacion=1 escriben el importe íntegro en la
     PRIMERA columna del bloque (el año en que arranca el ejercicio fiscal);
-    los amortizados reparten "=$F{fila}/{años}" en las N columnas
-    siguientes. Esto reproduce el criterio real del Excel de referencia
-    (el bloque completo amortiza desde su propio año de inicio, no desde
-    la fecha exacta de cada reparación).
+    las cuotas se redondean a céntimos y la última recoge el saldo pendiente.
 
     Si el bloque para ese año ya existe, no hace nada y devuelve None.
     """
@@ -855,9 +852,18 @@ def _escribir_bloque_reparaciones(ws, nombre_año: str,
             ws.cell(row=fila, column=col_ini).value = f"=F{fila}"
             ws.cell(row=fila, column=col_ini).number_format = "#,##0.00"
         else:
+            total = f"$F{fila}"
+            cuota = f"ROUND({total}/{años_amort},2)"
+            inicio = get_column_letter(col_ini)
             for i in range(años_amort):
                 c = ws.cell(row=fila, column=col_ini + i)
-                c.value = f"=$F{fila}/{años_amort}"
+                if i == años_amort - 1:
+                    anterior = get_column_letter(col_ini + i - 1)
+                    c.value = f"=ROUND({total}-SUM({inicio}{fila}:{anterior}{fila}),2)"
+                else:
+                    # No agotar el saldo antes del último año en reparaciones de pocos céntimos.
+                    c.value = (f"=IF(ABS({cuota})*{años_amort - 1}>ABS({total}),"
+                               f"ROUND({total}*{i+1}/{años_amort},2)-ROUND({total}*{i}/{años_amort},2),{cuota})")
                 c.number_format = "#,##0.00"
         fila += 1
 

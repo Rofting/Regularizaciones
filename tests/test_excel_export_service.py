@@ -921,6 +921,32 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             workbook.close()
 
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_historical_repair_formulas_balance_after_recalculation(self):
+        import excel_writer
+
+        path = self.root / "historico.xlsx"
+        book = Workbook()
+        expenses = [{"fecha": "2026-03-01", "importe_total": value, "años_amortizacion": 5}
+                    for value in (370.47, 179.94, -370.47, 0.03)]
+        block = excel_writer._escribir_bloque_reparaciones(book.active, "2026", expenses)
+        book.save(path)
+        book.close()
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo")
+        book = load_workbook(path, data_only=True)
+        try:
+            for index, total in enumerate((37047, 17994, -37047, 3)):
+                row = block["fila_total"] - len(expenses) + index
+                amounts = [book.active[f"{col}{row}"].value for col in "GHIJK"]
+                cents = [round(value * 100) for value in amounts]
+                self.assertEqual(total, sum(cents))
+                for amount, rounded in zip(amounts, cents):
+                    self.assertAlmostEqual(amount * 100, rounded)
+                print("Histórico en céntimos", total, cents)
+        finally:
+            book.close()
+
     def test_saved_fixed_cost_wins_over_maintenance_invoices(self):
         workbook = load_workbook(self.template)
         workbook["OTROS GASTOS"]["A6"] = "LECTURAS CONTADORES ACS"
