@@ -674,7 +674,7 @@ def _clasificar_mantenimiento(facturas_mto, gastos_extra):
         coincidencias = [
             i for i, gasto in enumerate(gastos_extra)
             if numero and round(gasto["importe_total"], 2) == round(importe, 2)
-            and re.search(rf"(?<!\w){re.escape(numero)}(?!\w)", gasto.get("descripcion") or "", re.I)
+            and re.search(rf"(?<!\w)(?<!\w[-./]){re.escape(numero)}(?!\w|[-./]\w)", gasto.get("descripcion") or "", re.I)
         ]
         if coincidencias:
             if len(coincidencias) > 1 or coincidencias[0] in usados:

@@ -957,6 +957,32 @@ class ExcelExportServiceTest(unittest.TestCase):
             self.assertIsNone(book.active["F5"].value)
         book.close()
 
+    def test_ambiguous_maintenance_preserves_previous_historical_excel(self):
+        self._add_maintenance_invoice("Taller", 100, "2025-11-01", "m.pdf", "M-1")
+        self.connection.execute("UPDATE facturas SET notas='Caldera ACS' WHERE num_factura='M-1'")
+        self.connection.commit()
+        target = self.root / "Comunidad_658.xlsx"
+        previous = Workbook()
+        previous.save(target)
+        previous.close()
+        original = target.read_bytes()
+        result = excel_generator.regenerar_excel_comunidad(
+            "658", ruta_bd=str(self.database_path), ruta_excels=self.root,
+            project_root=self.project_root,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn(self.period_id, result.get("periodos_pendientes_revision", []), result)
+        self.assertIn("Factura M-1", " ".join(result["errores"]))
+        self.assertEqual(original, target.read_bytes())
+
+    def test_repair_reference_matches_complete_series_only(self):
+        import excel_writer as writer
+        invoice = dict(num_factura="42", notas="Caldera", importe_total=500)
+        for series in ("R-42", "R/42", "R.42", "42-A", "420"):
+            repair = dict(descripcion=f"Factura {series}", importe_total=500)
+            totals, _ = writer._clasificar_mantenimiento([invoice], [repair])
+            self.assertEqual(500, totals[9], series)
+
     def test_one_repair_cannot_absorb_two_invoices(self):
         import excel_writer as writer
         invoice = dict(num_factura="R-42", notas="Caldera", importe_total=500)
