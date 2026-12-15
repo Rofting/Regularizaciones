@@ -2467,7 +2467,7 @@ def _test_meter_readings(con, case_id, root):
                            fecha_act=day, val_ant=100, val_act=value)])
 
     # Inspección adicional sin alterar los datos de las demás comprobaciones.
-    for day, value in (("2026-08-30", 5), ("2026-08-31", 0)):
+    for day, value in (("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):
         con.execute("SAVEPOINT escenario")
         try:
             con.execute("""UPDATE lecturas_vecino SET fecha_lectura='2026-09-01'
@@ -2478,6 +2478,8 @@ def _test_meter_readings(con, case_id, root):
             report[day] = dict(observado=value, revision=pending, guardado=list(record) if record else None)
             issue = con.execute("""SELECT id_issue,code FROM review_issues
                 WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()
+            if not pending and record:
+                report[day]["consumo"] = float(_consumption_weights(con, case, concept, [one])[one])
             if issue:
                 report[day]["incidencia"] = issue["code"]
                 try:

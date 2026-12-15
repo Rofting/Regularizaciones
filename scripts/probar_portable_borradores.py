@@ -113,11 +113,11 @@ def check_water(exe):
         meters = report["meters"]
         print("CONTADORES", meters, flush=True)
         for day, value in (("2026-08-30", 5), ("2026-08-31", 0)):
-            closing = meters[day]
-            assert closing["revision"] and closing["incidencia"] == "COUNTER_RESET"
-            assert closing["guardado"] == [value, None]
-            assert "incidencias abiertas" in closing["bloqueo"]
-            assert closing["aprobado"] == 107
+            result = meters[day]
+            assert result["revision"] and result["incidencia"] == "COUNTER_RESET"
+            assert result["guardado"] == [value, None]
+            assert "incidencias abiertas" in result["bloqueo"]
+            assert result["aprobado"] == 107
         assert len(report["blocks"]) == 6 and report["blocks"][-2:] == [["metodo", "reparto"], ["metodo", "cartas"]], report
         assert meters["consumo_cero"] == [0, 0] and "positiva" in meters["todos_cero"]
         assert meters["bajada_100_95"] == [False, 100, "carry_forward_decrease"]
