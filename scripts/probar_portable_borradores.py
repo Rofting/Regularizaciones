@@ -112,6 +112,9 @@ def check_water(exe):
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
         meters = report["meters"]
         print("CONTADORES", meters, flush=True)
+        early = meters["2026-08-29"]
+        assert early["reparto"] == early["excel"]
+        assert "Revisa el cierre de ACS de la vivienda 1 11 del 2026-08-29" in early["excel"]
         for day, value in (("2026-08-30", 5), ("2026-08-31", 0)):
             result = meters[day]
             assert result["revision"] and result["incidencia"] == "COUNTER_RESET"

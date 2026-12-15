@@ -357,6 +357,12 @@ def _validate_normalized_inputs(
             raise ExportBlockedError(
                 f"No hay viviendas activas para las lecturas {reading_type}"
             )
+        # Mismas fechas que usará la hoja: la última lectura antes de que
+        # arranque el período y la última que cabe dentro, no el día exacto
+        # de inicio y fin del ejercicio.
+        fecha_inicial, fecha_final = _boundary_reading_dates(
+            connection, case, reading_type,
+        )
         for owner in owners:
             readings = connection.execute(
                 """SELECT fecha_lectura,valor_acumulado,estado FROM period_readings
@@ -365,12 +371,6 @@ def _validate_normalized_inputs(
                 (owner[0], period_id, reading_type),
             ).fetchall()
             dates = {reading["fecha_lectura"] for reading in readings}
-            # Mismas fechas que usará la hoja: la última lectura antes de que
-            # arranque el período y la última que cabe dentro, no el día exacto
-            # de inicio y fin del ejercicio.
-            fecha_inicial, fecha_final = _boundary_reading_dates(
-                connection, case, reading_type,
-            )
             if fecha_inicial not in dates or fecha_final not in dates:
                 raise ExportBlockedError(
                     f"Faltan lecturas {reading_type} de {fecha_inicial} o {fecha_final}"
@@ -981,7 +981,7 @@ def _boundary_reading_dates(
     coincidieran exactamente con las fechas del expediente hacía fallar a
     cualquier comunidad por un día de diferencia.
     """
-    from reading_boundaries import boundary_dates
+    from reading_boundaries import boundary_dates, closing_review
     inicial, final = boundary_dates(
         connection, community_id=case["id_comunidad"], period_id=case["id_periodo"],
         reading_type=reading_type, start=case["fecha_inicio"], end=case["fecha_fin"],
@@ -990,6 +990,9 @@ def _boundary_reading_dates(
         raise ExportBlockedError(
             f"Faltan lecturas {reading_type} que abran y cierren el período"
         )
+    review = closing_review(connection, case, reading_type, final)
+    if review:
+        raise ExportBlockedError(review)
     return inicial, final
 
 

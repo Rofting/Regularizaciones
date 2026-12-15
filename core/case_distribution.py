@@ -311,7 +311,7 @@ def _boundary_reading_dates(
     Es el mismo criterio que usa la hoja del estudio, así que el reparto y el
     Excel hablan siempre de las mismas dos lecturas.
     """
-    from reading_boundaries import boundary_dates
+    from reading_boundaries import boundary_dates, closing_review
     inicial, final = boundary_dates(
         connection, community_id=case["id_comunidad"], period_id=case["id_periodo"],
         reading_type=reading_type, start=case["fecha_inicio"], end=case["fecha_fin"],
@@ -320,6 +320,9 @@ def _boundary_reading_dates(
         raise DistributionBlockedError(
             f"Faltan lecturas {reading_type} que abran y cierren el período"
         )
+    review = closing_review(connection, case, reading_type, final)
+    if review:
+        raise DistributionBlockedError(review)
     return inicial, final
 
 

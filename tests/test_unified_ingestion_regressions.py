@@ -936,6 +936,26 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertEqual((100, "estimado", "carry_forward_zero"), tuple(effective))
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
+    def test_provisional_drop_blocks_only_while_used_as_final(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-02-28' WHERE id_case=?",
+                                (self.case.id_case,))
+        document = self.add_confirmed_reading(final=0)
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        case = self.connection.execute("SELECT * FROM regularization_cases WHERE id_case=?",
+                                       (self.case.id_case,)).fetchone()
+        checks = ((case_distribution, case_distribution.DistributionBlockedError),
+                  (excel_export_service, excel_export_service.ExportBlockedError))
+        for module, error in checks:
+            with self.assertRaisesRegex(error, "Revisa el cierre de ACS de la vivienda A"):
+                module._boundary_reading_dates(self.connection, case, "ACS")
+        self.connection.execute(
+            """INSERT INTO lecturas_vecino (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado)
+               SELECT id_propietario,id_periodo,tipo,'2026-02-28',150 FROM lecturas_vecino LIMIT 1"""
+        )
+        for module, _ in checks:
+            self.assertEqual(("2026-01-01", "2026-02-28"),
+                             module._boundary_reading_dates(self.connection, case, "ACS"))
+
     def test_zero_reading_without_prior_value_stays_open_for_review(self):
         self.connection.execute(
             """INSERT INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario)

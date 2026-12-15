@@ -2479,7 +2479,15 @@ def _test_meter_readings(con, case_id, root):
             issue = con.execute("""SELECT id_issue,code FROM review_issues
                 WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()
             if not pending and record:
-                report[day]["consumo"] = float(_consumption_weights(con, case, concept, [one])[one])
+                import excel_export_service
+                try:
+                    _consumption_weights(con, case, concept, [one])
+                except DistributionBlockedError as error:
+                    report[day]["reparto"] = str(error)
+                try:
+                    excel_export_service._boundary_reading_dates(con, case, "ACS")
+                except excel_export_service.ExportBlockedError as error:
+                    report[day]["excel"] = str(error)
             if issue:
                 report[day]["incidencia"] = issue["code"]
                 try:
