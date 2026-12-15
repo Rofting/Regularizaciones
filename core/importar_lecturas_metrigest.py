@@ -281,12 +281,19 @@ def apply_confirmed_readings(
     ).fetchall()
     owners_by_code = {str(row["codigo_vivienda"]): row for row in owner_rows}
     case_row = con.execute(
-        "SELECT fecha_fin FROM regularization_cases WHERE id_case=?", (case_id,),
+        "SELECT fecha_inicio,fecha_fin,date(fecha_fin,'-1 day') AS eve FROM regularization_cases WHERE id_case=?", (case_id,),
     ).fetchone()
     case_end = str(case_row["fecha_fin"]) if case_row is not None and case_row["fecha_fin"] else None
     pending_review = False
     unmatched: list[str] = []
     touched: set[tuple[int, str]] = set()
+    closing_pairs = set()
+    for item in readings:
+        if not isinstance(item, dict) or str(item.get("fecha_act") or "").strip() != case_end:
+            continue
+        dwelling = match_dwelling(str(item.get("vivienda") or "").strip(), owners_by_code)
+        if dwelling is not None:
+            closing_pairs.add((dwelling["id_propietario"], str(item.get("tipo") or "").strip().upper()))
 
     for reading in readings:
         if not isinstance(reading, dict):
@@ -408,7 +415,26 @@ def apply_confirmed_readings(
             con, owner_id=owner_id, service=service, reading_date=final_date,
             observed_value=final_value, source_path=source_path, document_id=document_id,
         )
-        if final_value == 0:
+        closing_drop = False
+        if initial_value > 0 and final_value < effective_initial_value and case_end:
+            closing_drop = final_date >= case_end
+            if final_date == case_row["eve"]:
+                # La víspera solo cierra si falta el cierre posterior en el período y en el lote.
+                closing_drop = not con.execute(
+                    """SELECT 1 FROM period_readings WHERE id_periodo=? AND id_propietario=?
+                       AND tipo=? AND fecha_lectura=? LIMIT 1""",
+                    (period_id, owner_id, service, case_end),
+                ).fetchone() and (owner_id, service) not in closing_pairs
+            if closing_drop and reset_status in {"resolved", "dismissed"}:
+                continue
+            if closing_drop and final_value == 0:
+                closing_drop = not con.execute(
+                    """SELECT 1 FROM lecturas_vecino WHERE id_propietario=? AND tipo=?
+                       AND fecha_lectura=? AND (estado='real' OR
+                           (TRIM(COALESCE(approved_by,''))<>'' AND approved_at IS NOT NULL))""",
+                    (owner_id, service, final_date),
+                ).fetchone()
+        if final_value == 0 and not closing_drop:
             if not apply_zero_carry_forward(
                 con, owner_id=owner_id, service=service, reading_date=final_date,
                 period_id=period_id, observation_id=final_observation, source_path=source_path,
@@ -422,19 +448,14 @@ def apply_confirmed_readings(
                     pending_review = True
             continue
 
-        # Con la lectura inicial del propio informe a cero no hay nada fiable que
-        # comparar: se conserva la anterior y se refresca cuando llegue la real.
-        if (
-            final_value < effective_initial_value and case_end and final_date >= case_end
-            and initial_value > 0
-        ):
+        if closing_drop:
             # La lectura que cierra el período no tiene una lectura posterior
             # que recupere la continuidad: arrastrar la anterior dejaba el
             # consumo de todo el ejercicio en cero sin que nadie lo decidiera.
             # Como en el alta guiada, es un reinicio de contador que el gestor
             # resuelve con una estimación o con el arrastre aprobado.
-            if reset_status in {"resolved", "dismissed"}:
-                continue
+            if (initial_date, final_date) != (case_row["fecha_inicio"], case_end):
+                field_name = f"{field_name}|{initial_date}/{final_date}"
             _record_closing_reset(
                 con, owner_id=owner_id, period_id=period_id, service=service,
                 reading_date=final_date, value=final_value, source_path=source_path,
@@ -578,6 +599,11 @@ def retry_pending_zero_readings(
     pending = con.execute(
         """SELECT id_observation,id_document,fecha_lectura,source_path FROM reading_observations
            WHERE id_propietario=? AND tipo=? AND observed_value=0 AND status='review_required'
+             AND NOT EXISTS (
+                 SELECT 1 FROM lecturas_vecino l
+                 WHERE l.id_lectura=reading_observations.effective_reading_id
+                   AND l.estado='contador_averiado'
+             )
            ORDER BY fecha_lectura,id_observation""",
         (owner_id, service),
     ).fetchall()

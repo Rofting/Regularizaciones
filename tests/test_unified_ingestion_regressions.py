@@ -882,7 +882,41 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertEqual([("2026-01-01", 100), ("2026-01-31", 100), ("2026-02-28", 150)], [tuple(r) for r in rows])
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
-    def test_zero_final_reading_keeps_raw_observation_and_carries_previous_value(self):
+    def _check_closing_drop(self, final, end):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin=? WHERE id_case=?",
+                                (end, self.case.id_case))
+        document = self.add_confirmed_reading(final=final)
+        def apply():
+            case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        apply()
+        issues = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(["COUNTER_RESET"], [issue.code for issue in issues])
+        self.assertEqual(f"100 -> {final}", issues[0].detected_value)
+        row = self.connection.execute(
+            """SELECT l.valor_acumulado,l.estado,o.observed_value,o.status
+               FROM reading_observations o JOIN lecturas_vecino l ON l.id_lectura=o.effective_reading_id
+               WHERE o.id_document=? AND o.fecha_lectura='2026-01-31'""", (document.id_document,),
+        ).fetchone()
+        self.assertEqual((final, "contador_averiado", final, "review_required"), tuple(row))
+        document_review.approve_counter_reset_estimate(
+            self.connection, issues[0].id_issue, consumption="7",
+            reason="Cambio comprobado", approved_by="gestor",
+        )
+        apply()
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        self.assertEqual((107, "counter_reset_manual"), tuple(self.connection.execute(
+            "SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()))
+
+    def test_closing_drop_on_eve_requires_review(self):
+        self._check_closing_drop(5, "2026-02-01")
+
+    def test_zero_final_requires_review(self):
+        self._check_closing_drop(0, "2026-01-31")
+
+    def test_zero_intermediate_reading_keeps_raw_observation_and_carries_previous_value(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-02-28' WHERE id_case=?",
+                                (self.case.id_case,))
         document = self.add_confirmed_reading(final=0)
 
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)

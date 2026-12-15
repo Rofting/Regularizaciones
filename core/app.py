@@ -2476,9 +2476,18 @@ def _test_meter_readings(con, case_id, root):
             record = con.execute("""SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino
                 WHERE id_propietario=? AND fecha_lectura=?""", (one, day)).fetchone()
             report[day] = dict(observado=value, revision=pending, guardado=list(record) if record else None)
-            if not pending and record:
-                usage_one = _consumption_weights(con, case, concept, [one])
-                report[day]["consumo"] = float(usage_one[one])
+            issue = con.execute("""SELECT id_issue,code FROM review_issues
+                WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()
+            if issue:
+                report[day]["incidencia"] = issue["code"]
+                try:
+                    calculate_case_distribution(con, id_case=case_id, project_root=root)
+                except DistributionBlockedError as error:
+                    report[day]["bloqueo"] = str(error)
+                approve_counter_reset_estimate(con, issue["id_issue"], consumption="7",
+                    reason="Cierre verificado", approved_by="Prueba Windows")
+                report[day]["aprobado"] = con.execute("""SELECT valor_acumulado FROM lecturas_vecino
+                    WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""", (one, day)).fetchone()[0]
         finally:
             con.execute("ROLLBACK TO escenario")
             con.execute("RELEASE escenario")
