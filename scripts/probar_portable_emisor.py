@@ -306,6 +306,12 @@ def check_repairs():
         assert [sheet[f"F{i}"].value for i in range(6, 11)] == [None, None, 500, None, None]
         assert sheet["F15"].value == 500 and sheet["G15"].data_type == "f"
         assert sheet["F16"].data_type == "f"
+        solar = book["ANALISIS"]["H26"].value
+        assert solar == "=SUM('HISTÓRICO'!F8:F10)", solar
+        light = book["ELECTRICIDAD"]
+        amounts = [light[f"{col}12"].value for col in ("E", "F", "G", "H", "L", "O")]
+        assert amounts == [200, 24.2, 96.8, 121, "=G12/E12", "=E12"], amounts
+        print("SOLAR", sheet["F8"].value, solar, "ELECTRICIDAD", amounts, flush=True)
         print("HISTÓRICO", sheet["A1"].value, "R-43 solar", sheet["F8"].value,
               "R-42 caldera", sheet["F9"].value, "reparación", sheet["F15"].value, flush=True)
     print("AMORTIZACIONES", rows, flush=True)

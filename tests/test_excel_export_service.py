@@ -1177,6 +1177,68 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             book.close()
 
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_historical_annual_costs_include_solar_and_taxed_electricity(self):
+        import excel_writer
+        self.connection.execute("""UPDATE facturas SET consumo_total=200, termino_fijo=20,
+            termino_variable=80, importe_total=121 WHERE tipo_suministro='ELECTRICIDAD'""")
+        for i, (note, amount) in enumerate((
+            ("Placas solares", 500), ("Caldera", 120), ("Otros servicios", 30),
+            ("Lecturas ACS", 25), ("Lecturas calefacción", 15),
+        )):
+            number = f"M-{i}"
+            self._add_maintenance_invoice("Taller", amount, f"2026-03-{1+5*i:02d}", f"{number}.pdf", number)
+            self.connection.execute("UPDATE facturas SET notas=? WHERE num_factura=?", (note, number))
+        self._manual_repair()
+        self.connection.commit()
+        with mock.patch.object(excel_generator, "BASE_DIR", self.root / "sin_plantilla"):
+            result = excel_generator.regenerar_excel_comunidad(
+                "658", ruta_bd=str(self.database_path), ruta_excels=self.root,
+                project_root=self.project_root)
+        self.assertTrue(result["ok"], result)
+        path = Path(result["archivo"])
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo_anual")
+        book = load_workbook(path, data_only=True)
+        try:
+            sheet = book[excel_writer._nombre_hoja_analisis("2025-2026")]
+            costs = [sheet[f"H{i}"].value for i in range(24, 32)]
+            print("Análisis H24:H31", costs)
+            self.assertEqual([100, 121, 650, 40], costs[:4])
+            self.assertAlmostEqual(60, costs[4] + costs[5])
+            self.assertEqual([100, 1071], costs[6:])
+            light = book["ELECTRICIDAD"]
+            row = excel_writer.ELEC_FILA_CABECERA + 4
+            values = [light[f"{c}{row}"].value for c in "EFGHL"]
+            print("Luz kWh, fijo, variable, total y precio", values)
+            self.assertEqual([200, 24.2, 96.8, 121], values[:4])
+            self.assertAlmostEqual(0.484, values[4])
+        finally:
+            book.close()
+
+    def test_electricity_credit_and_direct_import(self):
+        import excel_writer
+        path = self.root / "Comunidad_658.xlsx"
+        book = Workbook()
+        book.active.title = "ELECTRICIDAD"
+        credit = dict(termino_fijo=-20, termino_variable=-80, importe_total=-121,
+                      consumo_total=200, fecha_fin="2026-07-31")
+        excel_writer._escribir_fila_elec(book.active, 12, credit, ((12, 1), (5, 31)))
+        self.assertEqual([-24.2, -96.8, -121], [book.active[f"{c}12"].value for c in "FGH"])
+        self.assertEqual(-80, credit["termino_variable"])
+        book.save(path)
+        book.close()
+        result = excel_writer.volcar_facturas_a_excel(
+            "658", "ELECTRICIDAD", [dict(credit, termino_fijo="20,00", termino_variable="80,00",
+                                      importe_total="121,00")], ruta_base_excels=str(self.root))
+        self.assertTrue(result["ok"], result)
+        book = load_workbook(path)
+        try:
+            self.assertEqual([24.2, 96.8, 121, "=G11/E11"],
+                             [book.active[f"{c}11"].value for c in "FGHL"])
+        finally:
+            book.close()
+
     def test_input_hash_covers_eligible_expenses_and_active_owner_identity(self):
         from excel_profiles import load_profile
 

@@ -370,7 +370,10 @@ def _escribir_fila_suma_gas(ws, fila_suma: int, fila_ini: int, fila_fin: int):
 
 def _escribir_fila_elec(ws, fila: int, factura: dict, temporada):
     """Escribe una fila de factura eléctrica."""
-    f = factura
+    f = dict(factura)
+    if f.get("importe_total") is not None:
+        f["termino_fijo"], f["termino_variable"] = invoice_components_with_taxes(
+            f.get("termino_fijo"), f.get("termino_variable"), f["importe_total"])
 
     ws[f"B{fila}"] = _fecha_excel(f.get("fecha_factura"))
     ws[f"B{fila}"].number_format = "DD/MM/YYYY"
@@ -694,6 +697,11 @@ def _clasificar_mantenimiento(facturas_mto, gastos_extra):
         else:
             otros.append(factura)
     return totales, otros
+
+
+def _formula_mantenimiento(columna, hoja="OTROS GASTOS"):
+    """Placas solares, calderas y otros servicios. Las lecturas van en H27."""
+    return f"=SUM('{hoja}'!{columna}8:{columna}10)"
 
 
 def _actualizar_otros_gastos(ws, nombre_año: str,
@@ -1113,19 +1121,27 @@ def volcar_facturas_a_excel(
 
             # F: término fijo — float explícito
             t_fijo = _limpiar_num_str(factura.get("termino_fijo"))
+            t_var = _limpiar_num_str(factura.get("termino_variable"))
+            importe = _limpiar_num_str(factura.get("importe_total"))
+            luz_con_total = nombre_hoja == "ELECTRICIDAD" and factura.get("importe_total") not in (None, "")
+            if luz_con_total:
+                t_fijo, t_var = invoice_components_with_taxes(t_fijo, t_var, importe)
             if t_fijo:
                 ws.cell(row=fila, column=COL_T_FIJO).value = t_fijo
                 ws.cell(row=fila, column=COL_T_FIJO).number_format = "#,##0.00"
 
-            # G: término variable — float explícito
-            t_var = _limpiar_num_str(factura.get("termino_variable"))
+            # G: término variable
             if t_var:
                 ws.cell(row=fila, column=COL_T_VARIABLE).value = t_var
                 ws.cell(row=fila, column=COL_T_VARIABLE).number_format = "#,##0.00"
 
             # H: importe total — fórmula si hay desglose, valor directo si no
-            importe = _limpiar_num_str(factura.get("importe_total"))
-            if t_fijo and t_var:
+            if luz_con_total:
+                ws.cell(row=fila, column=COL_TOTAL).value = importe
+                if consumo and (t_fijo or t_var):
+                    ws[f"L{fila}"] = f"=G{fila}/E{fila}"
+                    ws[f"L{fila}"].number_format = "#,##0.0000"
+            elif t_fijo and t_var:
                 # Fórmula: Excel la recalcula y los encadenados (ANALISIS, RESUMEN) suman bien
                 ws.cell(row=fila, column=COL_TOTAL).value = f"=F{fila}+G{fila}"
             else:
@@ -1676,10 +1692,9 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                                 col_resumen = get_column_letter(col)
                                 break
                     if col_resumen:
-                        if ws_otros[f"{col_resumen}10"].comment:
+                        if ws_otros[f"{col_resumen}8"].value or ws_otros[f"{col_resumen}10"].comment:
                             ws_an["D26"] = "MANTENIMIENTO Y OTROS SERVICIOS"
-                        ws_an["H26"] = (f"='OTROS GASTOS'!{col_resumen}9"
-                                         f"+'OTROS GASTOS'!{col_resumen}10")
+                        ws_an["H26"] = _formula_mantenimiento(col_resumen)
                         ws_an["H27"] = (f"='OTROS GASTOS'!{col_resumen}6"
                                         f"+'OTROS GASTOS'!{col_resumen}7")
 

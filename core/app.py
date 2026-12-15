@@ -2509,6 +2509,12 @@ if __name__ == "__main__":
             excel_writer._actualizar_otros_gastos(historical, "2026", [
                 invoice, dict(invoice, num_factura="R-43", notas="Mantenimiento solar")], [repair])
             excel_writer._escribir_bloque_reparaciones(historical, "2026", [repair])
+            analysis = book.create_sheet("ANALISIS")
+            analysis["H26"] = excel_writer._formula_mantenimiento("F", historical.title)
+            electricity = book.create_sheet("ELECTRICIDAD")
+            excel_writer._escribir_fila_elec(electricity, 12, dict(
+                fecha_fin="2026-07-31", consumo_total=200, termino_fijo=20,
+                termino_variable=80, importe_total=121), ((12, 1), (5, 31)))
             with Path("amortizaciones.xlsx").open("xb") as output:
                 book.save(output)
     elif "--self-test" in sys.argv:
