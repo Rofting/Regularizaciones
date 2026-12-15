@@ -467,6 +467,17 @@ def _profile_reading_types(profile: ExcelProfile) -> tuple[str, ...]:
     return tuple(sorted(types))
 
 
+def _expense_inputs(connection, case):
+    start = _safe_date(case["fecha_inicio"])
+    window = other_expenses.exercise_start_before(start, other_expenses.REPAIR_YEARS - 1)
+    rows = _query_dicts(connection, """SELECT id_gasto,fecha,descripcion,importe_total,activo,
+            COALESCE(años_amortizacion,1) AS years,tipo_gasto
+        FROM gastos_extra WHERE id_comunidad=? AND activo=1 AND fecha BETWEEN ? AND ?
+        ORDER BY id_gasto""", (case["id_comunidad"], window.isoformat(), case["fecha_fin"]))
+    return [row for row in rows if _safe_date(row["fecha"]) >= other_expenses.exercise_start_before(
+        start, min(max(int(row["years"]), 1), other_expenses.REPAIR_YEARS) - 1)]
+
+
 def _input_hash(
     connection: sqlite3.Connection,
     case: sqlite3.Row,
@@ -520,14 +531,7 @@ def _input_hash(
             (case["id_comunidad"], period_id),
         ),
         "readings": reading_rows,
-        "eligible_expenses": _query_dicts(
-            connection,
-            """SELECT id_gasto,fecha,descripcion,importe_total,activo
-               FROM gastos_extra
-               WHERE id_comunidad=? AND activo=1 AND fecha BETWEEN ? AND ?
-               ORDER BY id_gasto""",
-            (case["id_comunidad"], case["fecha_inicio"], case["fecha_fin"]),
-        ),
+        "eligible_expenses": _expense_inputs(connection, case),
         "owners": _query_dicts(
             connection,
             """SELECT id_propietario,codigo_vivienda,nombre_propietario,coeficiente,activo
@@ -549,7 +553,7 @@ def _input_hash(
     if derived:
         payload['derived_fixed_costs'] = derived
     shares = [
-        (item.invoice_id, str(item.share), str(item.total), item.years)
+        (item.invoice_id, item.invoice_date, str(item.share), str(item.total), item.years)
         for item in other_expenses.repair_shares(
             connection, case["id_comunidad"], case["fecha_inicio"], case["fecha_fin"],
         )

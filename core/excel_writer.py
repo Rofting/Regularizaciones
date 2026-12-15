@@ -35,7 +35,8 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
 from openpyxl.utils import get_column_letter
 
-from excel_export_service import _is_winter, historical_heating_seasons
+from excel_export_service import _is_winter, historical_heating_seasons, invoice_components_with_taxes
+from other_expenses import matches_repair
 from excel_profiles import write_invoice_period_days
 
 
@@ -268,7 +269,10 @@ def _escribir_consumo_estacional(ws, fila, consumo, invierno, verano, fecha_fin,
 
 def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool, temporada):
     """Escribe una fila de factura de gas en la posición indicada."""
-    f = factura
+    f = dict(factura)
+    if f.get("importe_total") is not None and (f.get("termino_fijo") or f.get("termino_variable")):
+        f["termino_fijo"], f["termino_variable"] = invoice_components_with_taxes(
+            f.get("termino_fijo"), f.get("termino_variable"), f["importe_total"])
 
     # Col B: fecha factura
     ws[f"B{fila}"] = _fecha_excel(f.get("fecha_factura"))
@@ -314,7 +318,8 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
         ws[f"K{fila}"].number_format = "#,##0.00"
 
     # Col L: importe total — si J y K existen, fórmula; si no, valor directo
-    if f.get("termino_fijo") and f.get("termino_variable"):
+    if (f.get("termino_fijo") and f.get("termino_variable")
+            and (f.get("importe_total") is None or f["termino_fijo"] + f["termino_variable"] != 0)):
         ws[f"L{fila}"] = f"=SUM(J{fila}:K{fila})"
     else:
         ws[f"L{fila}"] = f.get("importe_total", 0)
@@ -673,8 +678,7 @@ def _clasificar_mantenimiento(facturas_mto, gastos_extra):
         importe = factura["importe_total"]
         coincidencias = [
             i for i, gasto in enumerate(gastos_extra)
-            if numero and round(gasto["importe_total"], 2) == round(importe, 2)
-            and re.search(rf"(?<!\w)(?<!\w[-./]){re.escape(numero)}(?!\w|[-./]\w)", gasto.get("descripcion") or "", re.I)
+            if matches_repair(numero, importe, gasto)
         ]
         if coincidencias:
             if len(coincidencias) > 1 or coincidencias[0] in usados:

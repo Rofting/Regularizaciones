@@ -90,7 +90,14 @@ def classify(connection: sqlite3.Connection, invoice: sqlite3.Row) -> str:
     return "maintenance"
 
 
-def _maintenance_invoices(connection, community_id: int, start: str, end: str):
+def matches_repair(number, amount, expense):
+    if not number or _cents(amount) != _cents(expense["importe_total"]):
+        return False
+    pattern = rf"(?<!\w)(?<!\w[-./]){re.escape(number)}(?!\w|[-./]\w)"
+    return bool(re.search(pattern, expense["descripcion"] or "", re.I))
+
+
+def _maintenance_invoices(connection, community_id: int, start: str, end: str, *, current_start=None):
     rows = connection.execute(
         """SELECT id_factura,proveedor,fecha_factura,importe_total,archivo_origen,notas,num_factura
            FROM facturas
@@ -99,7 +106,35 @@ def _maintenance_invoices(connection, community_id: int, start: str, end: str):
            ORDER BY fecha_factura,id_factura""",
         (community_id, start, end),
     ).fetchall()
-    return rows
+    if not rows:
+        return rows
+    repairs = connection.execute(
+        """SELECT id_gasto,fecha,descripcion,importe_total FROM gastos_extra
+           WHERE id_comunidad=? AND activo=1 AND UPPER(tipo_gasto)='REPARACION'
+             AND fecha BETWEEN ? AND ?""", (community_id, start, end),
+    ).fetchall()
+    if not repairs:
+        return rows
+    # Comparar en el ejercicio de origen, incluso si el plazo manual ya terminó.
+    boundaries = [exercise_start_before(date.fromisoformat(current_start or start), i).isoformat()
+                  for i in range(REPAIR_YEARS)]
+    def period(day):
+        return sum(day < boundary for boundary in boundaries)
+
+    matched, used = set(), set()
+    for row in rows:
+        number = (row["num_factura"] or "").strip()
+        links = [g["id_gasto"] for g in repairs
+                 if period(g["fecha"]) == period(row["fecha_factura"])
+                 and matches_repair(number, row["importe_total"], g)]
+        if not links:
+            continue
+        if len(links) != 1 or links[0] in used:
+            from excel_export_service import ExportBlockedError
+            raise ExportBlockedError(f"Factura {number}: revisa la vinculación con las reparaciones.")
+        matched.add(row["id_factura"])
+        used.add(links[0])
+    return [row for row in rows if row["id_factura"] not in matched]
 
 
 def automatic_fixed_costs(
@@ -135,7 +170,7 @@ def repair_shares(
     exercise_start = date.fromisoformat(start)
     window_start = exercise_start_before(exercise_start, REPAIR_YEARS - 1)
     shares = []
-    for invoice in _maintenance_invoices(connection, community_id, window_start.isoformat(), end):
+    for invoice in _maintenance_invoices(connection, community_id, window_start.isoformat(), end, current_start=start):
         if classify(connection, invoice) != "repair":
             continue
         total = _cents(invoice["importe_total"])

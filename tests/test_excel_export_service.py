@@ -1104,6 +1104,79 @@ class ExcelExportServiceTest(unittest.TestCase):
                 self._expected_totals(),
             )
 
+    def _manual_repair(self, day="2026-01-13", years=5):
+        self.connection.execute(
+            """INSERT INTO gastos_extra(id_comunidad,fecha,descripcion,importe_total,años_amortizacion)
+               VALUES (?,?,'Factura R-42',500,?)""", (self.community_id, day, years))
+
+    def test_linked_repair_only_once_in_official_excel(self):
+        self._manual_repair()
+        self._add_maintenance_invoice("Taller", 500, "2026-01-13", "Fuga.pdf", "R-42")
+        self._add_maintenance_invoice("Taller", 500, "2026-02-13", "Averia.pdf", "R-43")
+        self.connection.commit()
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator())
+        book = load_workbook(result.output_path)
+        try:
+            sheet = book["OTROS GASTOS"]
+            self.assertEqual([500, 500, None], [sheet[f"F{i}"].value for i in (13, 14, 15)])
+            for row in (13, 14):
+                self.assertEqual([100] * 5, [sheet[f"{c}{row}"].value for c in "HIJKL"])
+        finally:
+            book.close()
+
+    def test_ambiguous_official_repair_blocks_fixed_costs(self):
+        import other_expenses
+        self._manual_repair()
+        self._add_maintenance_invoice("Taller", 500, "2026-01-13", "Cuota.pdf", "R-42")
+        args = (self.connection, self.community_id, "2025-09-01", "2026-08-31")
+        self.assertEqual({}, other_expenses.automatic_fixed_costs(*args))
+        self._manual_repair()
+        with self.assertRaisesRegex(ExportBlockedError, "R-42"):
+            other_expenses.automatic_fixed_costs(*args)
+
+    def test_expired_manual_repair_does_not_restart_or_hide_another_year(self):
+        from excel_export_service import _other_expense_rows
+        self._manual_repair("2023-10-10", 2)
+        self._add_maintenance_invoice("Taller", 500, "2023-10-10", "Fuga.pdf", "R-42")
+        case = _case_context(self.connection, self.case_id)
+        self.assertEqual([], _other_expense_rows(self.connection, case))
+        self._add_maintenance_invoice("Taller", 500, "2026-02-13", "Averia.pdf", "R-42")
+        rows = _other_expense_rows(self.connection, case)
+        self.assertEqual(["2026-02-13"], [row[0] for row in rows])
+
+    def test_hash_changes_with_current_and_carried_repair_years(self):
+        from excel_profiles import load_profile
+        case = _case_context(self.connection, self.case_id)
+        profile = load_profile("658_acs_v1", self.project_root)
+        for day in ("2026-01-13", "2024-01-13"):
+            self._manual_repair(day)
+            before = _input_hash(self.connection, case, profile)
+            self.connection.execute("UPDATE gastos_extra SET años_amortizacion=4 WHERE fecha=?", (day,))
+            self.assertNotEqual(before, _input_hash(self.connection, case, profile), day)
+
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_historical_gas_recalculates_tax_and_credit(self):
+        import excel_writer
+        book = Workbook()
+        for row, sign in ((12, 1), (13, -1)):
+            invoice = dict(termino_fijo=20 * sign, termino_variable=80 * sign, importe_total=121 * sign)
+            excel_writer._escribir_fila_gas(book.active, row, invoice, True, None)
+        path = self.root / "gas.xlsx"
+        book.save(path)
+        book.close()
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo_gas")
+        book = load_workbook(path, data_only=True)
+        try:
+            for row, sign in ((12, 1), (13, -1)):
+                values = [round(book.active[f"{c}{row}"].value * 100) for c in "JKL"]
+                self.assertEqual([2420 * sign, 9680 * sign, 12100 * sign], values)
+                print("Gas recalculado en céntimos", values)
+        finally:
+            book.close()
+
     def test_input_hash_covers_eligible_expenses_and_active_owner_identity(self):
         from excel_profiles import load_profile
 

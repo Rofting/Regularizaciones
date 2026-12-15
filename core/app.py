@@ -2467,7 +2467,7 @@ if __name__ == "__main__":
                 id_comunidad, tipo_suministro, proveedor, fecha_factura, importe_total,
                 archivo_origen, notas, num_factura)""")
             connection.execute("""CREATE TABLE gastos_extra(id_gasto, id_comunidad, activo,
-                fecha, descripcion, importe_total, años_amortizacion)""")
+                fecha, descripcion, importe_total, años_amortizacion, tipo_gasto)""")
             connection.executemany("""INSERT INTO facturas VALUES
                 (NULL,1,'MANTENIMIENTO','Taller',?,?,NULL,'Reparación',?)""",
                 [("2026-01-13", 370.47, "F9"), ("2026-05-07", 179.94, "F10"),
@@ -2480,8 +2480,21 @@ if __name__ == "__main__":
                      "columns": {"date": "D", "description": "E", "amount": "F"}}
             case = {"id_comunidad": 1, "id_periodo": 1,
                     "fecha_inicio": "2025-09-01", "fecha_fin": "2026-08-31"}
+            from excel_export_service import _expense_inputs
+            connection.execute("""INSERT INTO gastos_extra VALUES
+                (1,1,1,'2026-07-01','Factura R-42',500,5,'REPARACION')""")
+            connection.execute("""INSERT INTO facturas VALUES
+                (NULL,1,'MANTENIMIENTO','Taller','2026-07-01',500,NULL,'Reparación','R-42')""")
+            before = _expense_inputs(connection, case)
+            connection.execute("UPDATE gastos_extra SET años_amortizacion=2 WHERE id_gasto=1")
+            if before == _expense_inputs(connection, case):
+                raise RuntimeError("Plazo omitido de las entradas del Excel")
+            connection.execute("UPDATE gastos_extra SET años_amortizacion=5 WHERE id_gasto=1")
             _write_other_expenses(connection, book, case, table)
             import excel_writer
+            gas = book.create_sheet("GAS")
+            excel_writer._escribir_fila_gas(gas, 12, dict(
+                termino_fijo=20, termino_variable=80, importe_total=121), True, None)
             historical = book.create_sheet("HISTÓRICO")
             invoice = {"num_factura": "R-42", "importe_total": 500, "notas": "Reparación caldera"}
             repair = {"fecha": "2026-03-01", "descripcion": "Factura R-42",

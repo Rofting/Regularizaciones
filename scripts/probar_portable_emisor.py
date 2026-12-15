@@ -293,6 +293,14 @@ def check_repairs():
                 assert amounts == [last, 0, last, 0, last], amounts
             rows.append(dict(fila=row, cuotas_centimos=amounts, suma_centimos=sum(amounts)))
     with closing(load_workbook(gui.OUT / "amortizaciones.xlsx")) as book:
+        official = book["OTROS GASTOS"]
+        assert [official[f"F{i}"].value for i in range(17, 24)] == [500] + [None] * 6
+        annual = [official[f"{col}17"].value for col in "HIJKL"]
+        assert annual == [100] * 5, annual
+        gas = book["GAS"]
+        terms = [gas["J12"].value, gas["K12"].value, gas["L12"].value]
+        assert terms == [24.2, 96.8, "=SUM(J12:K12)"], terms
+        print("CONTROL R-42", annual, "GAS", terms, "plazo 5 a 2 detectado", flush=True)
         sheet = book["HISTÓRICO"]
         assert "Factura M-1" in sheet["A1"].value
         assert [sheet[f"F{i}"].value for i in range(6, 11)] == [None, None, 500, None, None]
