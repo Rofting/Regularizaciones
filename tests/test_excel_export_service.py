@@ -957,9 +957,18 @@ class ExcelExportServiceTest(unittest.TestCase):
                  (2, [0, 0, 0, 0, 2]), (4, [1, 1, 1, 1, 0])]
         expenses = []
         for i, (total, _) in enumerate(cases):
-            day = f"2026-03-{i + 1:02d}"
+            day = f"2026-03-{5 * i + 1:02d}"
             self._add_maintenance_invoice("Taller", total / 100, day, f"Fuga_{i}.pdf", f"F{i}")
             expenses.append(dict(fecha=day, importe_total=total / 100, años_amortizacion=5))
+        for sign, day in ((1, "2026-04-01"), (-1, "2026-04-10")):
+            cases.append((2 * sign, [sign, 0, sign, 0]))
+            expenses.append(dict(fecha=day, importe_total=sign * 0.02, años_amortizacion=4))
+            self.connection.execute(
+                """INSERT INTO gastos_extra
+                   (id_comunidad, descripcion, fecha, importe_total, años_amortizacion)
+                   VALUES (?, 'Reparación a cuatro años', ?, ?, 4)""",
+                (self.community_id, day, sign * 0.02),
+            )
         self.connection.commit()
         result = generate_official_excel(
             self.connection, id_case=self.case_id, project_root=self.project_root,
@@ -976,8 +985,8 @@ class ExcelExportServiceTest(unittest.TestCase):
         try:
             for i, (total, expected) in enumerate(cases):
                 row = block["fila_total"] - len(cases) + i
-                old = [round(historical.active[f"{c}{row}"].value * 100) for c in "GHIJK"]
-                new = [round(official["OTROS GASTOS"][f"{c}{13 + i}"].value * 100) for c in "HIJKL"]
+                old = [round(historical.active[f"{c}{row}"].value * 100) for c in "GHIJK"[:len(expected)]]
+                new = [round(official["OTROS GASTOS"][f"{c}{13 + i}"].value * 100) for c in "HIJKL"[:len(expected)]]
                 self.assertEqual(expected, old)
                 self.assertEqual(old, new)
                 self.assertEqual(total, sum(new))
