@@ -163,7 +163,7 @@ def _active_results(
               ON snap.id_distribution_run=latest.id_distribution_run
              AND snap.id_propietario=r.id_propietario
              AND snap.concept_key=r.concept_key
-            WHERE r.id_periodo=? AND p.id_comunidad=? AND p.activo=1
+            WHERE r.id_periodo=? AND p.id_comunidad=? AND p.activo=1 AND p.tipo_unidad='vivienda'
               AND r.concept_key IN ({placeholders})
             ORDER BY p.id_propietario,rc.display_order,r.concept_key""",
         (case["id_case"], case["id_periodo"], case["id_comunidad"], *profile_keys),

@@ -1205,7 +1205,7 @@ class ExcelExportServiceTest(unittest.TestCase):
             costs = [sheet[f"H{i}"].value for i in range(24, 32)]
             print("Análisis H24:H31", costs)
             self.assertEqual([100, 121, 650, 40], costs[:4])
-            self.assertAlmostEqual(60, costs[4] + costs[5])
+            self.assertEqual([40, 20], costs[4:6])
             self.assertEqual([100, 1071], costs[6:])
             light = book["ELECTRICIDAD"]
             row = excel_writer.ELEC_FILA_CABECERA + 4
@@ -1213,6 +1213,34 @@ class ExcelExportServiceTest(unittest.TestCase):
             print("Luz kWh, fijo, variable, total y precio", values)
             self.assertEqual([200, 24.2, 96.8, 121], values[:4])
             self.assertAlmostEqual(0.484, values[4])
+        finally:
+            book.close()
+
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_water_splits_are_per_receipt_including_credit_and_legacy(self):
+        import excel_writer as writer
+        path = self.root / "agua.xlsx"
+        book = Workbook()
+        sheet = book.active
+        for row, receipt in enumerate((
+            dict(importe_total=60, termino_fijo=20, termino_variable=40),
+            dict(importe_total=-12.1, termino_fijo=-2, termino_variable=-8),
+            dict(importe_total=0.01),
+            dict(importe_total=5, c_fija=5, c_variable=0),
+        ), 12):
+            writer._escribir_fila_agua(sheet, row, receipt)
+        writer._escribir_fila_suma_agua(sheet, 16, 12, 15)
+        self.assertIn("Estimación", sheet["V14"].comment.text)
+        book.save(path)
+        book.close()
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo_agua")
+        book = load_workbook(path, data_only=True)
+        try:
+            values = [[round(book.active[f"{c}{i}"].value * 100) for c in "TVW"] for i in range(12, 17)]
+            self.assertEqual([[6000, 4000, 2000], [-1210, -968, -242], [1, 1, 0],
+                              [500, 0, 500], [5291, 3033, 2258]], values)
+            print("Agua total, variable y fijo en céntimos", values)
         finally:
             book.close()
 

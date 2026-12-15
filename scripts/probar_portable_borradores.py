@@ -76,7 +76,62 @@ def check(exe, change):
         suite.doCleanups()
 
 
+def check_water(exe):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from openpyxl import load_workbook
+    from test_excel_export_service import ExcelExportServiceTest
+
+    fixture = ExcelExportServiceTest()
+    fixture.setUp()
+    try:
+        con = fixture.connection
+        for code, old in (("1 11", "P1-A"), ("11 1", "P1-B")):
+            con.execute("UPDATE propietarios SET codigo_vivienda=? WHERE codigo_vivienda=?", (code, old))
+        con.execute("DELETE FROM period_parameters WHERE parameter_key='extraordinary_expense_actual'")
+        for key, amount in (("acs_fixed_billed", 105), ("acs_variable_billed", 159)):
+            con.execute("UPDATE period_parameters SET numeric_value=? WHERE parameter_key=?", (amount, key))
+        con.commit()
+        shutil.copy2(ROOT / "plantillas/Plantilla_Cartas.docx", fixture.project_root / "plantillas")
+        with closing(load_workbook(fixture.template)) as book:
+            book["ANALISIS"]["H64"] = "=GAS!K10+ELECTRICIDAD!F10+AGUA!U10"
+            book["ANALISIS"]["J64"] = "=GAS!L10+ELECTRICIDAD!G10+AGUA!T10"
+            book.save(fixture.template)
+        root = fixture.root / "ensayo-agua"
+        run = subprocess.run([str(exe), "--self-test-water", str(fixture.case_id)],
+                             cwd=fixture.root, timeout=240,
+                             env={**os.environ, "REGULARIZACIONES_HOME": str(fixture.root / "aislado")})
+        if (root / "error.txt").exists():
+            raise RuntimeError((root / "error.txt").read_text(encoding="utf-8"))
+        run.check_returncode()
+        report = json.loads((root / "control.json").read_text(encoding="utf-8"))
+        assert len(report["blocks"]) == 4, report
+        with closing(load_workbook(report["excel"], data_only=True)) as book:
+            water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]
+            totals = [book["ANALISIS"][cell].value for cell in ("H64", "J64", "H66", "J66")]
+            print("AGUA fijo/variable/total", water, "ANALISIS", totals, "BLOQUEOS", report["blocks"])
+            assert water == [20, 40, 60] and totals == [65, 195, 105, 159]
+        with closing(sqlite3.connect(root / "prueba.db")) as db:
+            amounts = db.execute("""SELECT p.codigo_vivienda, SUM(r.billed_cents), SUM(r.actual_cents),
+                SUM(r.difference_cents) FROM owner_concept_results r JOIN propietarios p USING(id_propietario)
+                GROUP BY p.id_propietario ORDER BY p.id_propietario""").fetchall()
+        print("REPARTO vivienda, cobrado, real, saldo en céntimos", amounts)
+        assert amounts == [("1 11", 15188, 15438, 250), ("11 1", 11212, 10562, -650)]
+        folder = Path(report["pdf"])
+        assert len(list(folder.glob("*.pdf"))) == 2
+        for code, label, value in (("1_11", "a pagar", "2,50"), ("11_1", "a su favor", "6,50")):
+            path = next(folder.glob(f"CARTA_{code}_*.pdf"))
+            with pdfplumber.open(path) as pdf:
+                text = " ".join(pdf.pages[0].extract_text().lower().split())
+                assert len(pdf.pages) == 1 and label in text and value + " €" in text, (len(pdf.pages), text)
+                print("PDF", code, value, label, len(pdf.pages), "página")
+    finally:
+        fixture.tearDown()
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve(strict=True)
+    check_water(exe)
     for change in ("saldo", "correo"):
         check(exe, change)

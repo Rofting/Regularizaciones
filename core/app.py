@@ -2456,6 +2456,57 @@ if __name__ == "__main__":
                 for message in transport.messages]
         with Path(report).open("x", encoding="utf-8") as output:
             json.dump({"blocked": bool(reason), "reason": reason, "sent": sent}, output, ensure_ascii=False)
+    elif sys.argv[1:2] == ["--self-test-water"]:
+        import json
+        import shutil
+        from case_distribution import calculate_case_distribution, DistributionBlockedError
+        from case_letter_service import generate_case_letters, LetterGenerationBlockedError
+        from excel_export_service import generate_official_excel
+        from expedient_service import set_case_status
+
+        # Solo trabaja en una copia nueva del ensayo, sin abrir la base del despacho.
+        root = Path.cwd() / "ensayo-agua"
+        root.mkdir()
+        try:
+            for folder in ("config", "plantillas"):
+                shutil.copytree(Path.cwd() / "proyecto" / folder, root / folder)
+            db = root / "prueba.db"
+            with closing(sqlite3.connect((Path.cwd() / "gestion.db").as_uri() + "?mode=ro", uri=True)) as src, closing(sqlite3.connect(db)) as con:
+                src.backup(con)
+                con.row_factory = sqlite3.Row
+                case_id = int(sys.argv[2])
+                args = dict(id_case=case_id, project_root=root)
+                result = generate_official_excel(con, output_root=root, **args)
+                calculate_case_distribution(con, **args)
+                set_case_status(con, case_id, "calculated")
+                set_case_status(con, case_id, "reconciled")
+                con.commit()
+                blocks = []
+                for kind in ("garaje", "local"):
+                    con.execute("UPDATE propietarios SET tipo_unidad=? WHERE codigo_vivienda='11 1'", (kind,))
+                    con.commit()
+                    for name, action, error in (
+                        ("reparto", lambda: calculate_case_distribution(con, **args), DistributionBlockedError),
+                        ("cartas", lambda: generate_case_letters(db, **args), LetterGenerationBlockedError),
+                    ):
+                        try:
+                            action()
+                        except error as exc:
+                            if "regenerar Excel" not in str(exc):
+                                raise
+                            blocks.append([kind, name])
+                        else:
+                            raise RuntimeError(f"No se bloqueó {name} para {kind}")
+                con.execute("UPDATE propietarios SET tipo_unidad='vivienda' WHERE codigo_vivienda='11 1'")
+                con.commit()
+            letters = generate_case_letters(db, **args)
+            if letters.failures or letters.generated_count != 2:
+                raise RuntimeError(str(letters.failures))
+            (root / "control.json").write_text(json.dumps(dict(
+                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks)), encoding="utf-8")
+        except Exception:
+            (root / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            raise SystemExit(1)
     elif sys.argv[1:2] == ["--self-test-repairs"]:
         from openpyxl import Workbook
         from excel_export_service import _write_other_expenses

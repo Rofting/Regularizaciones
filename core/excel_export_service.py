@@ -534,7 +534,7 @@ def _input_hash(
         "eligible_expenses": _expense_inputs(connection, case),
         "owners": _query_dicts(
             connection,
-            """SELECT id_propietario,codigo_vivienda,nombre_propietario,coeficiente,activo
+            """SELECT id_propietario,codigo_vivienda,nombre_propietario,coeficiente,activo,tipo_unidad
                FROM propietarios WHERE id_comunidad=? ORDER BY id_propietario""",
             (case["id_comunidad"],),
         ),

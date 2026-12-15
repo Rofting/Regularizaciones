@@ -271,6 +271,17 @@ class CaseDistributionTest(unittest.TestCase):
 
         self.assertEqual(before, [tuple(row) for row in self._rows("acs_variable")])
 
+    def test_changing_only_unit_type_invalidates_distribution(self):
+        calculate_case_distribution(self.connection, id_case=self.case_id)
+        before = [tuple(row) for row in self._rows("credit")]
+        for kind in ("garaje", "local", "trastero"):
+            self.connection.execute("UPDATE propietarios SET tipo_unidad=? WHERE id_propietario=?",
+                                    (kind, self.owner_two))
+            self.connection.commit()
+            with self.assertRaisesRegex(DistributionBlockedError, "regenerar Excel"):
+                calculate_case_distribution(self.connection, id_case=self.case_id)
+            self.assertEqual(before, [tuple(row) for row in self._rows("credit")])
+
     def test_blocks_owner_coefficient_or_activity_change_after_export(self):
         calculate_case_distribution(self.connection, id_case=self.case_id)
         before = [tuple(row) for row in self._rows("credit")]

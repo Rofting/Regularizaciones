@@ -579,28 +579,33 @@ def _escribir_fila_agua(ws, fila: int, factura: dict):
     ws[f"T{fila}"] = f.get("importe_total", 0)
     ws[f"T{fila}"].number_format = "#,##0.00"
 
-    # Si vienen desglosados
-    if f.get("c_variable"):
-        ws[f"V{fila}"] = f.get("c_variable")
-        ws[f"V{fila}"].number_format = "#,##0.00"
-    if f.get("c_fija"):
-        ws[f"W{fila}"] = f.get("c_fija")
-        ws[f"W{fila}"].number_format = "#,##0.00"
+    fixed = f.get("termino_fijo")
+    variable = f.get("termino_variable")
+    if fixed is None and variable is None:
+        fixed, variable = f.get("c_fija"), f.get("c_variable")
+    total = f.get("importe_total")
+    if total is None:
+        total = (fixed or 0) + (variable or 0)
+        ws[f"T{fila}"] = total
+    if (fixed or 0) + (variable or 0) or not total:
+        fixed, variable = invoice_components_with_taxes(fixed, variable, total)
+        ws[f"V{fila}"] = variable
+        ws[f"W{fila}"] = fixed
+    else:
+        # Recibo histórico sin desglose. Ajustar el último céntimo por diferencia.
+        ws[f"V{fila}"] = f"=ROUND(0.55*T{fila},2)"
+        ws[f"W{fila}"] = f"=ROUND(T{fila}-V{fila},2)"
+        ws[f"V{fila}"].comment = Comment("Estimación 55 % variable y 45 % fijo por falta de desglose.", "Regularizaciones")
+    for col in ("V", "W"):
+        ws[f"{col}{fila}"].number_format = "#,##0.00"
 
 
 def _escribir_fila_suma_agua(ws, fila_suma: int, fila_ini: int, fila_fin: int):
-    """
-    Escribe la fila 'Suma ….' de un bloque AGUA.
-    Si alguna factura trae c_variable/c_fija desglosados, se suman esas
-    columnas directamente; para el resto (el caso normal hoy) se aplica el
-    mismo reparto 55% variable / 45% fijo que usa el Excel de referencia
-    (V=0.55*T, W=0.45*T), que es lo que referencian ANALISIS!28-29
-    ('CONSUMO AGUA FRIA' / 'FIJO AGUA FRIA').
-    """
+    """Suma los importes variables y fijos ya calculados por recibo."""
     ws[f"B{fila_suma}"] = "Suma …."
     ws[f"T{fila_suma}"] = f"=SUM(T{fila_ini}:T{fila_fin})"
-    ws[f"V{fila_suma}"] = f"=0.55*T{fila_suma}"
-    ws[f"W{fila_suma}"] = f"=0.45*T{fila_suma}"
+    ws[f"V{fila_suma}"] = f"=SUM(V{fila_ini}:V{fila_fin})"
+    ws[f"W{fila_suma}"] = f"=SUM(W{fila_ini}:W{fila_fin})"
     for col in ["T", "V", "W"]:
         ws[f"{col}{fila_suma}"].number_format = "#,##0.00"
 
@@ -1264,7 +1269,6 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                 f["consumo_m3"]  = volumes.get(f["id_factura"])
         elif t == "ELECTRICIDAD":
             f["consumo_kwh"] = total
-        # AGUA: importe_total ya es el campo correcto, c_variable/c_fija no están en BD
 
     # Facturas Metrigest (lecturas de vecinos — vienen de archivos_procesados + datos)
     # Se leen de la tabla lecturas_vecino como resumen por periodo
