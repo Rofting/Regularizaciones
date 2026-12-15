@@ -2429,6 +2429,79 @@ class AppGestionFincas(ctk.CTk):
 # ---------------------------------------------------------------------------
 # PUNTO DE ENTRADA
 # ---------------------------------------------------------------------------
+def _test_meter_readings(con, case_id, root):
+    """Pruebas del portable en una copia en memoria de las dos viviendas sintéticas."""
+    from case_distribution import (DistributionBlockedError, _consumption_weights,
+                                   allocate_concept_cents, calculate_case_distribution)
+    from document_review import approve_counter_reset_estimate
+    from excel_profiles import load_profile
+    from importar_lecturas_metrigest import apply_confirmed_readings
+
+    case = con.execute("SELECT * FROM regularization_cases WHERE id_case=?", (case_id,)).fetchone()
+    owners = dict(con.execute("SELECT codigo_vivienda,id_propietario FROM propietarios"))
+    one, two = owners["1 11"], owners["11 1"]
+    concept = next(c for c in load_profile("658_acs_v1", root).concepts if c.key == "acs_variable")
+    def weights():
+        return _consumption_weights(con, case, concept, [one, two])
+
+    con.execute("""UPDATE lecturas_vecino SET valor_acumulado=200
+                   WHERE id_propietario=? AND fecha_lectura='2026-08-31'""", (two,))
+    usage = weights()
+    shares = allocate_concept_cents(19500, usage)
+    report = {"consumo_cero": [float(usage[two]), shares[two]]}
+    try:
+        allocate_concept_cents(19500, {one: usage[two], two: usage[two]})
+    except DistributionBlockedError as error:
+        report["todos_cero"] = str(error)
+
+    con.execute("""UPDATE lecturas_vecino SET estado='real',metodo_estimacion=NULL,
+                   approved_by=NULL,approved_at=NULL WHERE id_propietario=?""", (one,))
+    document = con.execute("""INSERT INTO source_documents
+        (id_case,original_name,archived_path,sha256,document_kind,status)
+        VALUES (?,'prueba.xlsx','prueba.xlsx','prueba-contador','meter_readings','under_review')""",
+        (case_id,)).lastrowid
+    def apply(day, value):
+        return apply_confirmed_readings(con, case_id=case_id, document_id=document,
+            community_id=case["id_comunidad"], period_id=case["id_periodo"], source_path="prueba.xlsx",
+            readings=[dict(vivienda="1 11", tipo="ACS", fecha_ant=case["fecha_inicio"],
+                           fecha_act=day, val_ant=100, val_act=value)])
+
+    # Inspección adicional sin alterar los datos de las demás comprobaciones.
+    for day, value in (("2026-08-30", 5), ("2026-08-31", 0)):
+        con.execute("SAVEPOINT escenario")
+        try:
+            con.execute("""UPDATE lecturas_vecino SET fecha_lectura='2026-09-01'
+                           WHERE tipo='ACS' AND fecha_lectura='2026-08-31'""")
+            pending = apply(day, value)
+            record = con.execute("""SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino
+                WHERE id_propietario=? AND fecha_lectura=?""", (one, day)).fetchone()
+            report[day] = dict(observado=value, revision=pending, guardado=list(record) if record else None)
+            if not pending and record:
+                usage_one = _consumption_weights(con, case, concept, [one])
+                report[day]["consumo"] = float(usage_one[one])
+        finally:
+            con.execute("ROLLBACK TO escenario")
+            con.execute("RELEASE escenario")
+
+    pending = apply("2026-05-01", 95)
+    row = con.execute("""SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino
+                         WHERE id_propietario=? AND fecha_lectura='2026-05-01'""", (one,)).fetchone()
+    report["bajada_100_95"] = [pending, *row]
+    report["reinicio_100_5"] = apply(case["fecha_fin"], 5)
+    issue = con.execute("""SELECT id_issue FROM review_issues
+        WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()
+    try:
+        calculate_case_distribution(con, id_case=case_id, project_root=root)
+    except DistributionBlockedError as error:
+        report["bloqueo"] = str(error)
+    approve_counter_reset_estimate(con, issue[0], consumption="12",
+                                   reason="Cambio de contador simulado", approved_by="Prueba Windows")
+    row = con.execute("""SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino
+                         WHERE id_propietario=? AND fecha_lectura=?""", (one, case["fecha_fin"])).fetchone()
+    report["cambio_aprobado"] = [*row, float(weights()[one])]
+    return report
+
+
 if __name__ == "__main__":
     if "--self-test-email" in sys.argv:
         from email_sources import read_email_sources
@@ -2482,8 +2555,13 @@ if __name__ == "__main__":
                 set_case_status(con, case_id, "reconciled")
                 con.commit()
                 blocks = []
-                for kind in ("garaje", "local"):
-                    con.execute("UPDATE propietarios SET tipo_unidad=? WHERE codigo_vivienda='11 1'", (kind,))
+                for kind in ("garaje", "local", "metodo"):
+                    if kind == "metodo":
+                        con.execute("UPDATE propietarios SET tipo_unidad='vivienda' WHERE codigo_vivienda='11 1'")
+                        con.execute("""UPDATE lecturas_vecino SET metodo_estimacion='counter_reset_carry_forward'
+                            WHERE fecha_lectura='2026-08-31' AND metodo_estimacion='counter_reset_manual'""")
+                    else:
+                        con.execute("UPDATE propietarios SET tipo_unidad=? WHERE codigo_vivienda='11 1'", (kind,))
                     con.commit()
                     for name, action, error in (
                         ("reparto", lambda: calculate_case_distribution(con, **args), DistributionBlockedError),
@@ -2497,13 +2575,18 @@ if __name__ == "__main__":
                             blocks.append([kind, name])
                         else:
                             raise RuntimeError(f"No se bloqueó {name} para {kind}")
-                con.execute("UPDATE propietarios SET tipo_unidad='vivienda' WHERE codigo_vivienda='11 1'")
+                con.execute("""UPDATE lecturas_vecino SET metodo_estimacion='counter_reset_manual'
+                    WHERE fecha_lectura='2026-08-31' AND metodo_estimacion='counter_reset_carry_forward'""")
                 con.commit()
+                with closing(sqlite3.connect(":memory:")) as meters:
+                    con.backup(meters)
+                    meters.row_factory = sqlite3.Row
+                    meter_report = _test_meter_readings(meters, case_id, root)
             letters = generate_case_letters(db, **args)
             if letters.failures or letters.generated_count != 2:
                 raise RuntimeError(str(letters.failures))
             (root / "control.json").write_text(json.dumps(dict(
-                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks)), encoding="utf-8")
+                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks, meters=meter_report)), encoding="utf-8")
         except Exception:
             (root / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
             raise SystemExit(1)

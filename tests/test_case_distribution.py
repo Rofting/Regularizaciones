@@ -442,6 +442,32 @@ class CaseDistributionTest(unittest.TestCase):
 
         self.assertEqual(6, result.owner_result_count)
 
+    def test_method_only_change_blocks_stale_export_and_preserves_previous_balances(self):
+        self.connection.execute(
+            """INSERT INTO lecturas_vecino
+               (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado)
+               VALUES (?,?,'ACS','2026-07-31',50,'real')""",
+            (self.owner_one, self.period_id))
+        self.connection.execute(
+            """UPDATE lecturas_vecino SET estado='estimado',metodo_estimacion='counter_reset_manual',
+               approved_by='gestor',approved_at='2026-08-31T12:00:00'
+               WHERE id_propietario=? AND fecha_lectura='2026-08-31'""", (self.owner_one,))
+        self._refresh_validated_export()
+        calculate_case_distribution(self.connection, id_case=self.case_id)
+        before = [tuple(row) for row in self._rows("acs_variable")]
+        self.connection.execute(
+            """UPDATE lecturas_vecino SET metodo_estimacion='counter_reset_carry_forward'
+               WHERE id_propietario=? AND fecha_lectura='2026-08-31'""", (self.owner_one,))
+        self.connection.commit()
+        with self.assertRaisesRegex(DistributionBlockedError, "regenerar Excel"):
+            calculate_case_distribution(self.connection, id_case=self.case_id)
+        self.assertEqual(before, [tuple(row) for row in self._rows("acs_variable")])
+        self._refresh_validated_export()
+        calculate_case_distribution(self.connection, id_case=self.case_id)
+        after = [tuple(row) for row in self._rows("acs_variable")]
+        self.assertNotEqual(before, after)
+        print("Método de estimación, antes y después", before, after)
+
     def test_consumption_uses_latest_reliable_history_for_stale_carry_forward(self):
         self.connection.execute(
             """INSERT INTO lecturas_vecino

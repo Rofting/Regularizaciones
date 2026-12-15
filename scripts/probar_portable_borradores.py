@@ -89,6 +89,10 @@ def check_water(exe):
         con = fixture.connection
         for code, old in (("1 11", "P1-A"), ("11 1", "P1-B")):
             con.execute("UPDATE propietarios SET codigo_vivienda=? WHERE codigo_vivienda=?", (code, old))
+        con.execute("""UPDATE lecturas_vecino SET estado='estimado',metodo_estimacion='counter_reset_manual',
+            approved_by='Prueba Windows',approved_at='2026-09-01T10:00:00'
+            WHERE fecha_lectura='2026-08-31' AND id_propietario IN
+            (SELECT id_propietario FROM propietarios WHERE codigo_vivienda='1 11')""")
         con.execute("DELETE FROM period_parameters WHERE parameter_key='extraordinary_expense_actual'")
         for key, amount in (("acs_fixed_billed", 105), ("acs_variable_billed", 159)):
             con.execute("UPDATE period_parameters SET numeric_value=? WHERE parameter_key=?", (amount, key))
@@ -106,7 +110,13 @@ def check_water(exe):
             raise RuntimeError((root / "error.txt").read_text(encoding="utf-8"))
         run.check_returncode()
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
-        assert len(report["blocks"]) == 4, report
+        meters = report["meters"]
+        print("CONTADORES", meters, flush=True)
+        assert len(report["blocks"]) == 6 and report["blocks"][-2:] == [["metodo", "reparto"], ["metodo", "cartas"]], report
+        assert meters["consumo_cero"] == [0, 0] and "positiva" in meters["todos_cero"]
+        assert meters["bajada_100_95"] == [False, 100, "carry_forward_decrease"]
+        assert meters["reinicio_100_5"] and "incidencias abiertas" in meters["bloqueo"]
+        assert meters["cambio_aprobado"] == [112, "counter_reset_manual", 12]
         with closing(load_workbook(report["excel"], data_only=True)) as book:
             water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]
             totals = [book["ANALISIS"][cell].value for cell in ("H64", "J64", "H66", "J66")]

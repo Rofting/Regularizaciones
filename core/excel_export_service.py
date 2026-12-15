@@ -495,12 +495,16 @@ def _input_hash(
         reading_rows = _query_dicts(
             connection,
             f"""SELECT p.codigo_vivienda,l.tipo,l.fecha_lectura,l.valor_acumulado,l.estado,
-                       l.approved_by,l.approved_at
+                       l.metodo_estimacion,l.approved_by,l.approved_at
                 FROM period_readings l JOIN propietarios p ON p.id_propietario=l.id_propietario
                 WHERE p.id_comunidad=? AND l.id_periodo=? AND l.tipo IN ({placeholders})
                 ORDER BY p.codigo_vivienda,l.tipo,l.fecha_lectura""",
             (case["id_comunidad"], period_id, *reading_types),
         )
+        # Conservar la huella previa cuando no se ha usado ningún método.
+        for reading in reading_rows:
+            if reading["metodo_estimacion"] is None:
+                del reading["metodo_estimacion"]
     payload = {
         "case": {key: case[key] for key in (
             "id_case", "id_comunidad", "codigo", "comunidad_nombre", "nombre",
