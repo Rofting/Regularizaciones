@@ -2467,7 +2467,7 @@ def _test_meter_readings(con, case_id, root):
                            fecha_act=day, val_ant=100, val_act=value)])
 
     # Inspección adicional sin alterar los datos de las demás comprobaciones.
-    for day, value in (("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):
+    for day, value in (("2026-08-15", 0), ("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):
         con.execute("SAVEPOINT escenario")
         try:
             con.execute("""UPDATE lecturas_vecino SET fecha_lectura='2026-09-01'
@@ -2478,7 +2478,7 @@ def _test_meter_readings(con, case_id, root):
             report[day] = dict(observado=value, revision=pending, guardado=list(record) if record else None)
             issue = con.execute("""SELECT id_issue,code FROM review_issues
                 WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()
-            if not pending and record:
+            if day in {"2026-08-15", "2026-08-29"} and record:
                 import excel_export_service
                 try:
                     _consumption_weights(con, case, concept, [one])
@@ -2489,6 +2489,9 @@ def _test_meter_readings(con, case_id, root):
                 except excel_export_service.ExportBlockedError as error:
                     report[day]["excel"] = str(error)
             if issue:
+                apply(day, value)
+                report[day]["abiertas"] = con.execute("""SELECT COUNT(*) FROM review_issues
+                    WHERE id_document=? AND code='COUNTER_RESET' AND status='open'""", (document,)).fetchone()[0]
                 report[day]["incidencia"] = issue["code"]
                 try:
                     calculate_case_distribution(con, id_case=case_id, project_root=root)
@@ -2498,6 +2501,7 @@ def _test_meter_readings(con, case_id, root):
                     reason="Cierre verificado", approved_by="Prueba Windows")
                 report[day]["aprobado"] = con.execute("""SELECT valor_acumulado FROM lecturas_vecino
                     WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""", (one, day)).fetchone()[0]
+                report[day]["reaplicar"] = apply(day, value)
         finally:
             con.execute("ROLLBACK TO escenario")
             con.execute("RELEASE escenario")

@@ -287,6 +287,7 @@ def apply_confirmed_readings(
     pending_review = False
     unmatched: list[str] = []
     touched: set[tuple[int, str]] = set()
+    provisional = []
     closing_pairs = set()
     for item in readings:
         if not isinstance(item, dict) or str(item.get("fecha_act") or "").strip() != case_end:
@@ -434,6 +435,16 @@ def apply_confirmed_readings(
                            (TRIM(COALESCE(approved_by,''))<>'' AND approved_at IS NOT NULL))""",
                     (owner_id, service, final_date),
                 ).fetchone()
+        if case_end and final_date < case_end and final_value < effective_initial_value:
+            if reset_status in {"resolved", "dismissed"} and con.execute(
+                """SELECT 1 FROM lecturas_vecino WHERE id_propietario=? AND tipo=? AND fecha_lectura=?
+                   AND metodo_estimacion IN ('counter_reset_manual','counter_reset_carry_forward')
+                   AND trim(coalesce(approved_by,''))<>'' AND approved_at IS NOT NULL""",
+                (owner_id, service, final_date),
+            ).fetchone():
+                continue
+            if not closing_drop:
+                provisional.append((final_observation, field_name, initial_date, final_date))
         if final_value == 0 and not closing_drop:
             if not apply_zero_carry_forward(
                 con, owner_id=owner_id, service=service, reading_date=final_date,
@@ -510,6 +521,29 @@ def apply_confirmed_readings(
         retry_pending_zero_readings(con, case_id=case_id, owner_id=owner_id, service=service, period_id=period_id)
         refresh_carry_forward_readings(con, owner_id, service)
 
+    if case_end:
+        _retire_intermediate_drops(con, case_id, period_id, case_end, document_id)
+        for observation, field, start, end in provisional:
+            row = con.execute(
+                """SELECT r.valor_acumulado,o.observed_value FROM reading_observations o
+                   JOIN period_readings r ON r.id_lectura=o.effective_reading_id
+                   WHERE o.id_observation=? AND r.id_periodo=? AND o.status='carried_forward'
+                     AND r.estado='estimado' AND o.observed_value<r.valor_acumulado
+                     AND r.metodo_estimacion IN ('carry_forward_zero','carry_forward_decrease')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM period_readings n WHERE n.id_propietario=r.id_propietario
+                           AND n.tipo=r.tipo AND n.id_periodo=r.id_periodo
+                           AND n.fecha_lectura>r.fecha_lectura AND n.fecha_lectura<=?
+                     )""", (observation, period_id, case_end),
+            ).fetchone()
+            if row is not None:
+                _create_reading_issue(
+                    con, case_id, document_id, "COUNTER_RESET", f"{field}|{start}/{end}",
+                    f"Cierre anticipado del {end}. Revisa la bajada o incorpora una lectura posterior válida.",
+                    f"{_number_text(row[0])} -> {_number_text(row[1])}",
+                )
+                pending_review = True
+
     if unmatched:
         muestra = ", ".join(unmatched[:5])
         resto = f" y {len(unmatched) - 5} más" if len(unmatched) > 5 else ""
@@ -523,6 +557,36 @@ def apply_confirmed_readings(
         )
 
     return pending_review
+
+
+def _retire_intermediate_drops(con, case_id, period_id, case_end, current_document):
+    """Una lectura real que recupera el acumulado deja el arrastre como intermedio."""
+    rows = con.execute(
+        """SELECT DISTINCT i.id_issue,i.id_document FROM review_issues i
+           JOIN reading_observations o ON o.id_document=i.id_document
+           JOIN period_readings r ON r.id_lectura=o.effective_reading_id
+           JOIN propietarios p ON p.id_propietario=r.id_propietario
+           WHERE i.id_case=? AND i.code='COUNTER_RESET' AND i.status='open'
+             AND r.id_periodo=? AND r.fecha_lectura<? AND o.status='carried_forward'
+             AND r.metodo_estimacion IN ('carry_forward_zero','carry_forward_decrease')
+             AND substr(i.field_name,1,instr(i.field_name,'|')-1)='reading.' || p.codigo_vivienda || '.' || r.tipo
+             AND substr(i.field_name,-11)='/' || r.fecha_lectura
+             AND EXISTS (
+                 SELECT 1 FROM period_readings n WHERE n.id_periodo=r.id_periodo
+                   AND n.id_propietario=r.id_propietario AND n.tipo=r.tipo AND n.estado='real'
+                   AND n.fecha_lectura>r.fecha_lectura AND n.fecha_lectura<=?
+                   AND n.valor_acumulado>=r.valor_acumulado
+             )""", (case_id, period_id, case_end, case_end),
+    ).fetchall()
+    for issue_id, _ in rows:
+        con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
+                    (issue_id,))
+    for source in {row[1] for row in rows} - {current_document}:
+        if con.execute("""SELECT 1 FROM source_documents WHERE id_document=? AND document_kind='reading'
+                          AND NOT EXISTS (SELECT 1 FROM review_issues WHERE id_document=? AND status='open')""",
+                       (source, source)).fetchone():
+            from case_ingestion import apply_confirmed_source
+            apply_confirmed_source(con, case_id, source)
 
 
 def _number_text(value: float) -> str:

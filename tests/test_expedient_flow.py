@@ -502,6 +502,16 @@ class ExpedientFlowTest(unittest.TestCase):
             self.connection, self.case.id_case,
         )[0].status)
 
+    def add_later_reading(self, value=150):
+        period = expedient_service.link_case_to_period(self.connection, self.case.id_case)
+        self.connection.execute(
+            """INSERT INTO lecturas_vecino (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado)
+               SELECT p.id_propietario,?,'ACS',c.fecha_fin,?,'real'
+               FROM propietarios p JOIN regularization_cases c ON c.id_comunidad=p.id_comunidad
+               WHERE c.id_case=? AND p.codigo_vivienda='A'""", (period, value, self.case.id_case),
+        )
+        self.connection.commit()
+
     def add_confirmed_reading(self, final=120):
         self.connection.execute(
             """INSERT OR IGNORE INTO propietarios
@@ -693,9 +703,10 @@ class ExpedientFlowTest(unittest.TestCase):
     def test_counter_decrease_is_carried_forward_without_negative_use(self):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
+        self.add_later_reading()
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
         final = self.connection.execute(
-            "SELECT valor_acumulado,estado,metodo_estimacion FROM lecturas_vecino ORDER BY fecha_lectura DESC"
+            "SELECT valor_acumulado,estado,metodo_estimacion FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
         ).fetchone()
         self.assertEqual((100.0, "estimado", "carry_forward_decrease"), tuple(final))
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
@@ -704,6 +715,7 @@ class ExpedientFlowTest(unittest.TestCase):
     def test_normalized_owner_code_allows_automatic_decrease_carry_forward(self):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
+        self.add_later_reading()
         self.connection.execute(
             "UPDATE propietarios SET codigo_vivienda='A.' WHERE id_comunidad=?",
             (self.community_id,),
@@ -715,7 +727,7 @@ class ExpedientFlowTest(unittest.TestCase):
         )
 
         self.assertEqual(100.0, self.connection.execute(
-            "SELECT valor_acumulado FROM lecturas_vecino ORDER BY fecha_lectura DESC"
+            "SELECT valor_acumulado FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
         ).fetchone()[0])
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
         self.assertEqual("validated", self.document_status(document))

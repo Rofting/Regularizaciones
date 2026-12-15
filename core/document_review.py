@@ -217,6 +217,18 @@ def _counter_reset_target(
     # además el estado 'contador_averiado' bloqueaba los casos en los que el
     # gestor ya había resuelto a mano un conflicto sobre esa misma lectura, que
     # la dejaba en 'real' sin dejar de ser un reinicio.
+    if final["metodo_estimacion"] in {"carry_forward_zero", "carry_forward_decrease"}:
+        # El valor provisional conserva el acumulado. La decisión y la auditoría
+        # corresponden a la cifra recibida en este documento y en esta fecha.
+        original = connection.execute(
+            """SELECT DISTINCT observed_value FROM reading_observations
+               WHERE id_document=? AND effective_reading_id=? AND fecha_lectura=?
+                 AND status='carried_forward' AND observed_value<?""",
+            (issue["id_document"], final["id_lectura"], final_date, initial["valor_acumulado"]),
+        ).fetchall()
+        if len(original) != 1 or final["approved_by"]:
+            raise LookupError("No hay una lectura original inequívoca pendiente de aprobación")
+        final = dict(final, valor_acumulado=original[0][0])
     if final["valor_acumulado"] >= initial["valor_acumulado"]:
         raise LookupError(
             "La lectura final ya no es menor que la inicial: no hay reinicio que aprobar"

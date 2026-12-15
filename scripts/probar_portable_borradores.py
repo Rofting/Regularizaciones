@@ -115,10 +115,13 @@ def check_water(exe):
         early = meters["2026-08-29"]
         assert early["reparto"] == early["excel"]
         assert "Revisa el cierre de ACS de la vivienda 1 11 del 2026-08-29" in early["excel"]
-        for day, value in (("2026-08-30", 5), ("2026-08-31", 0)):
+        for day, value, method in (("2026-08-15", 100, "carry_forward_zero"),
+                                   ("2026-08-29", 100, "carry_forward_decrease"),
+                                   ("2026-08-30", 5, None), ("2026-08-31", 0, None)):
             result = meters[day]
             assert result["revision"] and result["incidencia"] == "COUNTER_RESET"
-            assert result["guardado"] == [value, None]
+            assert result["abiertas"] == 1 and not result["reaplicar"]
+            assert result["guardado"] == [value, method]
             assert "incidencias abiertas" in result["bloqueo"]
             assert result["aprobado"] == 107
         assert len(report["blocks"]) == 6 and report["blocks"][-2:] == [["metodo", "reparto"], ["metodo", "cartas"]], report

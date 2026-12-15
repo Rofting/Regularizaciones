@@ -28,6 +28,7 @@ from source_analysis import SourceAnalysis, SourceLocator
 class UnifiedIngestionRegressionTest(unittest.TestCase):
     setUp = test_expedient_flow.ExpedientFlowTest.setUp
     tearDown = test_expedient_flow.ExpedientFlowTest.tearDown
+    add_later_reading = test_expedient_flow.ExpedientFlowTest.add_later_reading
     add_confirmed_reading = test_expedient_flow.ExpedientFlowTest.add_confirmed_reading
     _prepare_structural_case = test_expedient_flow.ExpedientFlowTest._prepare_structural_case
 
@@ -877,7 +878,11 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-02-28' WHERE id_case=?", (self.case.id_case,))
         document = self.add_confirmed_reading(final=5)
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
-        self.connection.execute("INSERT INTO lecturas_vecino (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado) SELECT id_propietario,id_periodo,tipo,'2026-02-28',150 FROM lecturas_vecino LIMIT 1")
+        issues = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(["COUNTER_RESET"], [item.code for item in issues])
+        later = self._reading_document([("2026-01-01", 100, "2026-02-28", 150)], dwelling="A")
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, later.id_document)
+        self.assertFalse(document_review.case_has_unapplied_sources(self.connection, self.case.id_case))
         rows = self.connection.execute("SELECT fecha_lectura,valor_acumulado FROM lecturas_vecino ORDER BY fecha_lectura").fetchall()
         self.assertEqual([("2026-01-01", 100), ("2026-01-31", 100), ("2026-02-28", 150)], [tuple(r) for r in rows])
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
@@ -911,6 +916,25 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
     def test_closing_drop_on_eve_requires_review(self):
         self._check_closing_drop(5, "2026-02-01")
 
+    def test_early_close_uses_original_value_for_approval(self):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?",
+                                (self.case.id_case,))
+        document = self.add_confirmed_reading(final=5)
+        for _ in range(2):
+            case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        issues = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(["COUNTER_RESET"], [issue.code for issue in issues])
+        self.assertEqual("reading.A.ACS|2026-01-01/2026-01-31", issues[0].field_name)
+        document_review.approve_counter_reset_estimate(
+            self.connection, issues[0].id_issue, consumption="7", reason="Verificado", approved_by="gestor",
+        )
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        self.assertEqual(("5", "107"), tuple(self.connection.execute(
+            "SELECT original_value,corrected_value FROM manual_corrections WHERE id_issue=?",
+            (issues[0].id_issue,),
+        ).fetchone()))
+
     def test_zero_final_requires_review(self):
         self._check_closing_drop(0, "2026-01-31")
 
@@ -918,6 +942,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-02-28' WHERE id_case=?",
                                 (self.case.id_case,))
         document = self.add_confirmed_reading(final=0)
+        self.add_later_reading()
 
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
 
@@ -1029,7 +1054,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
             )],
         )
 
-    def _reading_document(self, rows):
+    def _reading_document(self, rows, dwelling="B"):
         # Un archivo distinto por informe: con el mismo contenido sería el mismo documento.
         source = Path(self.reading_file).with_name(f"lecturas_{abs(hash(str(rows)))}.csv")
         source.write_text(str(rows), encoding="utf-8")
@@ -1037,7 +1062,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
             self.connection, self.case.id_case, source_path=str(source),
             archive_root=self.archive_root, document_kind="reading",
             candidates={"vecinos": json.dumps([
-                {"vivienda": "B", "tipo": "ACS", "fecha_ant": a, "val_ant": va,
+                {"vivienda": dwelling, "tipo": "ACS", "fecha_ant": a, "val_ant": va,
                  "fecha_act": b, "val_act": vb} for a, va, b, vb in rows
             ])},
             required_fields=(),
@@ -1276,6 +1301,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
     def test_positive_decrease_uses_last_reliable_value_without_manual_issue(self):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=16)
+        self.add_later_reading()
 
         case_ingestion.apply_confirmed_source(
             self.connection, self.case.id_case, document.id_document,
@@ -1314,7 +1340,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
                VALUES (?,?,'ACS','2025-12-31',599,'real','histórico')""",
             (owner_id, period_id),
         )
-        self.connection.commit()
+        self.add_later_reading(650)
         document = case_ingestion.add_document_to_case(
             self.connection,
             self.case.id_case,
@@ -1343,6 +1369,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
                 ("2025-12-31", 599, "real", None),
                 ("2026-01-01", 599, "estimado", "carry_forward_decrease"),
                 ("2026-01-31", 599, "estimado", "carry_forward_decrease"),
+                ("2026-07-31", 650, "real", None),
             ],
             [tuple(row) for row in readings],
         )
@@ -1402,6 +1429,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
     def test_two_decreases_in_one_source_are_each_carried_forward(self):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))
         self.connection.execute("INSERT INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,'A','Vecino')", (self.community_id,))
+        self.add_later_reading(250)
         rows = [
             {"vivienda": "A", "tipo": "ACS", "fecha_ant": "2026-01-01", "val_ant": 100,
              "fecha_act": "2026-01-31", "val_act": 5},
@@ -1412,7 +1440,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.confirm(document)
         issues = document_review.list_open_issues(self.connection, self.case.id_case)
         self.assertEqual(0, len(issues))
-        self.assertEqual([100, 100, 200, 200], [row[0] for row in self.connection.execute(
+        self.assertEqual([100, 100, 200, 200, 250], [row[0] for row in self.connection.execute(
             "SELECT valor_acumulado FROM lecturas_vecino ORDER BY fecha_lectura")])
         self.assertEqual([5, 8], [row[0] for row in self.connection.execute(
             "SELECT observed_value FROM reading_observations WHERE status='carried_forward' ORDER BY fecha_lectura")])
@@ -1421,6 +1449,7 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
     def test_automatic_decrease_does_not_create_counter_reset_targets(self):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin='2026-07-31' WHERE id_case=?", (self.case.id_case,))  # lectura intermedia
         document = self.add_confirmed_reading(final=5)
+        self.add_later_reading()
         case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM counter_reset_targets").fetchone()[0])
