@@ -285,10 +285,12 @@ def check_repairs():
     rows = []
     with closing(load_workbook(gui.OUT / "amortizaciones.xlsx", data_only=True)) as book:
         sheet = book["OTROS GASTOS"]
-        for row, total, last in ((13, 37047, 7411), (14, 17994, 3598)):
+        for row, total, last in ((13, 37047, 7411), (14, 17994, 3598), (15, 3, 1), (16, -3, -1)):
             amounts = [round(sheet[f"{col}{row}"].value * 100) for col in "HIJKL"]
             assert round(sheet[f"F{row}"].value * 100) == total == sum(amounts), amounts
             assert amounts[-1] == last
+            if abs(total) == 3:
+                assert amounts == [last, 0, last, 0, last], amounts
             rows.append(dict(fila=row, cuotas_centimos=amounts, suma_centimos=sum(amounts)))
     with closing(load_workbook(gui.OUT / "amortizaciones.xlsx")) as book:
         sheet = book["HISTÓRICO"]

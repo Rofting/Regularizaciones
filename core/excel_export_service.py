@@ -912,9 +912,10 @@ def _annual_amount(total, share, years, offset):
     regular = _cents(share)
     last = cents - regular * (years - 1)
     if last * cents < 0:
-        # Para importes diminutos, evita una última cuota de signo contrario.
-        units, extra = divmod(abs(cents), years)
-        return (1 if cents >= 0 else -1) * (units + int(offset < extra)) / 100
+        # Igual que el histórico, resta los acumulados redondeados de cada ejercicio.
+        def accumulated(n):
+            return (Decimal(cents * n) / years).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return float((accumulated(offset + 1) - accumulated(offset)) / 100)
     return (last if offset == years - 1 else regular) / 100
 
 

@@ -2470,7 +2470,8 @@ if __name__ == "__main__":
                 fecha, descripcion, importe_total, años_amortizacion)""")
             connection.executemany("""INSERT INTO facturas VALUES
                 (NULL,1,'MANTENIMIENTO','Taller',?,?,NULL,'Reparación',?)""",
-                [("2026-01-13", 370.47, "F9"), ("2026-05-07", 179.94, "F10")])
+                [("2026-01-13", 370.47, "F9"), ("2026-05-07", 179.94, "F10"),
+                 ("2026-06-01", 0.03, "F11"), ("2026-06-02", -0.03, "F12")])
             sheet = book.active
             sheet.title = "OTROS GASTOS"
             for index in range(6):

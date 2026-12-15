@@ -947,6 +947,45 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             book.close()
 
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice no está instalado")
+    def test_official_and_historical_annual_cents_match(self):
+        import excel_writer
+
+        cases = [(3, [1, 0, 1, 0, 1]), (-3, [-1, 0, -1, 0, -1]),
+                 (37047, [7409] * 4 + [7411]), (-17994, [-3599] * 4 + [-3598]),
+                 (2, [0, 0, 0, 0, 2]), (4, [1, 1, 1, 1, 0])]
+        expenses = []
+        for i, (total, _) in enumerate(cases):
+            day = f"2026-03-{i + 1:02d}"
+            self._add_maintenance_invoice("Taller", total / 100, day, f"Fuga_{i}.pdf", f"F{i}")
+            expenses.append(dict(fecha=day, importe_total=total / 100, años_amortizacion=5))
+        self.connection.commit()
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+        path = self.root / "historico_cuotas.xlsx"
+        book = Workbook()
+        block = excel_writer._escribir_bloque_reparaciones(book.active, "2026", expenses)
+        book.save(path)
+        book.close()
+        LibreOfficeRecalculator().recalculate(path, self.root / "recalculo_cuotas")
+        historical = load_workbook(path, data_only=True)
+        official = load_workbook(result.output_path, data_only=True)
+        try:
+            for i, (total, expected) in enumerate(cases):
+                row = block["fila_total"] - len(cases) + i
+                old = [round(historical.active[f"{c}{row}"].value * 100) for c in "GHIJK"]
+                new = [round(official["OTROS GASTOS"][f"{c}{13 + i}"].value * 100) for c in "HIJKL"]
+                self.assertEqual(expected, old)
+                self.assertEqual(old, new)
+                self.assertEqual(total, sum(new))
+                print("Cuotas en céntimos", total, "histórico", old, "expediente", new)
+        finally:
+            historical.close()
+            official.close()
+
     def test_ambiguous_maintenance_requires_review_before_writing(self):
         import excel_writer as writer
         book = Workbook()
