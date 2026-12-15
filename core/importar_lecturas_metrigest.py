@@ -562,13 +562,18 @@ def apply_confirmed_readings(
 def _retire_intermediate_drops(con, case_id, period_id, case_end, current_document):
     """Una lectura real que recupera el acumulado deja el arrastre como intermedio."""
     rows = con.execute(
-        """SELECT DISTINCT i.id_issue,i.id_document FROM review_issues i
+        """SELECT DISTINCT i.id_issue,i.id_document,r.estado,r.id_propietario,r.tipo,
+                  r.fecha_lectura,o.id_observation,o.source_path,o.observed_value,r.id_lectura
+           FROM review_issues i
            JOIN reading_observations o ON o.id_document=i.id_document
            JOIN period_readings r ON r.id_lectura=o.effective_reading_id
            JOIN propietarios p ON p.id_propietario=r.id_propietario
            WHERE i.id_case=? AND i.code='COUNTER_RESET' AND i.status='open'
-             AND r.id_periodo=? AND r.fecha_lectura<? AND o.status='carried_forward'
-             AND r.metodo_estimacion IN ('carry_forward_zero','carry_forward_decrease')
+             AND r.id_periodo=? AND r.fecha_lectura<? AND trim(coalesce(r.approved_by,''))=''
+             AND ((o.status='carried_forward' AND r.estado='estimado'
+                   AND r.metodo_estimacion IN ('carry_forward_zero','carry_forward_decrease'))
+                  OR (r.estado='contador_averiado' AND o.status='review_required'
+                      AND r.fecha_lectura=date(?,'-1 day')))
              AND substr(i.field_name,1,instr(i.field_name,'|')-1)='reading.' || p.codigo_vivienda || '.' || r.tipo
              AND substr(i.field_name,-11)='/' || r.fecha_lectura
              AND EXISTS (
@@ -576,12 +581,30 @@ def _retire_intermediate_drops(con, case_id, period_id, case_end, current_docume
                    AND n.id_propietario=r.id_propietario AND n.tipo=r.tipo AND n.estado='real'
                    AND n.fecha_lectura>r.fecha_lectura AND n.fecha_lectura<=?
                    AND n.valor_acumulado>=r.valor_acumulado
-             )""", (case_id, period_id, case_end, case_end),
+                   AND n.valor_acumulado>=(
+                       SELECT MAX(prior.valor_acumulado) FROM period_readings prior
+                       WHERE prior.id_periodo=r.id_periodo AND prior.tipo=r.tipo
+                         AND prior.id_propietario=r.id_propietario AND prior.fecha_lectura<r.fecha_lectura
+                         AND prior.estado IN ('real','estimado')
+                   )
+             )""", (case_id, period_id, case_end, case_end, case_end),
     ).fetchall()
-    for issue_id, _ in rows:
+    resolved = set()
+    for row in rows:
+        if row["estado"] == "contador_averiado":
+            if not apply_decrease_carry_forward(
+                con, owner_id=row["id_propietario"], service=row["tipo"], period_id=period_id,
+                reading_date=row["fecha_lectura"], observation_id=row["id_observation"],
+                source_path=row["source_path"] or "",
+            ):
+                continue
+            if row["observed_value"] == 0:
+                con.execute("UPDATE lecturas_vecino SET metodo_estimacion='carry_forward_zero' WHERE id_lectura=?",
+                            (row["id_lectura"],))
         con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
-                    (issue_id,))
-    for source in {row[1] for row in rows} - {current_document}:
+                    (row["id_issue"],))
+        resolved.add(row["id_document"])
+    for source in resolved - {current_document}:
         if con.execute("""SELECT 1 FROM source_documents WHERE id_document=? AND document_kind='reading'
                           AND NOT EXISTS (SELECT 1 FROM review_issues WHERE id_document=? AND status='open')""",
                        (source, source)).fetchone():

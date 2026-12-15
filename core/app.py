@@ -2506,6 +2506,20 @@ def _test_meter_readings(con, case_id, root):
             con.execute("ROLLBACK TO escenario")
             con.execute("RELEASE escenario")
 
+    for day in ("2026-08-29", "2026-08-30"):
+        con.execute("SAVEPOINT recuperacion")
+        try:
+            con.execute("""UPDATE lecturas_vecino SET fecha_lectura='2026-09-01'
+                           WHERE tipo='ACS' AND fecha_lectura='2026-08-31'""")
+            opened = apply(day, 5)
+            later = apply("2026-08-31", 150)
+            count = con.execute("""SELECT count(*) FROM review_issues
+                WHERE id_document=? AND status='open'""", (document,)).fetchone()[0]
+            report[day]["recuperacion"] = [opened, later, count, float(_consumption_weights(con, case, concept, [one])[one])]
+        finally:
+            con.execute("ROLLBACK TO recuperacion")
+            con.execute("RELEASE recuperacion")
+
     pending = apply("2026-05-01", 95)
     row = con.execute("""SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino
                          WHERE id_propietario=? AND fecha_lectura='2026-05-01'""", (one,)).fetchone()

@@ -124,6 +124,8 @@ def check_water(exe):
             assert result["guardado"] == [value, method]
             assert "incidencias abiertas" in result["bloqueo"]
             assert result["aprobado"] == 107
+            if day in {"2026-08-29", "2026-08-30"}:
+                assert result["recuperacion"] == [True, False, 0, 50]
         assert len(report["blocks"]) == 6 and report["blocks"][-2:] == [["metodo", "reparto"], ["metodo", "cartas"]], report
         assert meters["consumo_cero"] == [0, 0] and "positiva" in meters["todos_cero"]
         assert meters["bajada_100_95"] == [False, 100, "carry_forward_decrease"]
