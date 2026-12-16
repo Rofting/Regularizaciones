@@ -112,6 +112,10 @@ def check_water(exe):
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
         meters = report["meters"]
         print("INTERVALOS", meters["intervalos"], flush=True)
+        assert meters["intervalos"] == [
+            [["resolved", "open", "resolved"], [107, 8], "averiado"],
+            [["resolved", "resolved", "resolved"], [107, 213], "ok"],
+        ]
         print("CONTADORES", meters, flush=True)
         first, last = meters["grupo"]
         assert first[0] == {"1 11": 100, "11 1": 213}

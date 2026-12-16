@@ -1036,6 +1036,40 @@ def _reapply_bootstrap_master(connection, case_id, document_id):
     )
 
 
+def _resolve_reset_interval(connection, case, owner, issue, initial, final):
+    """Cierra solo avisos de la misma pareja de lecturas, incluso en otras fuentes."""
+    field = issue["field_name"].partition("|")[0]
+    start, end = initial["fecha_lectura"], final["fecha_lectura"]
+    dated = f"{field}|{start}/{end}"
+    plain = field if (start, end) == (case["fecha_inicio"], case["fecha_fin"]) else None
+    rows = connection.execute(
+        """SELECT i.id_issue,i.id_document FROM review_issues i
+           LEFT JOIN counter_reset_targets t ON t.id_issue=i.id_issue
+           WHERE i.id_case=? AND i.code='COUNTER_RESET' AND i.status='open'
+             AND (i.field_name=? OR substr(i.field_name,1,instr(i.field_name,'|')-1)=?)
+             AND ((t.initial_reading_id=? AND t.final_reading_id=?)
+                  OR (t.id_issue IS NULL AND i.field_name IN (?,?)))""",
+        (case["id_case"], field, field, initial["id_lectura"], final["id_lectura"],
+         dated, plain),
+    ).fetchall()
+    if not any(row["id_issue"] == issue["id_issue"] for row in rows):
+        raise LookupError("No se puede confirmar el intervalo de la incidencia")
+    connection.executemany(
+        "UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
+        [(row["id_issue"],) for row in rows],
+    )
+    pending = connection.execute(
+        """SELECT 1 FROM review_issues i JOIN regularization_cases c ON c.id_case=i.id_case
+           WHERE c.id_comunidad=? AND i.code='COUNTER_RESET' AND i.status='open'
+             AND (i.field_name=? OR substr(i.field_name,1,instr(i.field_name,'|')-1)=?)
+           LIMIT 1""", (case["id_comunidad"], field, field),
+    ).fetchone()
+    column = "estado_contador_acs" if field.endswith(".ACS") else "estado_contador_cal"
+    connection.execute(f"UPDATE propietarios SET {column}=? WHERE id_propietario=?",
+                       ("averiado" if pending else "ok", owner["id_propietario"]))
+    return {row["id_document"] for row in rows}
+
+
 def approve_counter_reset_estimate(
     connection: sqlite3.Connection,
     issue_id: int,
@@ -1098,26 +1132,10 @@ def approve_counter_reset_estimate(
                WHERE id_lectura=?""",
             (corrected_text, notes, normalized_approver, final["id_lectura"]),
         )
-        owner_state = "estado_contador_acs" if issue["field_name"].partition("|")[0].endswith(".ACS") else "estado_contador_cal"
-        connection.execute(
-            f"UPDATE propietarios SET {owner_state}='ok' WHERE id_propietario=?",
-            (owner["id_propietario"],),
-        )
-        # El mismo reinicio lo reportan todos los ficheros de lecturas que
-        # cubren ese intervalo, y el índice de unicidad es por documento: sin
-        # esto quedaban incidencias gemelas que ya no se podían aprobar.
-        connection.execute(
-            """UPDATE review_issues SET status='resolved',resolved_at=datetime('now')
-               WHERE status='open' AND code=? AND field_name=? AND id_case=?""",
-            (_COUNTER_RESET_CODE, issue["field_name"], issue["id_case"]),
-        )
-        connection.execute(
-            """UPDATE review_issues SET status='resolved',resolved_at=datetime('now')
-               WHERE id_issue=?""",
-            (issue_id,),
-        )
+        sources = _resolve_reset_interval(connection, case, owner, issue, initial, final)
         resolved = _issue_row(connection, issue_id)
-        _reapply_reviewed_document(connection, issue['id_case'], issue['id_document'])
+        for source in sorted(sources):
+            _reapply_reviewed_document(connection, issue["id_case"], source)
     return review_issue_from_row(resolved)
 
 
@@ -1151,11 +1169,14 @@ def carry_forward_counter_resets_for_source(
         ).fetchall()
         if not rows:
             return 0
+        sources = set()
         for row in rows:
             issue = _issue_row(connection, row["id_issue"])
             if issue is None:
                 raise LookupError("Incidencia de reinicio no encontrada")
-            _case, owner, initial, final = _counter_reset_target(connection, issue)
+            if issue["status"] != "open":
+                continue
+            case, owner, initial, final = _counter_reset_target(connection, issue)
             original_text = _decimal_text(Decimal(str(final["valor_acumulado"])))
             corrected_text = _decimal_text(Decimal(str(initial["valor_acumulado"])))
             notes = (
@@ -1187,20 +1208,9 @@ def carry_forward_counter_resets_for_source(
                    WHERE id_lectura=?""",
                 (corrected_text, notes, normalized_approver, final["id_lectura"]),
             )
-            owner_state = (
-                "estado_contador_acs"
-                if issue["field_name"].partition("|")[0].endswith(".ACS")
-                else "estado_contador_cal"
-            )
-            connection.execute(
-                f"UPDATE propietarios SET {owner_state}='ok' WHERE id_propietario=?",
-                (owner["id_propietario"],),
-            )
-            connection.execute(
-                "UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
-                (issue["id_issue"],),
-            )
-        _reapply_reviewed_document(connection, case_id, document_id)
+            sources.update(_resolve_reset_interval(connection, case, owner, issue, initial, final))
+        for source in sorted(sources):
+            _reapply_reviewed_document(connection, case_id, source)
     return len(rows)
 
 

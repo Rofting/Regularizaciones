@@ -1174,13 +1174,18 @@ def _counter_reset_status(
 ) -> str | None:
     row = con.execute(
         """SELECT i.status FROM review_issues i
+           JOIN regularization_cases c ON c.id_case=i.id_case
            LEFT JOIN counter_reset_targets t ON t.id_issue=i.id_issue
            LEFT JOIN lecturas_vecino a ON a.id_lectura=t.initial_reading_id
            LEFT JOIN lecturas_vecino b ON b.id_lectura=t.final_reading_id
-           WHERE i.id_document=? AND i.code='COUNTER_RESET' AND i.field_name IN (?,?)
-             AND (t.id_issue IS NULL OR (a.fecha_lectura=? AND b.fecha_lectura=?))
+           WHERE i.id_document=? AND i.code='COUNTER_RESET'
+             AND (i.field_name=? OR substr(i.field_name,1,instr(i.field_name,'|')-1)=?)
+             AND ((t.id_issue IS NOT NULL AND a.fecha_lectura=? AND b.fecha_lectura=?)
+                  OR (t.id_issue IS NULL AND (i.field_name=?
+                      OR (i.field_name=? AND c.fecha_inicio=? AND c.fecha_fin=?))))
            ORDER BY i.id_issue DESC LIMIT 1""",
-        (document_id, field_name, f"{field_name}|{initial_date}/{final_date}", initial_date, final_date),
+        (document_id, field_name, field_name, initial_date, final_date,
+         f"{field_name}|{initial_date}/{final_date}", field_name, initial_date, final_date),
     ).fetchone()
     return row["status"] if row is not None else None
 

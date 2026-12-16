@@ -1064,6 +1064,61 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         ).fetchone()[0])
         self.assertTrue(document_review.list_open_issues(self.connection, self.case.id_case))
 
+    def _two_reset_intervals(self):
+        con, case_id = self.connection, self.case.id_case
+        doc = self.add_confirmed_reading(final=5)
+        case_ingestion.apply_confirmed_source(con, case_id, doc.id_document)
+        full, = document_review.list_open_issues(con, case_id)
+        owner, period = con.execute(
+            "SELECT id_propietario,id_periodo FROM lecturas_vecino WHERE fecha_lectura='2026-01-01'"
+        ).fetchone()
+        ids = [con.execute("""INSERT INTO lecturas_vecino
+            (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado)
+            VALUES (?,?,'ACS',?,?,?)""", (owner, period, day, value, state)).lastrowid
+            for day, value, state in (("2026-01-10", 120, "real"), ("2026-01-20", 4, "contador_averiado"))]
+        extra = []
+        for n, suffix in enumerate(("", "|2026-01-10/2026-01-20")):
+            name = f"parcial-{n}.csv"
+            source = con.execute("""INSERT INTO source_documents
+                (id_case,original_name,archived_path,sha256,document_kind,status)
+                VALUES (?,?,?,?,'reading','under_review')""", (case_id, name, name, name)).lastrowid
+            extra.append(document_review.create_review_issue(
+                con, case_id, source, code="COUNTER_RESET", field_name="reading.A.ACS" + suffix,
+                message="Lectura parcial",
+            ))
+        con.execute("INSERT INTO counter_reset_targets(id_issue,initial_reading_id,final_reading_id) VALUES (?,?,?)",
+                    (extra[0].id_issue, *ids))
+        con.commit()
+        return full, *extra
+
+    def test_reset_interval_does_not_close_another_pair_or_leak_on_reimport(self):
+        from importar_lecturas_metrigest import _counter_reset_status
+        full, partial, duplicate = self._two_reset_intervals()
+        con = self.connection
+        document_review.approve_counter_reset_estimate(
+            con, full.id_issue, consumption="7", reason="Mes", approved_by="gestor")
+        self.assertEqual([partial.id_issue, duplicate.id_issue], [
+            item.id_issue for item in document_review.list_open_issues(con, self.case.id_case)])
+        self.assertIsNone(_counter_reset_status(con, full.id_document, "reading.A.ACS", "2026-01-10", "2026-01-20"))
+        self.assertEqual("averiado", con.execute(
+            "SELECT estado_contador_acs FROM propietarios WHERE codigo_vivienda='A'").fetchone()[0])
+        document_review.approve_counter_reset_estimate(
+            con, duplicate.id_issue, consumption="13", reason="Parcial", approved_by="gestor")
+        self.assertFalse(document_review.list_open_issues(con, self.case.id_case))
+        self.assertEqual([133, 107], [r[0] for r in con.execute(
+            "SELECT valor_acumulado FROM lecturas_vecino WHERE estado='estimado' ORDER BY fecha_lectura")])
+        self.assertEqual(2, con.execute("SELECT COUNT(*) FROM manual_corrections").fetchone()[0])
+
+    def test_bulk_reset_only_resolves_matching_interval(self):
+        full, partial, duplicate = self._two_reset_intervals()
+        self.assertEqual(1, document_review.carry_forward_counter_resets_for_source(
+            self.connection, case_id=self.case.id_case, document_id=partial.id_document,
+            reason="Parcial", approved_by="gestor"))
+        pending, = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(full.id_issue, pending.id_issue)
+        self.assertEqual("resolved", self.connection.execute(
+            "SELECT status FROM review_issues WHERE id_issue=?", (duplicate.id_issue,)).fetchone()[0])
+
     def _grouped_readings(self, initial, final):
         self.connection.executemany(
             "INSERT OR IGNORE INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,?,?)",
