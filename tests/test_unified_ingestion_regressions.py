@@ -1064,6 +1064,51 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         ).fetchone()[0])
         self.assertTrue(document_review.list_open_issues(self.connection, self.case.id_case))
 
+    def _grouped_readings(self, initial, final):
+        self.connection.executemany(
+            "INSERT OR IGNORE INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario) VALUES (?,?,?)",
+            [(self.community_id, code, code) for code in ("1 11", "11 1")],
+        )
+        self.connection.commit()
+        document = case_ingestion.add_document_to_case(
+            self.connection, self.case.id_case, source_path=self.reading_file,
+            archive_root=self.archive_root, document_kind="reading",
+            candidates={"vecinos": json.dumps([
+                dict(vivienda=code, tipo="ACS", fecha_ant="2026-01-01", fecha_act="2026-01-31",
+                     val_ant=initial, val_act=final) for code in ("1 11", "11 1")
+            ])}, required_fields=(),
+        ).document
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        issues = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(2, len(issues))
+        return document, {i.field_name: i.id_issue for i in issues}
+
+    def test_individual_zero_only_confirms_selected_dwelling(self):
+        doc, ids = self._grouped_readings(0, 0)
+        args = dict(case_id=self.case.id_case, document_id=doc.id_document, reason="Contrastado", approved_by="gestor")
+        selected = ids["reading.11 1.ACS"]
+        confirm = document_review.confirm_initial_zero_readings_for_source
+        self.assertEqual(1, confirm(self.connection, issue_id=selected, **args))
+        with self.assertRaises(LookupError):
+            confirm(self.connection, issue_id=selected, **args)
+        pending, = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual(ids["reading.1 11.ACS"], pending.id_issue)
+        self.assertEqual(1, confirm(self.connection, **args))
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+
+    def test_group_after_one_estimate_only_carries_remaining_dwelling(self):
+        doc, ids = self._grouped_readings(100, 5)
+        document_review.approve_counter_reset_estimate(
+            self.connection, ids["reading.11 1.ACS"], consumption="13", reason="Verificado", approved_by="gestor")
+        self.assertEqual(1, document_review.carry_forward_counter_resets_for_source(
+            self.connection, case_id=self.case.id_case, document_id=doc.id_document,
+            reason="Mantener", approved_by="gestor"))
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, doc.id_document)
+        self.assertEqual({"1 11": 100, "11 1": 113}, dict(self.connection.execute(
+            """SELECT codigo_vivienda,valor_acumulado FROM lecturas_vecino JOIN propietarios USING(id_propietario)
+               WHERE fecha_lectura='2026-01-31'""")))
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+
     def test_confirming_initial_zeroes_for_one_source_applies_them_in_bulk(self):
         self.connection.execute(
             """INSERT INTO propietarios (id_comunidad,codigo_vivienda,nombre_propietario)

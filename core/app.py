@@ -1613,12 +1613,9 @@ class AppGestionFincas(ctk.CTk):
                 ctk.CTkLabel(
                     detail,
                     text=(
-                        f"{issue.archived_path.name} · Se aplica un único criterio temporal "
-                        "a todas las viviendas de este informe; las lecturas originales "
-                        "y la decisión se conservan en el histórico."
-                        if is_reset_group else
-                        (f"{issue.archived_path.name} · Aplica un único criterio: se conserva la lectura "
-                         "canónica si existe; si no, el cero queda como lectura inicial auditada.")
+                        f"{issue.archived_path.name} · Revisa por vivienda o aplica el mismo criterio a las pendientes."
+                        if reset_count > 1 and (is_reset_group or is_zero_group) else
+                        f"{issue.archived_path.name} · Comprueba la lectura inicial a cero."
                         if is_zero_group else
                         f"{expedient_ui.source_display_name(issue.archived_path)} · "
                         f"{expedient_ui.issue_message(issue)}"
@@ -1631,11 +1628,8 @@ class AppGestionFincas(ctk.CTk):
                 ).pack(fill="x", pady=(2, 0))
                 actions = ctk.CTkFrame(row, fg_color="transparent")
                 actions.pack(side="right", padx=8, pady=7)
-                if is_reset_group:
-                    resolve_command = lambda current=issue, count=reset_count: expedient_ui.open_counter_reset_carry_forward_dialog(
-                        self, current.id_case, current.id_document, count,
-                        current.archived_path.name,
-                    )
+                if reset_count > 1 and (is_reset_group or is_zero_group):
+                    resolve_command = lambda current=issue: expedient_ui.open_meter_group_dialog(self, current)
                 elif is_zero_group:
                     resolve_command = lambda current=issue, count=reset_count: expedient_ui.open_initial_zero_confirmation_dialog(
                         self, current.id_case, current.id_document, count,
@@ -2429,7 +2423,7 @@ class AppGestionFincas(ctk.CTk):
 # ---------------------------------------------------------------------------
 # PUNTO DE ENTRADA
 # ---------------------------------------------------------------------------
-def _test_meter_dialog(db, case_id, owner, day):
+def _test_meter_dialog(db, case_id, owner, day, grouped_db):
     """Acciona los controles reales de la revisión en una copia sintética aislada."""
     import expedient_ui
     import time
@@ -2452,11 +2446,15 @@ def _test_meter_dialog(db, case_id, owner, day):
             yield child
             yield from widgets(child)
 
-    def press(label):
+    def press(label, dwelling=None):
         deadline = time.monotonic() + 8
         while True:
             app.update()
             buttons = [w for w in widgets(app) if isinstance(w, ctk.CTkButton) and w.cget("text") == label]
+            if dwelling:
+                buttons = [button for button in buttons if any(
+                    isinstance(w, ctk.CTkLabel) and w.cget("text").startswith(dwelling + " · ACS")
+                    for w in button.master.winfo_children())]
             if (len(buttons) == 1 and buttons[0].winfo_viewable()
                     and app.grab_current() is buttons[0].winfo_toplevel()):
                 break
@@ -2477,10 +2475,31 @@ def _test_meter_dialog(db, case_id, owner, day):
         reason.insert(0, "Comprobación de interfaz Windows")
         press("Aprobar estimación")
         with closing(sqlite3.connect(db)) as check:
-            return list(check.execute("""SELECT valor_acumulado,metodo_estimacion,approved_by,
+            single = list(check.execute("""SELECT valor_acumulado,metodo_estimacion,approved_by,
                 (SELECT count(*) FROM review_issues WHERE id_case=? AND status='open')
                 FROM lecturas_vecino WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""",
                 (case_id, owner, day)).fetchone())
+
+        app.ruta_bd_expedientes = grouped_db
+        expedient_ui.open_confirm_sources_dialog(app, case_id)
+        press("Revisar por vivienda")
+        press("Estimar", "1 11")
+        press("Cancelar")
+        states = []
+        for code, amount in (("11 1", "13"), ("1 11", "7")):
+            press("Estimar", code)
+            value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
+            value.insert(0, amount)
+            reason.insert(0, "Estimación de " + code)
+            press("Aprobar estimación")
+            with closing(sqlite3.connect(grouped_db)) as check:
+                readings = dict(check.execute("""SELECT p.codigo_vivienda,l.valor_acumulado
+                    FROM lecturas_vecino l JOIN propietarios p USING(id_propietario)
+                    WHERE l.tipo='ACS' AND l.fecha_lectura=?""", (day,)))
+                pending = [row[0] for row in check.execute("""SELECT field_name FROM review_issues
+                    WHERE id_case=? AND status='open'""", (case_id,))]
+                states.append([readings, pending])
+        return single, states
     finally:
         messagebox.showwarning = warning
         app.destroy()
@@ -2534,7 +2553,21 @@ def _test_meter_readings(con, case_id, root):
             readings=[dict(vivienda="1 11", tipo="ACS", fecha_ant=case["fecha_inicio"],
                            fecha_act="2026-08-29", val_ant=100, val_act=5)])
         ui.commit()
-    report["interfaz"] = _test_meter_dialog(root / "interfaz.db", case_id, one, "2026-08-29")
+        grouped_db = root / "grupo.db"
+        with closing(sqlite3.connect(grouped_db)) as group:
+            ui.backup(group)
+            group.row_factory = sqlite3.Row
+            apply_confirmed_readings(group, case_id=case_id, document_id=document,
+                community_id=case["id_comunidad"], period_id=case["id_periodo"], source_path="prueba.xlsx",
+                readings=[dict(vivienda="11 1", tipo="ACS", fecha_ant=case["fecha_inicio"],
+                               fecha_act="2026-08-29", val_ant=200, val_act=8)])
+            group.commit()
+    report["interfaz"], report["grupo"] = _test_meter_dialog(
+        root / "interfaz.db", case_id, one, "2026-08-29", grouped_db)
+    with closing(sqlite3.connect(grouped_db)) as check:
+        check.row_factory = sqlite3.Row
+        used = _consumption_weights(check, case, concept, [one, two])
+        report["consumos_grupo"] = [float(used[one]), float(used[two])]
 
     for day, wrong in (("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):
         con.execute("SAVEPOINT rectificacion")

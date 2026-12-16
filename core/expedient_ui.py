@@ -3008,19 +3008,11 @@ def open_confirm_sources_dialog(app: "AppGestionFincas", case_id: int) -> None:
                     group, text=Path(issue.archived_path).name,
                     font=UIM.fuente(12, "bold"), wraplength=740,
                 ).pack(anchor="w", padx=12, pady=(10, 2))
-                if issue.code == "COUNTER_RESET" and reset_count > 1:
-                    message = (
-                        f"Se detectaron {reset_count} contadores reiniciados en el mismo informe de período. "
-                        "Puedes conservar de una vez la última lectura válida de cada vivienda hasta que "
-                        "lleguen lecturas posteriores fiables."
-                    )
-                    action_text = f"Mantener lecturas previas ({reset_count})"
-                    action = lambda selected=issue, count=reset_count: (
-                        dialog.destroy(),
-                        open_counter_reset_carry_forward_dialog(
-                            app, selected.id_case, selected.id_document, count,
-                            Path(selected.archived_path).name,
-                        ),
+                if issue.code in {"COUNTER_RESET", "READING_ZERO_REVIEW"} and reset_count > 1:
+                    message = f"{reset_count} incidencias. Revisa cada vivienda o aplica un criterio conjunto."
+                    action_text = "Revisar por vivienda"
+                    action = lambda selected=issue: (
+                        dialog.destroy(), open_meter_group_dialog(app, selected),
                     )
                 elif issue.code == "READING_ZERO_REVIEW":
                     message = (
@@ -3104,6 +3096,75 @@ def open_confirm_sources_dialog(app: "AppGestionFincas", case_id: int) -> None:
     render()
 
 
+def _meter_label(issue):
+    field, _, interval = issue.field_name.partition("|")
+    code, _, service = field.removeprefix("reading.").rpartition(".")
+    service = "Calefacción" if service == "CALEFACCION" else service
+    return f"{code} · {service}" + (f" · {interval.replace('/', ' a ')}" if interval else "")
+
+
+def open_meter_group_dialog(app, representative):
+    """Recarga las pendientes del mismo documento y tipo después de cada decisión."""
+    case_id, document = representative.id_case, representative.id_document
+    with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+        pending = [i for i in document_review.list_open_issues(con, case_id)
+                   if i.id_document == document and i.code == representative.code]
+    if not pending:
+        return
+    reset = representative.code == "COUNTER_RESET"
+    name = source_display_name(representative.archived_path)
+    dialog = _dialog(app, "Revisar por vivienda", 780, 560)
+    ctk.CTkLabel(dialog, text=f"{name} · Pendientes ({len(pending)})",
+                 font=UIM.fuente(16, "bold"), wraplength=710).pack(anchor="w", padx=22, pady=16)
+
+    def back():
+        open_meter_group_dialog(app, representative)
+
+    def choose(item):
+        dialog.destroy()
+        if reset:
+            open_issue_dialog(app, item, on_return=back)
+        else:
+            open_initial_zero_confirmation_dialog(app, case_id, document, 1, name,
+                                                  selected=item, on_return=back)
+
+    def together():
+        dialog.destroy()
+        action = open_counter_reset_carry_forward_dialog if reset else open_initial_zero_confirmation_dialog
+        action(app, case_id, document, len(pending), name)
+
+    footer = ctk.CTkFrame(dialog, fg_color="transparent")
+    footer.pack(side="bottom", fill="x", padx=20, pady=16)
+    ctk.CTkButton(footer, text="Cerrar", command=dialog.destroy,
+                  **UIM.secondary_button_kwargs()).pack(side="right")
+    label = "Mantener lecturas previas" if reset else "Confirmar ceros pendientes"
+    ctk.CTkButton(footer, text=f"{label} ({len(pending)})", command=together,
+                  **UIM.secondary_button_kwargs()).pack(side="left")
+    panel = ctk.CTkScrollableFrame(dialog, fg_color=C["panel"])
+    panel.pack(fill="both", expand=True, padx=20)
+    for item in pending:
+        row = ctk.CTkFrame(panel, fg_color=C["panel_2"])
+        row.pack(fill="x", pady=4)
+        title = _meter_label(item)
+        ctk.CTkButton(row, text="Estimar" if reset else "Confirmar cero", width=132,
+                      command=lambda current=item: choose(current)).pack(side="right", padx=12, pady=10)
+        ctk.CTkLabel(row, text=title, font=UIM.fuente(13, "bold"), anchor="w",
+                     wraplength=490).pack(fill="x", padx=12, pady=(6, 0))
+        ctk.CTkLabel(row, text=(item.detected_value or item.message).replace("->", "→"),
+                     anchor="w", wraplength=490).pack(fill="x", padx=12, pady=(0, 6))
+
+
+def _meter_cancel(dialog, on_return):
+    def cancel():
+        dialog.destroy()
+        if on_return:
+            on_return()
+    if on_return:
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", lambda event: cancel())
+    return cancel
+
+
 def open_counter_reset_carry_forward_dialog(
     app: "AppGestionFincas", case_id: int, document_id: int, count: int, source_name: str,
 ) -> None:
@@ -3174,8 +3235,9 @@ def open_counter_reset_carry_forward_dialog(
 
 def open_initial_zero_confirmation_dialog(
     app: "AppGestionFincas", case_id: int, document_id: int, count: int, source_name: str,
+    *, selected=None, on_return=None,
 ) -> None:
-    """Pide una única confirmación humana para ceros iniciales de una fuente."""
+    """Confirma el cero seleccionado o los pendientes de la fuente."""
     dialog = _dialog(app, "Resolver lecturas a 0", 700, 430)
     panel = ctk.CTkFrame(dialog, fg_color=C["panel"], corner_radius=16)
     panel.pack(fill="both", expand=True, padx=18, pady=18)
@@ -3185,7 +3247,8 @@ def open_initial_zero_confirmation_dialog(
     ctk.CTkLabel(
         panel,
         text=(
-            f"{source_name} contiene {count} lecturas a 0. Si ya hay una lectura canónica fiable "
+            (f"Vivienda {_meter_label(selected)}. " if selected else f"{source_name} contiene {count} lecturas a 0. ")
+            + "Si ya hay una lectura canónica fiable "
             "para esa fecha, se conservará; si no existe, el cero se guardará como lectura inicial real. "
             "Las lecturas posteriores del archivo podrán continuar normalmente."
         ),
@@ -3197,7 +3260,7 @@ def open_initial_zero_confirmation_dialog(
     actions = ctk.CTkFrame(panel, fg_color="transparent")
     actions.pack(fill="x", padx=22, pady=(22, 18))
     ctk.CTkButton(
-        actions, text="Cancelar", command=dialog.destroy, height=38, corner_radius=9,
+        actions, text="Cancelar", command=_meter_cancel(dialog, on_return), height=38, corner_radius=9,
         **UIM.secondary_button_kwargs(),
     ).pack(side="right")
 
@@ -3212,7 +3275,7 @@ def open_initial_zero_confirmation_dialog(
         try:
             resolved = document_review.confirm_initial_zero_readings_for_source(
                 connection, case_id=case_id, document_id=document_id,
-                reason=rationale, approved_by="usuario_local",
+                reason=rationale, approved_by="usuario_local", issue_id=selected.id_issue if selected else None,
             )
             remaining = len(document_review.list_open_issues(connection, case_id))
             ready = None
@@ -3232,8 +3295,11 @@ def open_initial_zero_confirmation_dialog(
         else:
             app.log(f"Criterio aplicado a {resolved} lecturas a 0. Quedan {remaining} incidencia(s).", "aviso")
 
+        if on_return:
+            on_return()
+
     ctk.CTkButton(
-        actions, text=f"Aplicar a los {count} ceros", command=confirm_zeroes,
+        actions, text="Confirmar cero" if selected else f"Aplicar a los {count} ceros", command=confirm_zeroes,
         height=38, corner_radius=9, fg_color=C["exito"], hover_color=C["exito_hover"],
         font=UIM.fuente(12, "bold"),
     ).pack(side="right", padx=(0, 8))
@@ -4466,7 +4532,7 @@ def open_mixed_energy_dialog(app, issue, *, reopen_coherence=False):
     ctk.CTkButton(panel, text='Cerrar', command=close).pack(anchor='w', padx=8)
 
 
-def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
+def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=None) -> None:
     route = resolution_route_for_issue(issue)
     if route == 'mixed_energy_supply':
         open_mixed_energy_dialog(app, issue)
@@ -4509,6 +4575,8 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
         ("FORMATO", guidance["format"]),
         ("POR QUÉ SE PIDE", guidance["why"]),
     ]
+    if route == "counter_reset_estimate":
+        facts = [facts[0], ("VIVIENDA Y SERVICIO", _meter_label(issue))]
     if issue.detected_value:
         facts.insert(2, ("VALOR DETECTADO", issue.detected_value))
     if issue_message(issue) != guidance["what_to_find"]:
@@ -4575,7 +4643,8 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
             justify="left",
             wraplength=520,
         ).grid(row=3, column=0, sticky="w", padx=22, pady=(14, 0))
-        value = _field(panel, "Consumo estimado del período (m³)", 4)
+        unit = " (m³)" if issue.field_name.partition("|")[0].endswith(".ACS") else ""
+        value = _field(panel, "Consumo estimado del período" + unit, 4)
         reason = _field(panel, "Motivo/soporte de la estimación", 6)
         action_row = 8
         action_text = "Aprobar estimación"
@@ -4645,7 +4714,7 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
     ctk.CTkButton(
         actions,
         text="Cancelar",
-        command=dialog.destroy,
+        command=_meter_cancel(dialog, on_return),
         height=38,
         corner_radius=9,
         fg_color="transparent",
@@ -4727,7 +4796,9 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue) -> None:
             app.log("Listo para cálculo", "ok")
         else:
             app.log(f"{remaining} incidencia(s) por resolver", "aviso")
-        if open_next and remaining:
+        if on_return:
+            on_return()
+        elif open_next and remaining:
             app.after(50, app._accion_resolver_incidencias)
 
     ctk.CTkButton(

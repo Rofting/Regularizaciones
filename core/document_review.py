@@ -1211,8 +1211,9 @@ def confirm_initial_zero_readings_for_source(
     document_id: int,
     reason: str,
     approved_by: str,
+    issue_id: int | None = None,
 ) -> int:
-    """Confirma en bloque ceros iniciales de una fuente y reanuda su aplicación."""
+    """Confirma uno o todos los ceros iniciales de la fuente."""
     normalized_reason = reason.strip()
     normalized_approver = approved_by.strip()
     if not normalized_reason:
@@ -1232,10 +1233,12 @@ def confirm_initial_zero_readings_for_source(
         rows = connection.execute(
             """SELECT id_issue,field_name FROM review_issues
                WHERE id_case=? AND id_document=? AND code='READING_ZERO_REVIEW'
-                 AND status='open' ORDER BY id_issue""",
-            (case_id, document_id),
+                 AND status='open' AND (? IS NULL OR id_issue=?) ORDER BY id_issue""",
+            (case_id, document_id, issue_id, issue_id),
         ).fetchall()
         if not rows:
+            if issue_id is not None:
+                raise LookupError("El cero seleccionado ya no está pendiente en esta fuente")
             return 0
 
         for issue in rows:

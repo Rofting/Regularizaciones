@@ -112,6 +112,11 @@ def check_water(exe):
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
         meters = report["meters"]
         print("CONTADORES", meters, flush=True)
+        first, last = meters["grupo"]
+        assert first[0] == {"1 11": 100, "11 1": 213}
+        assert len(first[1]) == 1 and first[1][0].startswith("reading.1 11.ACS|")
+        assert last == [{"1 11": 107, "11 1": 213}, []]
+        assert meters["consumos_grupo"] == [7, 13]
         assert meters["interfaz"] == [107, "counter_reset_manual", "usuario_local", 0]
         for day in ("2026-08-29", "2026-08-30", "2026-08-31"):
             assert meters["rectificada_" + day] == [True, False, False, 0, 150, "real", 50]
