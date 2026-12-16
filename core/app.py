@@ -2505,6 +2505,51 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
         app.destroy()
 
 
+def _test_reset_intervals(con, case, owner):
+    """Dos intervalos del mismo contador y un duplicado con fechas en el campo."""
+    from document_review import approve_counter_reset_estimate, create_review_issue
+
+    con.execute("SAVEPOINT intervalos")
+    try:
+        con.execute("UPDATE propietarios SET estado_contador_acs='averiado' WHERE id_propietario=?", (owner,))
+        dates = ("2025-10-01", "2025-10-31", "2026-03-01", "2026-03-31")
+        ids = []
+        for day, value, state in zip(dates, (100, 5, 200, 8), ("real", "contador_averiado") * 2):
+            ids.append(con.execute("""INSERT INTO lecturas_vecino
+                (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado,fuente)
+                VALUES (?,?,'ACS',?,?,?,'ensayo')""", (owner, case["id_periodo"], day, value, state)).lastrowid)
+        issues = []
+        for index, suffix in enumerate(("", "", "|" + dates[0] + "/" + dates[1])):
+            name = f"intervalo-{index}.xlsx"
+            doc = con.execute("""INSERT INTO source_documents
+                (id_case,original_name,archived_path,sha256,document_kind,status)
+                VALUES (?,?,?,?,'reading','under_review')""", (case["id_case"], name, name, name)).lastrowid
+            issue = create_review_issue(con, case["id_case"], doc, code="COUNTER_RESET",
+                                        field_name="reading.1 11.ACS" + suffix, message="Reinicio de prueba")
+            issues.append(issue.id_issue)
+            if not suffix:
+                con.execute("""INSERT INTO counter_reset_targets(id_issue,initial_reading_id,final_reading_id)
+                               VALUES (?,?,?)""", (issue.id_issue, ids[2*index], ids[2*index+1]))
+
+        def snapshot():
+            statuses = [con.execute("SELECT status FROM review_issues WHERE id_issue=?", (i,)).fetchone()[0]
+                        for i in issues]
+            values = [con.execute("SELECT valor_acumulado FROM lecturas_vecino WHERE id_lectura=?",
+                                  (i,)).fetchone()[0] for i in ids[1::2]]
+            state = con.execute("SELECT estado_contador_acs FROM propietarios WHERE id_propietario=?",
+                                (owner,)).fetchone()[0]
+            return [statuses, values, state]
+
+        approve_counter_reset_estimate(con, issues[0], consumption="7", reason="Octubre", approved_by="Windows")
+        first = snapshot()
+        if first[0][1] == "open":
+            approve_counter_reset_estimate(con, issues[1], consumption="13", reason="Marzo", approved_by="Windows")
+        return [first, snapshot()]
+    finally:
+        con.execute("ROLLBACK TO intervalos")
+        con.execute("RELEASE intervalos")
+
+
 def _test_meter_readings(con, case_id, root):
     """Pruebas del portable en una copia en memoria de las dos viviendas sintéticas."""
     from case_distribution import (DistributionBlockedError, _consumption_weights,
@@ -2525,6 +2570,7 @@ def _test_meter_readings(con, case_id, root):
     usage = weights()
     shares = allocate_concept_cents(19500, usage)
     report = {"consumo_cero": [float(usage[two]), shares[two]]}
+    report["intervalos"] = _test_reset_intervals(con, case, one)
     try:
         allocate_concept_cents(19500, {one: usage[two], two: usage[two]})
     except DistributionBlockedError as error:
