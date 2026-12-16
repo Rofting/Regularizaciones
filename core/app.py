@@ -2432,7 +2432,11 @@ class AppGestionFincas(ctk.CTk):
 def _test_meter_dialog(db, case_id, owner, day):
     """Acciona los controles reales de la revisión en una copia sintética aislada."""
     import expedient_ui
+    import time
     app = ctk.CTk()
+    app.geometry("960x750+0+0")
+    app._preparar_dialogo = AppGestionFincas._preparar_dialogo.__get__(app)
+    app._grab_seguro = AppGestionFincas._grab_seguro
     app.ruta_bd_expedientes = db
     app._procesando = False
     app._refrescar_lista_expedientes = lambda **kwargs: None
@@ -2449,10 +2453,16 @@ def _test_meter_dialog(db, case_id, owner, day):
             yield from widgets(child)
 
     def press(label):
-        app.update()
-        buttons = [w for w in widgets(app) if isinstance(w, ctk.CTkButton) and w.cget("text") == label]
-        if len(buttons) != 1 or not buttons[0].winfo_ismapped():
-            raise RuntimeError(f"Botón no disponible: {label} ({len(buttons)}) {errors}")
+        deadline = time.monotonic() + 8
+        while True:
+            app.update()
+            buttons = [w for w in widgets(app) if isinstance(w, ctk.CTkButton) and w.cget("text") == label]
+            if (len(buttons) == 1 and buttons[0].winfo_viewable()
+                    and app.grab_current() is buttons[0].winfo_toplevel()):
+                break
+            if errors or time.monotonic() >= deadline:
+                raise RuntimeError(f"Botón no disponible: {label} ({len(buttons)}) {errors}")
+            app.after(25)
         buttons[0].invoke()
         app.update()
         if errors:
