@@ -913,6 +913,16 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
     def test_same_day_zero_corrected_at_close(self):
         self._check_same_day("2026-01-31", 0, 150)
 
+    def test_same_day_third_source_cannot_undo_correction(self):
+        self._check_same_day("2026-01-31", 0, 150)
+        other = self._reading_document([("2026-01-01", 100, "2026-01-31", 5)], dwelling="A")
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, other.id_document)
+        issue, = document_review.list_open_issues(self.connection, self.case.id_case)
+        self.assertEqual((other.id_document, "READING_CONFLICT"), (issue.id_document, issue.code))
+        self.assertEqual((150, "real"), tuple(self.connection.execute(
+            "SELECT valor_acumulado,estado FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()))
+
     def test_same_day_early_correction(self):
         self._check_same_day("2026-02-28", 5, 150)
 

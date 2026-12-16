@@ -424,6 +424,28 @@ def apply_confirmed_readings(
         ).fetchone():
             # Reaplicar la fuente sustituida no debe deshacer la rectificación.
             continue
+        if (reset_status not in {"resolved", "dismissed"} and 0 < final_value < effective_initial_value
+                and con.execute(
+                    """SELECT 1 FROM period_readings r WHERE r.id_periodo=? AND r.id_propietario=?
+                       AND r.tipo=? AND r.fecha_lectura=? AND (
+                         (trim(coalesce(r.approved_by,''))<>'' AND trim(coalesce(r.approved_at,''))<>'')
+                         OR (r.estado='real' AND EXISTS (
+                             SELECT 1 FROM reading_observations o WHERE o.effective_reading_id=r.id_lectura
+                               AND o.status='observed' AND o.observed_value=r.valor_acumulado
+                               AND o.id_document<>?
+                         )))""", (period_id, owner_id, service, final_date, document_id),
+                ).fetchone()):
+            _link_observation_to_effective_reading(
+                con, observation_id=final_observation, owner_id=owner_id,
+                service=service, reading_date=final_date, status="conflict",
+            )
+            _create_reading_issue(
+                con, case_id, document_id, "READING_CONFLICT", field_name,
+                f"La bajada del {final_date} contradice una lectura confirmada para esa misma fecha",
+                _number_text(final_value),
+            )
+            pending_review = True
+            continue
         closing_drop = False
         if initial_value > 0 and final_value < effective_initial_value and case_end:
             closing_drop = final_date >= case_end

@@ -115,6 +115,7 @@ def check_water(exe):
         assert meters["interfaz"] == [107, "counter_reset_manual", "usuario_local", 0]
         for day in ("2026-08-29", "2026-08-30", "2026-08-31"):
             assert meters["rectificada_" + day] == [True, False, False, 0, 150, "real", 50]
+            assert meters["tercera_" + day] == [True, ["READING_CONFLICT"], 150, "real"]
         early = meters["2026-08-29"]
         assert early["reparto"] == early["excel"]
         assert "Revisa el cierre de ACS de la vivienda 1 11 del 2026-08-29" in early["excel"]

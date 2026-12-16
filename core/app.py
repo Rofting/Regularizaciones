@@ -2543,6 +2543,16 @@ def _test_meter_readings(con, case_id, root):
                 WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""", (one, day)).fetchone()
             report["rectificada_" + day] = [opened, pending, replay, count, *row,
                 float(_consumption_weights(con, case, concept, [one])[one])]
+            third = con.execute("""INSERT INTO source_documents
+                (id_case,original_name,archived_path,sha256,document_kind,status)
+                VALUES (?,'tercera.xlsx','tercera.xlsx','tercera','meter_readings','under_review')""",
+                (case_id,)).lastrowid
+            conflict = apply(day, 5, third)
+            codes = [item[0] for item in con.execute(
+                "SELECT code FROM review_issues WHERE id_document=? AND status='open'", (third,))]
+            kept = con.execute("""SELECT valor_acumulado,estado FROM lecturas_vecino
+                WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""", (one, day)).fetchone()
+            report["tercera_" + day] = [conflict, codes, *kept]
         finally:
             con.execute("ROLLBACK TO rectificacion")
             con.execute("RELEASE rectificacion")
