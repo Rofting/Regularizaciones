@@ -2429,6 +2429,53 @@ class AppGestionFincas(ctk.CTk):
 # ---------------------------------------------------------------------------
 # PUNTO DE ENTRADA
 # ---------------------------------------------------------------------------
+def _test_meter_dialog(db, case_id, owner, day):
+    """Acciona los controles reales de la revisión en una copia sintética aislada."""
+    import expedient_ui
+    app = ctk.CTk()
+    app.ruta_bd_expedientes = db
+    app._procesando = False
+    app._refrescar_lista_expedientes = lambda **kwargs: None
+    app._refrescar_expediente = lambda: None
+    app.log = lambda *args: None
+    errors = []
+    app.report_callback_exception = lambda kind, error, tb: errors.append(str(error))
+    warning = messagebox.showwarning
+    messagebox.showwarning = lambda *args, **kwargs: errors.append(str(args))
+
+    def widgets(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from widgets(child)
+
+    def press(label):
+        app.update()
+        buttons = [w for w in widgets(app) if isinstance(w, ctk.CTkButton) and w.cget("text") == label]
+        if len(buttons) != 1 or not buttons[0].winfo_ismapped():
+            raise RuntimeError(f"Botón no disponible: {label} ({len(buttons)}) {errors}")
+        buttons[0].invoke()
+        app.update()
+        if errors:
+            raise RuntimeError(str(errors))
+
+    try:
+        app.update()
+        expedient_ui.open_confirm_sources_dialog(app, case_id)
+        press("Resolver incidencia")
+        value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
+        value.insert(0, "7")
+        reason.insert(0, "Comprobación de interfaz Windows")
+        press("Aprobar estimación")
+        with closing(sqlite3.connect(db)) as check:
+            return list(check.execute("""SELECT valor_acumulado,metodo_estimacion,approved_by,
+                (SELECT count(*) FROM review_issues WHERE id_case=? AND status='open')
+                FROM lecturas_vecino WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""",
+                (case_id, owner, day)).fetchone())
+    finally:
+        messagebox.showwarning = warning
+        app.destroy()
+
+
 def _test_meter_readings(con, case_id, root):
     """Pruebas del portable en una copia en memoria de las dos viviendas sintéticas."""
     from case_distribution import (DistributionBlockedError, _consumption_weights,
@@ -2460,11 +2507,45 @@ def _test_meter_readings(con, case_id, root):
         (id_case,original_name,archived_path,sha256,document_kind,status)
         VALUES (?,'prueba.xlsx','prueba.xlsx','prueba-contador','meter_readings','under_review')""",
         (case_id,)).lastrowid
-    def apply(day, value):
-        return apply_confirmed_readings(con, case_id=case_id, document_id=document,
+    def apply(day, value, source=document):
+        return apply_confirmed_readings(con, case_id=case_id, document_id=source,
             community_id=case["id_comunidad"], period_id=case["id_periodo"], source_path="prueba.xlsx",
             readings=[dict(vivienda="1 11", tipo="ACS", fecha_ant=case["fecha_inicio"],
                            fecha_act=day, val_ant=100, val_act=value)])
+
+    con.commit()
+    with closing(sqlite3.connect(root / "interfaz.db")) as ui:
+        con.backup(ui)
+        ui.row_factory = sqlite3.Row
+        ui.execute("UPDATE regularization_cases SET estado='under_review' WHERE id_case=?", (case_id,))
+        ui.execute("UPDATE lecturas_vecino SET fecha_lectura='2026-09-01' WHERE fecha_lectura='2026-08-31'")
+        apply_confirmed_readings(ui, case_id=case_id, document_id=document, community_id=case["id_comunidad"],
+            period_id=case["id_periodo"], source_path="prueba.xlsx",
+            readings=[dict(vivienda="1 11", tipo="ACS", fecha_ant=case["fecha_inicio"],
+                           fecha_act="2026-08-29", val_ant=100, val_act=5)])
+        ui.commit()
+    report["interfaz"] = _test_meter_dialog(root / "interfaz.db", case_id, one, "2026-08-29")
+
+    for day, wrong in (("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):
+        con.execute("SAVEPOINT rectificacion")
+        try:
+            con.execute("UPDATE lecturas_vecino SET fecha_lectura='2026-09-01' WHERE fecha_lectura='2026-08-31'")
+            replacement = con.execute("""INSERT INTO source_documents
+                (id_case,original_name,archived_path,sha256,document_kind,status)
+                VALUES (?,'nueva.xlsx','nueva.xlsx','rectificada','meter_readings','under_review')""",
+                (case_id,)).lastrowid
+            opened = apply(day, wrong)
+            pending = apply(day, 150, replacement)
+            replay = apply(day, wrong)
+            count = con.execute("SELECT COUNT(*) FROM review_issues WHERE id_case=? AND status='open'",
+                                (case_id,)).fetchone()[0]
+            row = con.execute("""SELECT valor_acumulado,estado FROM lecturas_vecino
+                WHERE id_propietario=? AND tipo='ACS' AND fecha_lectura=?""", (one, day)).fetchone()
+            report["rectificada_" + day] = [opened, pending, replay, count, *row,
+                float(_consumption_weights(con, case, concept, [one])[one])]
+        finally:
+            con.execute("ROLLBACK TO rectificacion")
+            con.execute("RELEASE rectificacion")
 
     # Inspección adicional sin alterar los datos de las demás comprobaciones.
     for day, value in (("2026-08-15", 0), ("2026-08-29", 5), ("2026-08-30", 5), ("2026-08-31", 0)):

@@ -887,6 +887,52 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertEqual([("2026-01-01", 100), ("2026-01-31", 100), ("2026-02-28", 150)], [tuple(r) for r in rows])
         self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
 
+    def _check_same_day(self, end, wrong, fixed):
+        self.connection.execute("UPDATE regularization_cases SET fecha_fin=? WHERE id_case=?",
+                                (end, self.case.id_case))
+        first = self.add_confirmed_reading(final=wrong)
+        def apply(doc):
+            case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, doc.id_document)
+        apply(first)
+        self.assertEqual(["COUNTER_RESET"], [i.code for i in
+                         document_review.list_open_issues(self.connection, self.case.id_case)])
+        replacement = self._reading_document([("2026-01-01", 100, "2026-01-31", fixed)], dwelling="A")
+        apply(replacement)
+        apply(first)
+        apply(replacement)
+        self.assertFalse(document_review.list_open_issues(self.connection, self.case.id_case))
+        for doc in (first, replacement):
+            self.assertEqual("validated", self.connection.execute(
+                "SELECT status FROM source_documents WHERE id_document=?", (doc.id_document,)
+            ).fetchone()[0])
+        self.assertEqual([(fixed, "real", None)], [tuple(row) for row in self.connection.execute(
+            "SELECT valor_acumulado,estado,metodo_estimacion FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'")])
+        self.assertEqual([wrong, fixed], [row[0] for row in self.connection.execute(
+            "SELECT observed_value FROM reading_observations WHERE fecha_lectura='2026-01-31' ORDER BY id_observation")])
+
+    def test_same_day_zero_corrected_at_close(self):
+        self._check_same_day("2026-01-31", 0, 150)
+
+    def test_same_day_early_correction(self):
+        self._check_same_day("2026-02-28", 5, 150)
+
+    def test_same_day_eve_real_zero_consumption(self):
+        self._check_same_day("2026-02-01", 5, 100)
+
+    def test_same_day_does_not_replace_approved_estimate(self):
+        first = self.add_confirmed_reading(final=5)
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, first.id_document)
+        issue, = document_review.list_open_issues(self.connection, self.case.id_case)
+        document_review.approve_counter_reset_estimate(
+            self.connection, issue.id_issue, consumption="7", reason="Verificado", approved_by="gestor")
+        other = self._reading_document([("2026-01-01", 100, "2026-01-31", 150)], dwelling="A")
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, other.id_document)
+        self.assertEqual(["READING_CONFLICT"], [i.code for i in
+                         document_review.list_open_issues(self.connection, self.case.id_case)])
+        self.assertEqual((107, "counter_reset_manual"), tuple(self.connection.execute(
+            "SELECT valor_acumulado,metodo_estimacion FROM lecturas_vecino WHERE fecha_lectura='2026-01-31'"
+        ).fetchone()))
+
     def _check_closing_drop(self, final, end):
         self.connection.execute("UPDATE regularization_cases SET fecha_fin=? WHERE id_case=?",
                                 (end, self.case.id_case))

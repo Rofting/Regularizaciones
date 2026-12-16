@@ -287,6 +287,7 @@ def apply_confirmed_readings(
     pending_review = False
     unmatched: list[str] = []
     touched: set[tuple[int, str]] = set()
+    rectified_sources = set()
     provisional = []
     closing_pairs = set()
     for item in readings:
@@ -416,6 +417,13 @@ def apply_confirmed_readings(
             con, owner_id=owner_id, service=service, reading_date=final_date,
             observed_value=final_value, source_path=source_path, document_id=document_id,
         )
+        if reset_status == "resolved" and final_value < effective_initial_value and con.execute(
+            """SELECT 1 FROM period_readings WHERE id_periodo=? AND id_propietario=? AND tipo=?
+               AND fecha_lectura=? AND estado='real' AND valor_acumulado>=?""",
+            (period_id, owner_id, service, final_date, effective_initial_value),
+        ).fetchone():
+            # Reaplicar la fuente sustituida no debe deshacer la rectificación.
+            continue
         closing_drop = False
         if initial_value > 0 and final_value < effective_initial_value and case_end:
             closing_drop = final_date >= case_end
@@ -500,11 +508,17 @@ def apply_confirmed_readings(
                 )
                 pending_review = True
             continue
-
-        final_ok = _insert_confirmed_reading(
-            con, owner_id, period_id, service, final_date, final_value,
-            "real", source_path,
+        rectified = _rectify_same_day(
+            con, case_id, period_id, document_id, owner_id, service, field_name,
+            final_date, final_value, source_path, case_end,
         )
+        if rectified is None:
+            final_ok = _insert_confirmed_reading(
+                con, owner_id, period_id, service, final_date, final_value, "real", source_path,
+            )
+        else:
+            rectified_sources.update(rectified)
+            final_ok = bool(rectified)
         _link_observation_to_effective_reading(
             con, observation_id=final_observation, owner_id=owner_id,
             service=service, reading_date=final_date,
@@ -521,6 +535,7 @@ def apply_confirmed_readings(
         retry_pending_zero_readings(con, case_id=case_id, owner_id=owner_id, service=service, period_id=period_id)
         refresh_carry_forward_readings(con, owner_id, service)
 
+    _reapply_resolved_sources(con, case_id, document_id, rectified_sources)
     if case_end:
         _retire_intermediate_drops(con, case_id, period_id, case_end, document_id)
         for observation, field, start, end in provisional:
@@ -557,6 +572,53 @@ def apply_confirmed_readings(
         )
 
     return pending_review
+
+
+def _rectify_same_day(con, case_id, period_id, document_id, owner_id, service,
+                      field, day, value, source_path, case_end):
+    """None sigue el alta normal. Un conjunto vacío indica una rectificación insegura."""
+    rows = con.execute(
+        """SELECT DISTINCT i.id_issue,i.id_document,r.id_lectura,r.estado,r.valor_acumulado
+           FROM review_issues i JOIN reading_observations o ON o.id_document=i.id_document
+           JOIN period_readings r ON r.id_lectura=o.effective_reading_id
+           WHERE i.id_case=? AND i.code='COUNTER_RESET' AND i.status='open'
+             AND r.id_periodo=? AND r.id_propietario=? AND r.tipo=? AND r.fecha_lectura=?
+             AND o.fecha_lectura=r.fecha_lectura AND o.status IN ('carried_forward','review_required')
+             AND ((i.field_name=? AND r.fecha_lectura=?) OR
+                  (substr(i.field_name,1,instr(i.field_name,'|')-1)=?
+                   AND substr(i.field_name,-11)='/' || r.fecha_lectura))
+             AND (r.estado='contador_averiado' OR (r.estado='estimado'
+                  AND r.metodo_estimacion IN ('carry_forward_zero','carry_forward_decrease')))
+             AND trim(coalesce(r.approved_by,''))='' AND trim(coalesce(r.approved_at,''))=''""",
+        (case_id, period_id, owner_id, service, day, field, case_end, field),
+    ).fetchall()
+    if not rows:
+        return None
+    prior = con.execute(
+        """SELECT MAX(valor_acumulado) FROM period_readings
+           WHERE id_periodo=? AND id_propietario=? AND tipo=? AND fecha_lectura<?
+             AND estado IN ('real','estimado')""", (period_id, owner_id, service, day),
+    ).fetchone()[0]
+    if (prior is None or value < max(prior, rows[0]["valor_acumulado"])
+            or any(row["id_document"] == document_id for row in rows)):
+        return set()
+    reading_id = rows[0]["id_lectura"]
+    con.execute("""UPDATE lecturas_vecino SET valor_acumulado=?,estado='real',metodo_estimacion=NULL,
+                   fuente=?,notas='Rectificación confirmada para la misma fecha' WHERE id_lectura=?""",
+                (value, source_path, reading_id))
+    for row in rows:
+        con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
+                    (row["id_issue"],))
+        con.execute("""UPDATE reading_observations SET status='observed'
+                       WHERE effective_reading_id=? AND id_document=? AND status='review_required'""",
+                    (reading_id, row["id_document"]))
+    if rows[0]["estado"] == "contador_averiado":
+        column = "estado_contador_acs" if service == "ACS" else "estado_contador_cal"
+        con.execute(f"""UPDATE propietarios SET {column}='ok' WHERE id_propietario=?
+                        AND NOT EXISTS (SELECT 1 FROM period_readings WHERE id_propietario=?
+                            AND id_periodo=? AND tipo=? AND estado='contador_averiado')""",
+                    (owner_id, owner_id, period_id, service))
+    return {row["id_document"] for row in rows}
 
 
 def _retire_intermediate_drops(con, case_id, period_id, case_end, current_document):
@@ -604,6 +666,10 @@ def _retire_intermediate_drops(con, case_id, period_id, case_end, current_docume
         con.execute("UPDATE review_issues SET status='resolved',resolved_at=datetime('now') WHERE id_issue=?",
                     (row["id_issue"],))
         resolved.add(row["id_document"])
+    _reapply_resolved_sources(con, case_id, current_document, resolved)
+
+
+def _reapply_resolved_sources(con, case_id, current_document, resolved):
     for source in resolved - {current_document}:
         if con.execute("""SELECT 1 FROM source_documents WHERE id_document=? AND document_kind='reading'
                           AND NOT EXISTS (SELECT 1 FROM review_issues WHERE id_document=? AND status='open')""",
