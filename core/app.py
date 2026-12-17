@@ -2447,7 +2447,7 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             yield from widgets(child)
 
     previews = []
-    def press(label, dwelling=None, expected=()):
+    def wait_button(label, dwelling=None):
         deadline = time.monotonic() + 8
         while True:
             app.update()
@@ -2462,14 +2462,18 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             if errors or time.monotonic() >= deadline:
                 raise RuntimeError(f"Botón no disponible: {label} ({len(buttons)}) {errors}")
             app.after(25)
+        return buttons[0]
+
+    def press(label, dwelling=None, expected=()):
+        button = wait_button(label, dwelling)
         if expected:
-            labels = [str(w.cget("text")) for w in widgets(buttons[0].winfo_toplevel())
+            labels = [str(w.cget("text")) for w in widgets(button.winfo_toplevel())
                       if isinstance(w, ctk.CTkLabel) and w.winfo_viewable()]
             for part in expected:
                 if not any(part in text for text in labels):
                     raise RuntimeError(f"Falta {part!r} en la vista previa: {labels}")
             previews.append([text for text in labels if any(part in text for part in expected)])
-        buttons[0].invoke()
+        button.invoke()
         app.update()
         if errors:
             raise RuntimeError(str(errors))
@@ -2478,6 +2482,7 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
         app.update()
         expedient_ui.open_confirm_sources_dialog(app, case_id)
         press("Resolver incidencia")
+        wait_button("Aprobar estimación")
         value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
         value.insert(0, "9")
         app.update()
@@ -2485,7 +2490,7 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             return [w.cget("text") for w in widgets(app) if isinstance(w, ctk.CTkLabel)
                     and w.winfo_viewable() and "Cierre previsto" in w.cget("text")]
         if visible_closings() != ["Consumo estimado 9 m³   ·   Cierre previsto 109 m³"]:
-            raise RuntimeError("La primera estimación no se refleja en pantalla")
+            raise RuntimeError(f"No se ve el primer cierre previsto: {visible_closings()}")
         value.delete(0, "end")
         app.update()
         if visible_closings():
@@ -2515,6 +2520,7 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
         states = []
         for code, amount in (("11 1", "13"), ("1 11", "7")):
             press("Estimar", code)
+            wait_button("Aprobar estimación")
             value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
             value.insert(0, amount)
             reason.insert(0, "Estimación de " + code)
