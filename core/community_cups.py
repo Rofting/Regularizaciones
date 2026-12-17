@@ -63,6 +63,10 @@ def assert_supply_point_compatible(
         return None
     existing = lookup_supply_point(connection, normalized)
     supply = supply_type.strip().upper()
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='supply_inventory'").fetchone():
+        if connection.execute("""SELECT 1 FROM supply_inventory WHERE point=?
+                AND (id_comunidad<>? OR kind<>?)""", (normalized, community_id, supply)).fetchone():
+            raise ValueError(f"CUPS {normalized} asignado en el inventario a otra comunidad o suministro.")
     if existing and (
         existing.community_id != community_id
         or (existing.document_id != document_id and existing.supply_type != supply)

@@ -2898,6 +2898,58 @@ if __name__ == "__main__":
                             invoice_checks.append(str(exc))
                         else:
                             raise RuntimeError(f"No se bloqueó {expected}")
+                import supply_inventory as inventory
+                import gas_recovery as gas
+                import supply_panel
+                from openpyxl import load_workbook
+                with closing(sqlite3.connect(":memory:")) as qa:
+                    con.backup(qa)
+                    qa.row_factory = sqlite3.Row
+                    point = "ES" + "0" * 16 + "ZZ"
+                    contract = dict(kind="GAS", point=point, provider="Gas sintético",
+                                    cadence="Mensual", starts="01/09/2025")
+                    inventory.save(qa, community, **contract)
+                    try:
+                        generate_official_excel(qa, output_root=root, **args)
+                    except ExportBlockedError as exc:
+                        if point not in str(exc):
+                            raise
+                        missing = str(exc)
+                    else:
+                        raise RuntimeError("CUPS nuevo sin facturas no detectado")
+                    qa.execute("""UPDATE facturas SET cups_o_referencia=?,num_factura='GN20260101',
+                               consumo_total=159 WHERE num_factura='G-1'""", (point,))
+                    row = gas.pending(qa, community)[0]
+                    path = Path.cwd() / 'gas-qa.pdf'
+                    digest = gas.file_sha256(path)
+                    doc = qa.execute("""INSERT INTO source_documents(id_case,original_name,archived_path,
+                        sha256,document_kind,status) VALUES (?,?,?,?,'invoice','validated')""",
+                        (case_id, path.name, str(path), digest)).lastrowid
+                    qa.execute("INSERT INTO archivos_procesados(nombre_archivo,hash_md5,id_factura) VALUES (?,?,?)",
+                               (f"source_document:{doc}", digest, row["id_factura"]))
+                    qa.commit()
+                    scope = (qa, community, row["id_periodo"])
+                    monthly = [i.message for i in case_coherence.supply_findings(*scope) if ":inventory:" in i.key]
+                    contract["cadence"] = "Irregular"
+                    inventory.save(qa, community, original=inventory.entries(qa, community)[0], **contract)
+                    if len(monthly) != 1 or any(":inventory:" in i.key for i in case_coherence.supply_findings(*scope)):
+                        raise RuntimeError("Periodicidad incorrecta")
+                    proposal = gas.propose(qa, row, path)
+                    if row not in gas.pending(qa, community):
+                        raise RuntimeError("La propuesta modificó la factura")
+                    gas.confirm(qa, community, proposal)
+                    recovered = dict(qa.execute("""SELECT f.*,c.amount AS consumo_m3,f.consumo_total AS consumo_kwh
+                        FROM facturas f JOIN invoice_components c ON f.id_factura=c.id_factura
+                        WHERE c.component_key='consumo_m3' AND f.id_factura=?""", (row["id_factura"],)).fetchone())
+                    wb = Workbook()
+                    wb.active.title = "GAS"
+                    excel_writer._escribir_fila_gas(wb.active, 10, recovered, True, ((10, 1), (4, 30)))
+                    wb.save(root / "gas.xlsx")
+                    with closing(load_workbook(root / "gas.xlsx")) as check_book:
+                        gas_values = [check_book["GAS"][k].value for k in ("H10", "I10")] + [recovered["importe_total"]]
+                    if gas_values != [15, 159, 100]:
+                        raise RuntimeError(str(gas_values))
+                    inventory_report = dict(missing=missing, monthly=monthly, irregular=0, gas=gas_values)
                 result = generate_official_excel(con, output_root=root, **args)
                 calculate_case_distribution(con, **args)
                 set_case_status(con, case_id, "calculated")
@@ -2935,7 +2987,7 @@ if __name__ == "__main__":
             if letters.failures or letters.generated_count != 2:
                 raise RuntimeError(str(letters.failures))
             (root / "control.json").write_text(json.dumps(dict(
-                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks, invoice_checks=invoice_checks, meters=meter_report)), encoding="utf-8")
+                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks, invoice_checks=invoice_checks, inventory=inventory_report, meters=meter_report)), encoding="utf-8")
         except Exception:
             (root / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
             raise SystemExit(1)

@@ -102,6 +102,10 @@ def check_water(exe):
             book["ANALISIS"]["H64"] = "=GAS!K10+ELECTRICIDAD!F10+AGUA!U10"
             book["ANALISIS"]["J64"] = "=GAS!L10+ELECTRICIDAD!G10+AGUA!T10"
             book.save(fixture.template)
+        from test_source_preview import write_pdf
+        write_pdf(fixture.root / "gas-qa.pdf", [["FACTURA DE GAS", "Número de factura: GN20260101",
+            "CUPS: ES" + "0" * 16 + "ZZ", "Periodo de facturación: del 01/09/2025 al 30/09/2025",
+            "Consumo del periodo 159 kWh", "Volumen facturado 15 m³", "TOTAL FACTURA: 100,00 EUR"]])
         root = fixture.root / "ensayo-agua"
         run = subprocess.run([str(exe), "--self-test-water", str(fixture.case_id)],
                              cwd=fixture.root, timeout=240,
@@ -110,6 +114,8 @@ def check_water(exe):
             raise RuntimeError((root / "error.txt").read_text(encoding="utf-8"))
         run.check_returncode()
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
+        print("INVENTARIO", report["inventory"], flush=True)
+        assert report["inventory"]["gas"] == [15, 159, 100] and not report["inventory"]["irregular"]
         print("BLOQUEOS FACTURAS", report["invoice_checks"], flush=True)
         assert len(report["invoice_checks"]) == 7
         assert 'ES' + '0' * 16 + 'ZZ sin facturas' in report['invoice_checks'][1]

@@ -155,6 +155,10 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
                              [(c.key, c.allocation_method, c.required) for c in profile.concepts]])
     # El estado cambia al generar salidas; no cambia lo que el usuario revisó.
     snapshot['case'] = {k: case[k] for k in ('id_case', 'id_comunidad', 'id_periodo', 'fecha_inicio', 'fecha_fin')}
+    from supply_inventory import entries
+    contracts = entries(con, case['id_comunidad'])
+    if contracts:
+        snapshot['inventory'] = contracts
     signature = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
     reviews = _read(con, case, f'coherence_reviews:{case_id}', [])
     if not isinstance(reviews, list):
@@ -469,9 +473,16 @@ def supply_findings(con, community, period):
             f"Cero sin confirmar en {', '.join(fields)}. Comprueba el original antes de justificarlo.", [row])
     if info[1] and info[2]:
         first, last = date.fromisoformat(info[1]), date.fromisoformat(info[2])
+        import supply_inventory
+        contracts = supply_inventory.entries(con, community)
+        managed = {(c['kind'], c['point']) for c in contracts if c['starts'] <= info[2]}
+        unmanaged = [r for r in rows if (r['tipo_suministro'], _point(r)) not in managed]
+        for key, message, basis in supply_inventory.checks(contracts, rows, first, last):
+            add(key, message, basis)
         for kind, point, basis, message in _missing_points(con, community, period, first, last, rows):
-            add(f'missing:{kind}:{point}', message, basis)
-        for kind, point, basis, requires_review, message in _coverage(rows, first, last):
+            if (kind, point) not in managed:
+                add(f'missing:{kind}:{point}', message, basis)
+        for kind, point, basis, requires_review, message in _coverage(unmanaged, first, last):
             if requires_review:
                 add(f'gap:{kind}:{point}', message, basis)
     return result
@@ -500,6 +511,10 @@ def plausibility_warnings(con, case_id) -> tuple[str, ...]:
     first, last = (date.fromisoformat(str(case[key])) for key in ('fecha_inicio', 'fecha_fin'))
     rows = con.execute("SELECT * FROM facturas WHERE id_comunidad=? AND id_periodo=?",
                        (case['id_comunidad'], case['id_periodo'])).fetchall()
+    from supply_inventory import entries
+    managed = {(c['kind'], c['point']) for c in entries(con, case['id_comunidad'])
+               if c['starts'] <= last.isoformat()}
+    rows = [r for r in rows if (r['tipo_suministro'], _point(r)) not in managed]
     warnings = [message for _, _, _, blocking, message in _coverage(rows, first, last) if not blocking]
     billed, actual = con.execute(
         'SELECT SUM(billed_cents),SUM(actual_cents) FROM owner_concept_results WHERE id_periodo=?',

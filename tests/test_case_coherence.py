@@ -28,6 +28,68 @@ class CaseCoherenceTest(unittest.TestCase):
         settings.update(changes)
         case_coherence.save_settings(self.connection, self.case_id, settings)
 
+    def test_inventory_active_only_and_no_duplicate_contract(self):
+        import supply_inventory as inv
+        db, cid = self.connection, self.community_id
+        item = dict(kind='AGUA', point='A 2', cadence='Irregular', provider='Proveedor',
+                    starts='01/01/2025', ends='31/08/2025')
+        inv.save(db, cid, **item)
+        self.assertFalse(any(':inventory:' in f.key for f in self.report().findings))
+        item.update(starts='01/09/2025', ends='01/05/2026')
+        inv.save(db, cid, **item)
+        findings = [f for f in self.report().findings if ':inventory:' in f.key]
+        self.assertEqual(len(findings), 1)
+        self.assertIn('A2', findings[0].message)
+        self.assertIn('01/05/2026', findings[0].message)
+        with self.assertRaises(ValueError):
+            inv.save(db, cid, **item)
+        db.execute("UPDATE facturas SET cups_o_referencia='A2' WHERE tipo_suministro='AGUA'")
+        db.commit()
+        self.assertFalse(any(':inventory:' in f.key for f in self.report().findings))
+
+    def test_inventory_rejects_stale_edit_and_cross_community(self):
+        import supply_inventory as inv
+        db, cid = self.connection, self.community_id
+        item = dict(kind='GAS', point='ES' + '1'*16 + 'ZZ', cadence='Mensual',
+                    provider='Original', starts='01/09/2025')
+        inv.save(db, cid, **item)
+        original = inv.entries(db, cid)[0]
+        item['provider'] = 'Actual'
+        inv.save(db, cid, original=original, **item)
+        with self.assertRaises(ValueError):
+            inv.save(db, cid, original=original, **item)
+        with self.assertRaises(ValueError):
+            inv.save(db, cid + 100, **item)
+
+    def test_pdf_gas_wrong_invoice_ambiguity_and_changed_pdf(self):
+        import gas_recovery as gas
+        from unittest.mock import patch
+        db, cid = self.connection, self.community_id
+        db.execute("UPDATE facturas SET num_factura='GN20260101' WHERE tipo_suministro='GAS'")
+        db.commit()
+        row = gas.pending(db, cid)[0]
+        pdf = self.root / 'gas.pdf'
+        pdf.write_bytes(b'prueba')
+        body = ('Número de factura: GN20260101\nPeriodo de facturación: del 01/09/2025 al 30/09/2025\n'
+                'Consumo del periodo 110 kWh\nVolumen facturado 15 m³')
+        with patch.object(gas, 'get_document_text') as read:
+            for bad in (body.replace('GN20260101', 'GN20260102'), body.replace('110', '112'),
+                        body.replace('30/09', '29/09'), body + '\nVolumen facturado 17 m³'):
+                read.return_value.text = bad
+                with self.assertRaises(ValueError):
+                    gas.propose(db, row, pdf)
+            read.return_value.text = body
+            proposal = gas.propose(db, row, pdf)
+            pdf.write_bytes(b'otro')
+            with self.assertRaises(ValueError):
+                gas.confirm(db, cid, proposal)
+            pdf.write_bytes(b'prueba')
+            db.execute("UPDATE facturas SET consumo_total=112 WHERE tipo_suministro='GAS'")
+            db.commit()
+            with self.assertRaises(ValueError):
+                gas.confirm(db, cid, proposal)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM invoice_components WHERE component_key='consumo_m3'").fetchone()[0], 0)
+
     def comparable(self, consumption=40):
         self.connection.execute("UPDATE facturas SET fecha_inicio='2025-09-01',fecha_fin='2026-08-31',consumo_total=? WHERE tipo_suministro='AGUA'", (consumption,))
         self.connection.commit()

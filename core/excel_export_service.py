@@ -589,6 +589,10 @@ def _input_hash(
             (case["id_comunidad"],),
         ),
     }
+    from supply_inventory import entries
+    inventory = entries(connection, case["id_comunidad"])
+    if inventory:
+        payload["supply_inventory"] = inventory
     from case_year_comparison import reference_snapshot
     history = reference_snapshot(connection, case)
     if history:

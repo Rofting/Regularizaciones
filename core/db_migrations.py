@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 
-CURRENT_SCHEMA_VERSION = 24
+CURRENT_SCHEMA_VERSION = 25
 
 
 MIGRATION_1_SQL = (
@@ -970,6 +970,17 @@ def _migration_24(connection: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_25(connection: sqlite3.Connection) -> None:
+    connection.execute("""CREATE TABLE IF NOT EXISTS supply_inventory (
+        supply_id INTEGER PRIMARY KEY,
+        id_comunidad INTEGER NOT NULL REFERENCES comunidades(id_comunidad) ON DELETE CASCADE,
+        kind TEXT NOT NULL, point TEXT NOT NULL, provider TEXT NOT NULL,
+        cadence TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT,
+        UNIQUE(id_comunidad,kind,point,starts),
+        CHECK (ends IS NULL OR ends >= starts)
+    )""")
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migration_1,
     2: _migration_2,
@@ -995,6 +1006,7 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     22: _migration_22,
     23: _migration_23,
     24: _migration_24,
+    25: _migration_25,
 }
 
 

@@ -4167,6 +4167,11 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
             label(profile_error)
         ctk.CTkButton(content, text='Regenerar Excel histórico', command=generate).pack(anchor='w', padx=12, pady=4)
         ctk.CTkButton(content, text='Actualizar revisión', command=refresh).pack(anchor='w', padx=12, pady=6)
+        def inventory():
+            from supply_panel import show
+            show(app, content, dialog, community_id, refresh)
+        ctk.CTkButton(content, text='Inventario de suministros y recuperación de m³',
+                      command=inventory).pack(anchor='w', padx=12, pady=4)
         def accept(key, reason):
             try:
                 with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
