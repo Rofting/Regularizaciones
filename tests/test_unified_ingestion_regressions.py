@@ -55,6 +55,22 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
             },
         })
 
+    def test_second_pdf_same_total_different_consumption_requires_review(self):
+        for index, usage in enumerate(("1000", "1200")):
+            pdf = self.root / f"version{index}.pdf"
+            pdf.write_bytes(f"%PDF-1.4 consumo {usage}".encode())
+            values = dict(self.invoice_analysis().candidates, num_factura="F-100",
+                          cups_o_referencia="SINTETICO", consumo_total=usage, unidad_consumo="kWh")
+            document = case_ingestion.add_document_to_case(
+                self.connection, self.case.id_case, source_path=pdf, archive_root=self.archive_root,
+                document_kind="invoice", candidates=values, required_fields=()).document
+            case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, document.id_document)
+        rows = self.connection.execute("SELECT consumo_total FROM facturas").fetchall()
+        self.assertEqual([1000], [row[0] for row in rows])
+        self.assertEqual("consumo_total", self.connection.execute(
+            "SELECT field_name FROM review_issues WHERE code='INVOICE_CONFLICT' AND status='open'"
+        ).fetchone()[0])
+
     def test_clean_analysed_invoice_is_applied_automatically(self):
         self.ingest(self.invoice_analysis())
         self._prepare_structural_case()

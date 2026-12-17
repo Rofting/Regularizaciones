@@ -1165,7 +1165,7 @@ def extraer_datos_factura(texto: str, config: dict) -> dict:
                 datos[campo_num], campo_num in campos_con_puntos_millares
             )
         else:
-            datos[campo_num] = None if campo_num in {"consumo_m3", "consumo_kwh"} else 0.0
+            datos[campo_num] = None if campo_num in {"consumo_m3", "consumo_kwh", "termino_fijo", "termino_variable"} else 0.0
 
     # ── Días facturados como entero ───────────────────────────────────────────
     if datos.get("dias_facturados"):
@@ -1297,7 +1297,7 @@ def extraer_datos_agua_zaragoza(texto: str, config: dict) -> dict:
         datos.get("termino_variable") or 0
     )
     total = float(datos.get("importe_total") or 0)
-    if base > 0 and total > 0:
+    if base > 0 and total > 0 and fijos and len(variables) == len(fijos):
         factor = total / base
         datos["termino_fijo"] = round(float(datos["termino_fijo"]) * factor, 2)
         datos["termino_variable"] = round(total - float(datos["termino_fijo"]), 2)

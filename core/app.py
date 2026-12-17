@@ -2818,6 +2818,30 @@ if __name__ == "__main__":
                 con.row_factory = sqlite3.Row
                 case_id = int(sys.argv[2])
                 args = dict(id_case=case_id, project_root=root)
+                from excel_export_service import ExportBlockedError
+                invoice_checks = []
+                for expected, statement in (
+                    ("mezcla m³ y kWh", """INSERT INTO facturas
+                         (id_comunidad,id_periodo,tipo_suministro,num_factura,consumo_total,unidad_consumo,
+                          termino_fijo,termino_variable,importe_total)
+                         SELECT id_comunidad,id_periodo,'GAS','G-2',15,'m3',2,8,10
+                         FROM facturas WHERE tipo_suministro='GAS' LIMIT 1"""),
+                    ("término variable", "UPDATE facturas SET termino_variable=NULL WHERE tipo_suministro='AGUA'"),
+                    ("consumo válido", "UPDATE facturas SET consumo_total=NULL WHERE tipo_suministro='ELECTRICIDAD'"),
+                ):
+                    with closing(sqlite3.connect(":memory:")) as bad:
+                        con.backup(bad)
+                        bad.row_factory = sqlite3.Row
+                        bad.execute(statement)
+                        bad.commit()
+                        try:
+                            generate_official_excel(bad, output_root=root, **args)
+                        except ExportBlockedError as exc:
+                            if expected not in str(exc):
+                                raise
+                            invoice_checks.append(str(exc))
+                        else:
+                            raise RuntimeError(f"No se bloqueó {expected}")
                 result = generate_official_excel(con, output_root=root, **args)
                 calculate_case_distribution(con, **args)
                 set_case_status(con, case_id, "calculated")
@@ -2855,7 +2879,7 @@ if __name__ == "__main__":
             if letters.failures or letters.generated_count != 2:
                 raise RuntimeError(str(letters.failures))
             (root / "control.json").write_text(json.dumps(dict(
-                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks, meters=meter_report)), encoding="utf-8")
+                excel=str(result.output_path), pdf=str(letters.output_path), blocks=blocks, invoice_checks=invoice_checks, meters=meter_report)), encoding="utf-8")
         except Exception:
             (root / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
             raise SystemExit(1)

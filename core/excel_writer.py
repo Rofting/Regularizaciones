@@ -35,7 +35,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
 from openpyxl.utils import get_column_letter
 
-from excel_export_service import _is_winter, historical_heating_seasons, invoice_components_with_taxes
+from excel_export_service import _is_winter, historical_heating_seasons, invoice_components_with_taxes, supply_review
 from other_expenses import matches_repair
 from excel_profiles import write_invoice_period_days
 
@@ -485,14 +485,8 @@ def recalcular_reparto_estacional_gas(wb):
         ws[f"T{fila_suma}"] = f"=SUM(T{fila_bloque + 1}:T{fila_suma - 1})"
         ws[f"U{fila_suma}"] = f"=SUM(U{fila_bloque + 1}:U{fila_suma - 1})"
 
-        # Denominador H (m3) o I (kWh): algunos bloques mezclan facturas de
-        # las dos unidades (cambio de proveedor a mitad de ejercicio: Baser
-        # solo informa kWh). Un bloque asi puede dejar H con un residuo
-        # pequeño de las pocas facturas en m3 e I con el grueso en kWh (o
-        # al reves) — usar "el que sea cero" como antes falla porque ninguno
-        # de los dos es realmente cero. Se usa el MAYOR de los dos: el mas
-        # pequeño es residuo de la unidad minoritaria de ese bloque.
-        d = f"IF(H{fila_suma}>I{fila_suma},H{fila_suma},I{fila_suma})"
+        # El control previo exige la misma unidad primaria en todo el ejercicio.
+        d = f"(T{fila_suma}+U{fila_suma})"
 
         # Fila ayudante (justo debajo de la Suma, en el hueco antes del
         # siguiente bloque): fraccion invierno/verano de ESTE bloque.
@@ -1222,7 +1216,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
         ORDER BY tipo_suministro, fecha_inicio
     """, (id_comunidad, id_periodo)).fetchall()
     facturas = [dict(f) for f in facturas]
-    pendientes = []
+    pendientes = supply_review(con, id_comunidad, id_periodo)
     for factura in facturas:
         if not (factura["proveedor"] or "").strip():
             numero = factura["num_factura"] or f"ID {factura['id_factura']}"
@@ -1261,7 +1255,7 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
         unidad = (f.get("unidad_consumo") or "").upper()
         total  = f.get("consumo_total") or 0.0
         if t == "GAS":
-            if unidad == "M3":
+            if unidad.strip().replace("³", "3") == "M3":
                 f["consumo_m3"]  = f.get("consumo_total")
                 f["consumo_kwh"] = 0.0
             else:                      # kWh (ej. Baser almacena kWh como primario)

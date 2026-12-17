@@ -688,6 +688,22 @@ class ExcelExportServiceTest(unittest.TestCase):
 
         self.assertFalse(self.official_output.exists())
 
+    def test_supply_review_distinguishes_zero_from_unknown(self):
+        from excel_export_service import supply_review
+        def findings():
+            return supply_review(self.connection, self.community_id, self.period_id)
+
+        self.connection.execute("UPDATE facturas SET consumo_total=0,termino_variable=0,termino_fijo=importe_total")
+        self.assertEqual([], findings())
+        self.connection.execute("UPDATE facturas SET consumo_total=NULL WHERE tipo_suministro='GAS'")
+        self.connection.execute("UPDATE facturas SET termino_fijo=NULL WHERE tipo_suministro='AGUA'")
+        self.assertIn("consumo válido", str(findings()))
+        self.assertIn("término fijo", str(findings()))
+        self.connection.execute("""INSERT INTO facturas
+            (id_comunidad,id_periodo,tipo_suministro,consumo_total,unidad_consumo,importe_total)
+            VALUES (?,?,'GAS',15,'m³',10)""", (self.community_id, self.period_id))
+        self.assertIn("mezcla m³ y kWh", str(findings()))
+
     def test_invoice_without_optional_fixed_variable_breakdown_is_exportable(self):
         invoice_id = self.connection.execute(
             "SELECT id_factura FROM facturas WHERE tipo_suministro='GAS'"

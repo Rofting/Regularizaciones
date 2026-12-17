@@ -313,6 +313,29 @@ def check_electricity_scans(process, root, database):
             print("EXCEL kWh", lines, [(cell.coordinate, cell.value) for cell in cells], flush=True)
             assert [cell.value for cell in cells] == [expected], lines
 
+    for suffix, number, usage, variable, field in (
+        ("Rectificada", "EN20260101", "Consumo total 150 kWh", True, "consumo_total"),
+        ("Ilegible", "EN20260902", "Consumo del periodo ilegible", True, "consumo_kwh"),
+        ("Parcial", "EN20260903", "Consumo total 90 kWh", False, "termino_variable"),
+    ):
+        pdf = gui.OUT / "facturas-sinteticas" / f"{suffix}.pdf"
+        write_pdf(pdf, [["FACTURA DE ELECTRICIDAD", "Emisor: Endesa Energía SA Unipersonal",
+                         "CIF A81948077", "DATOS DE LA FACTURA", f"Número de factura: {number}",
+                         "Fecha de factura: 28/01/2026",
+                         "Periodo de facturación: del 01/01/2026 al 28/01/2026",
+                         usage, "Potencia 20,00 €" if variable else "Potencia 100,00 €",
+                         "Energía 80,00 €" if variable else "Detalle no disponible",
+                         "Base imponible: 100,00 EUR", "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]])
+        scan(process, root, pdf)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
+            issues = con.execute("""SELECT r.code,r.field_name FROM review_issues r
+                JOIN source_documents d ON d.id_document=r.id_document
+                WHERE d.original_name=? AND r.status='open'""", (pdf.name,)).fetchall()
+            saved = con.execute("SELECT consumo_total FROM facturas WHERE num_factura=?", (number,)).fetchall()
+            print("REVISION PDF", pdf.name, issues, saved, flush=True)
+            assert field in [key for code, key in issues], issues
+            assert saved == ([(120,)] if suffix == "Rectificada" else []), saved
+
 
 def check_repairs():
     from openpyxl import load_workbook

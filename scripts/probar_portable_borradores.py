@@ -110,6 +110,8 @@ def check_water(exe):
             raise RuntimeError((root / "error.txt").read_text(encoding="utf-8"))
         run.check_returncode()
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
+        print("BLOQUEOS FACTURAS", report["invoice_checks"], flush=True)
+        assert len(report["invoice_checks"]) == 3
         meters = report["meters"]
         print("INTERVALOS", meters["intervalos"], flush=True)
         assert meters["intervalos"] == [

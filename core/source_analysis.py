@@ -1011,10 +1011,13 @@ def analyse_pdf_pipeline(
                 evidence.pop('consumo_total', None)
             if outcome == 'ambiguous' or (key == 'consumo_kwh' and profile.service_family in {'ELECTRICIDAD', 'GAS'}):
                 review_fields.add(key)
-    if image_pages and profile.service_family in {'ELECTRICIDAD', 'GAS', 'AGUA'}:
+    if profile.service_family in {'ELECTRICIDAD', 'GAS', 'AGUA'}:
         key = 'consumo_m3' if profile.service_family == 'AGUA' else 'consumo_kwh'
-        if not candidates.get(key):
+        if not candidates.get(key) and (image_pages or not candidates.get('consumo_total')):
             review_fields.add(key)
+        for missing, present in (('termino_fijo', 'termino_variable'), ('termino_variable', 'termino_fijo')):
+            if not candidates.get(missing) and candidates.get(present):
+                review_fields.add(missing)
     from scan_preprocessing import apply_scan_evidence
     evidence = apply_scan_evidence(evidence, extraction.diagnostics.get('field_regions', ()))
     measured = evidence.get('consumo_' + unit)

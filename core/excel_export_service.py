@@ -242,6 +242,51 @@ def _required_parameter_keys(profile: ExcelProfile) -> set[str]:
     return result
 
 
+def supply_review(connection, community_id, period_id, modules=("GAS", "AGUA", "ELECTRICIDAD")):
+    """Misma comprobación en el histórico y en el libro de reparto."""
+    errors = []
+    units = set()
+    for row in connection.execute(
+        """SELECT tipo_suministro, num_factura, id_factura, consumo_total, unidad_consumo,
+                  termino_fijo, termino_variable, importe_total FROM facturas
+           WHERE id_comunidad=? AND id_periodo=?""", (community_id, period_id)
+    ):
+        kind, number, key, usage, unit, fixed, variable, total = row
+        if kind not in modules or kind not in ("GAS", "ELECTRICIDAD", "AGUA"):
+            continue
+        label = f"{kind} {number or key}"
+        try:
+            valid = usage is not None and Decimal(str(usage)).is_finite()
+        except ArithmeticError:
+            valid = False
+        if not valid:
+            errors.append(f"{label}: falta un consumo válido. Confirma el consumo, incluso si es cero.")
+        if kind == "GAS":
+            normalized = str(unit or "").strip().lower().replace("³", "3")
+            if normalized not in ("m3", "kwh"):
+                errors.append(f"{label}: confirma la unidad del gas (kWh o m³).")
+            else:
+                units.add(normalized)
+        if (fixed is None) != (variable is None) and total:
+            missing = "fijo" if fixed is None else "variable"
+            errors.append(f"{label}: falta el término {missing}. Confirma su importe, incluso si es cero.")
+    if len(units) > 1:
+        errors.append("GAS: el ejercicio mezcla m³ y kWh. Confirma todos los consumos en la misma unidad.")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='review_issues'").fetchone():
+        for name, field in connection.execute(
+            """SELECT d.original_name,r.field_name FROM review_issues r
+               JOIN source_documents d ON d.id_document=r.id_document
+               JOIN regularization_cases c ON c.id_case=r.id_case
+               WHERE c.id_comunidad=? AND c.id_periodo=? AND r.status='open'
+                 AND d.document_kind='invoice' AND d.status<>'not_applicable'
+                 AND (r.code='INVOICE_CONFLICT' OR (r.code='MISSING_REQUIRED_FIELD'
+                      AND r.field_name IN ('termino_fijo','termino_variable','consumo_total','consumo_kwh','consumo_m3')))""",
+            (community_id, period_id),
+        ):
+            errors.append(f"{name}: revisión pendiente de {field}.")
+    return errors
+
+
 def _validate_normalized_inputs(
     connection: sqlite3.Connection,
     case: sqlite3.Row,
@@ -1742,6 +1787,9 @@ def generate_official_excel(
     )
     if profile.community_code != str(case["codigo"]):
         raise ExportBlockedError("El perfil no corresponde a la comunidad del expediente")
+    pending = supply_review(connection, case["id_comunidad"], case["id_periodo"], profile.active_modules)
+    if pending:
+        raise ExportBlockedError("Revisa las facturas: " + "; ".join(pending))
     _validate_normalized_inputs(connection, case, profile)
     coherence = case_coherence.evaluate(connection, id_case, profile)
     if coherence.pending:

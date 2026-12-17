@@ -1227,15 +1227,24 @@ def _apply_confirmed_invoice(
             invoice[field] = _confirmed_number(values, field)
 
     invoice_id = already_applied["id_factura"] if already_applied is not None else None
+    existing = None
+    if invoice_id is None and invoice.get("num_factura") and invoice.get("proveedor") and not invoice.get("cups_o_referencia"):
+        # SQLite permite varias filas con NULL en una clave única.
+        existing = connection.execute(
+            """SELECT * FROM facturas WHERE id_comunidad=? AND num_factura=?
+               AND proveedor=? COLLATE NOCASE AND tipo_suministro=?
+               AND COALESCE(cups_o_referencia,'')='' ORDER BY id_factura LIMIT 1""",
+            (case.community_id, invoice["num_factura"], invoice["proveedor"], invoice["tipo_suministro"]),
+        ).fetchone()
     if invoice_id is not None:
         _update_confirmed_invoice(connection, invoice_id, invoice)
-    else:
+    elif existing is None:
         invoice_id = gestor_bd.insertar_factura(
             connection, invoice, commit=False, preserve_missing_as_null=True,
         )
     if invoice_id is None:
-        existing = connection.execute(
-            """SELECT id_factura,id_periodo,tipo_suministro,importe_total FROM facturas
+        existing = existing or connection.execute(
+            """SELECT * FROM facturas
                WHERE id_comunidad=? AND num_factura IS ? AND cups_o_referencia IS ?""",
             (case.community_id, invoice.get("num_factura"), invoice.get("cups_o_referencia")),
         ).fetchone()
@@ -1249,22 +1258,25 @@ def _apply_confirmed_invoice(
                 detected_value=str(existing["id_periodo"]),
             )
             return None
-        if (
-            existing["tipo_suministro"] != invoice["tipo_suministro"]
-            or abs(existing["importe_total"] - invoice["importe_total"]) > 0.01
-        ):
+        # No mezclar los componentes del segundo PDF con la lectura del primero.
+        for field in ("tipo_suministro", "importe_total", "consumo_total", "unidad_consumo",
+                      "fecha_inicio", "fecha_fin", "fecha_factura", "proveedor",
+                      "termino_fijo", "termino_variable", "impuestos", "iva"):
+            old, new = existing[field], invoice.get(field)
+            if old == new or (existing["id_periodo"] is None and old in (None, "", 0) and field != "importe_total"):
+                continue
+            if field in ("proveedor", "unidad_consumo") and str(old or "").strip().casefold() == str(new or "").strip().casefold():
+                continue
             document_review.create_review_issue(
                 connection, case.id_case, document.id_document,
-                code="INVOICE_CONFLICT", field_name="importe_total",
-                message="La factura canónica contradice los importes o suministro confirmados",
-                detected_value=str(existing["importe_total"]),
+                code="INVOICE_CONFLICT", field_name=field,
+                message=f"Factura {invoice['num_factura']}: {field} guardado {old}, nuevo {new}. "
+                        "Revisa las dos versiones antes de exportar.",
+                detected_value=str(new) if new is not None else None,
             )
             return None
         if existing["id_periodo"] is None:
-            connection.execute(
-                "UPDATE facturas SET id_periodo=? WHERE id_factura=?",
-                (period_id, existing["id_factura"]),
-            )
+            _update_confirmed_invoice(connection, existing["id_factura"], invoice)
         invoice_id = existing["id_factura"]
 
     for component_key, candidate_name in (
