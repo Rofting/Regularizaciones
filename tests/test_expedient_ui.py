@@ -921,17 +921,30 @@ class PackedModalLayoutTest(unittest.TestCase):
 
     def test_counter_reset_dialog_keeps_reason_and_action_in_the_packed_panel(self):
         app, dialog, grid_calls, TrackingWidget = self._app_and_widgets()
-        with patch.object(expedient_ui.UIM, "fuente", return_value=None), patch.multiple(
-            expedient_ui.ctk,
-            CTkFrame=TrackingWidget,
-            CTkLabel=TrackingWidget,
-            CTkEntry=TrackingWidget,
-            CTkButton=TrackingWidget,
+        app.ruta_bd_expedientes = ":memory:"
+        issues = [SimpleNamespace(id_issue=i, id_document=2, code="COUNTER_RESET") for i in range(50)]
+
+        def preview(_con, i):
+            return SimpleNamespace(field=f"reading.V{i}.ACS", previous=100+i, observed=5,
+                                   start="2025-09-01", end="2026-08-29")
+
+        with (
+            patch.object(expedient_ui.UIM, "fuente", return_value=None),
+            patch.object(expedient_ui.gestor_bd, "conectar", side_effect=sqlite3.connect),
+            patch.object(expedient_ui.document_review, "list_open_issues", return_value=issues),
+            patch.object(expedient_ui.document_review, "counter_reset_preview", side_effect=preview),
+            patch.multiple(expedient_ui.ctk, CTkFrame=TrackingWidget, CTkScrollableFrame=TrackingWidget,
+                           CTkLabel=TrackingWidget, CTkEntry=TrackingWidget, CTkButton=TrackingWidget),
         ):
             expedient_ui.open_counter_reset_carry_forward_dialog(
                 app, case_id=1, document_id=2, count=50, source_name="lecturas.xls",
             )
 
+        rows = [w.options.get("text", "") for w in dialog.descendants()
+                if "Cierre previsto" in w.options.get("text", "")]
+        self.assertEqual(50, len(rows))
+        self.assertIn("V0 · ACS", rows[0])
+        self.assertIn("Cierre previsto 149 m³", rows[-1])
         self.assertFalse(grid_calls)
         self.assertIn(
             "Aplicar a los 50 contadores",

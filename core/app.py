@@ -2479,6 +2479,17 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
         expedient_ui.open_confirm_sources_dialog(app, case_id)
         press("Resolver incidencia")
         value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
+        value.insert(0, "9")
+        app.update()
+        def visible_closings():
+            return [w.cget("text") for w in widgets(app) if isinstance(w, ctk.CTkLabel)
+                    and w.winfo_viewable() and "Cierre previsto" in w.cget("text")]
+        if visible_closings() != ["Consumo estimado 9 m³   ·   Cierre previsto 109 m³"]:
+            raise RuntimeError("La primera estimación no se refleja en pantalla")
+        value.delete(0, "end")
+        app.update()
+        if visible_closings():
+            raise RuntimeError("Al borrar el consumo sigue visible el cierre anterior")
         value.insert(0, "7,5")
         reason.insert(0, "Comprobación de interfaz Windows")
         interval = "01/09/2025 – 29/08/2026"

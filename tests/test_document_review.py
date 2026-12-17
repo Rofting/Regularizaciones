@@ -613,13 +613,15 @@ class CounterResetIntervalTest(unittest.TestCase):
         )
 
     def test_issue_without_interval_falls_back_to_the_case(self):
-        for field in ("reading.PA2-2ºC.ACS", "reading.X.ACS|sin-barra",
-                      "reading.X.ACS|2025-13-45/2026-01-31"):
-            self.assertEqual(
-                ("2025-09-01", "2026-08-31"),
-                document_review._issue_reading_dates(field, "2025-09-01", "2026-08-31"),
-                field,
-            )
+        self.assertEqual(
+            ("2025-09-01", "2026-08-31"),
+            document_review._issue_reading_dates("reading.PA2-2ºC.ACS", "2025-09-01", "2026-08-31"),
+        )
+
+    def test_explicit_invalid_interval_requires_review(self):
+        for field in ("reading.X.ACS|sin-barra", "reading.X.ACS|2025-13-45/2026-01-31"):
+            with self.subTest(field=field), self.assertRaisesRegex(LookupError, "intervalo"):
+                document_review._issue_reading_dates(field, "2025-09-01", "2026-08-31")
 
 
 if __name__ == "__main__":
