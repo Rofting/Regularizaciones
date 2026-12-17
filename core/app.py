@@ -2437,7 +2437,8 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
     app._refrescar_expediente = lambda: None
     app.log = lambda *args: None
     errors = []
-    app.report_callback_exception = lambda kind, error, tb: errors.append(str(error))
+    app.report_callback_exception = lambda kind, error, tb: errors.append(
+        "".join(traceback.format_exception(kind, error, tb)))
     warning = messagebox.showwarning
     messagebox.showwarning = lambda *args, **kwargs: errors.append(str(args))
 
@@ -2448,6 +2449,11 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
 
     previews = []
     def wait_button(label, dwelling=None):
+        # CTk termina de aplicar el tema y el foco de Windows con llamadas diferidas.
+        # Mantener activo el bucle de Tk antes de cerrar o sustituir el diálogo.
+        settled = tk.BooleanVar(master=app, value=False)
+        app.after(400, settled.set, True)
+        app.wait_variable(settled)
         deadline = time.monotonic() + 8
         while True:
             app.update()
