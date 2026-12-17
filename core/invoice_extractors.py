@@ -50,7 +50,7 @@ _MONEY_RE = re.compile(
     rf"(?<![\d.,])({_MONEY_CORE})(?![\d])(?!\s?%)"
     r"(?!\s?(?i:kwh|kw\b|mwh|m3|m³|m\^3|litros|l\b|d[ií]as|€/|eur/))"
 )
-_QUANTITY = r"(?P<value>-?\d{1,3}(?:\.\d{3})+(?:,\d+)?|-?\d+(?:[.,]\d+)?)"
+_QUANTITY = r"(?P<value>(?:[-−][^\S\r\n]*)?(?:\d{1,3}(?:[. \u00a0\u202f]\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?))"
 _TOKEN = r"(?=[A-Z0-9/._-]*\d)[A-Z0-9][A-Z0-9/._-]{1,30}"
 _CUPS_RE = re.compile(
     r"\bES\s?\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\s?[A-Z]{2}(?:\s?\d\s?[A-Z])?\b",
@@ -129,7 +129,7 @@ def _iso_date(value: str) -> str | None:
 
 def _decimal(value: str) -> Decimal | None:
     """Parse Spanish (1.234,56) and English (1,234.56) money, incl. ``12,00-``."""
-    cleaned = value.strip().replace(" ", "")
+    cleaned = "".join(value.split()).replace("−", "-")
     negative = cleaned.endswith("-") or cleaned.startswith("-")
     cleaned = cleaned.strip("-")
     if "," in cleaned and "." in cleaned:
@@ -772,7 +772,8 @@ def period_consumption(text: str, field_name: str):
                 fragment = previous + '\n' + fragment
             explicit = bool(_CURRENT_PERIOD.search(prefix))
             tariff_band = re.search(r'\bconsumo\s+(?:en\s+)?(?:p[1-6]|punta|llano|valle)\b', prefix)
-            forbidden = (tariff_band or _HISTORICAL.search(_strip_accents(fragment).casefold()) or
+            prior = re.search(r'\b(?:periodo|mes|bimestre|trimestre|consumo|factura|facturacion)\s+(?:anterior|pasad[oa]|previ[oa])\b', _strip_accents(fragment).casefold())
+            forbidden = (prior or tariff_band or _HISTORICAL.search(_strip_accents(fragment).casefold()) or
                          (history_section and not explicit) or re.match(r'\s*/', line[number.end():]) or
                          re.search(r'\b(?:precio|coste unitario|potencia)\b', prefix) or
                          # «30 m³ x 11,567 kWh»: lo que multiplica es el factor.

@@ -11,6 +11,23 @@ class ScanSegmentsTest(unittest.TestCase):
         text = 'ELECTRICIDAD PERIODO DE FACTURACION: 01/03/2026 - 31/03/2026 CONSUMO ' + rows + ' POTENCIA'
         return invoice.extract_totalenergies_period_kwh(text, 'ELECTRICIDAD', self.period)
 
+    def test_previous_period_never_beats_current_total(self):
+        for label in ('periodo anterior', 'mes pasado', 'facturación previa'):
+            old = f'Consumo {label}: 800 kWh'
+            self.assertEqual(invoice.period_consumption(old, 'consumo_kwh')[0], 'excluded')
+            for lines in ((old, 'Consumo total 120 kWh'), ('Consumo total 120 kWh', old)):
+                self.assertEqual(invoice.period_consumption('\n'.join(lines), 'consumo_kwh')[:2],
+                                 ('found', '120'))
+
+    def test_grouped_and_signed_quantities(self):
+        for printed, expected in [('1 234', '1234'), ('2 000', '2000'), ('1\u202f234,50', '1234.5'),
+                                  ('1\u00a0234 567', '1234567'), ('−80', '-80'), ('-80', '-80'),
+                                  ('− 1 234,50', '-1234.5'), ('0', '0')]:
+            for unit, key in [('kWh', 'consumo_kwh'), ('m³', 'consumo_m3')]:
+                with self.subTest(printed=printed, unit=unit):
+                    self.assertEqual(invoice.period_consumption(f'Consumo del periodo {printed} {unit}', key)[:2],
+                                     ('found', expected))
+
     def test_bill_period_beats_chart_and_price(self):
         text = 'Consumo total: 5.804 kWh (últimos 12 meses)\nPotencia contratada 4,6 kW\nPrecio unitario 0,13 EUR/kWh\nConsumo del periodo: 215 kWh'
         self.assertEqual(invoice.period_consumption(text,'consumo_kwh')[:2], ('found','215'))

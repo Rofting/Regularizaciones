@@ -278,6 +278,42 @@ def check_historical_workbook(process, root, *, positive):
     return result
 
 
+def check_electricity_scans(process, root, database):
+    from openpyxl import load_workbook
+
+    cases = [(1, ["Consumo periodo anterior 800 kWh", "Consumo total 120 kWh"], 120),
+             (2, ["Consumo del periodo 1 234 kWh"], 1234),
+             (3, ["Consumo del periodo −80 kWh"], -80)]
+    for month, lines, expected in cases:
+        pdf = gui.OUT / "facturas-sinteticas" / f"Consumo{month}.pdf"
+        number = f"EN2026010{month}"
+        write_pdf(pdf, [["FACTURA DE ELECTRICIDAD", "Emisor: Endesa Energía SA Unipersonal",
+                         "CIF A81948077", "DATOS DE LA FACTURA", f"Número de factura: {number}",
+                         f"Fecha de factura: 28/0{month}/2026",
+                         f"Periodo de facturación: del 01/0{month}/2026 al 28/0{month}/2026",
+                         *lines, "Potencia 20,00 €", "Energía 80,00 €", "Base imponible: 100,00 EUR",
+                         "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]])
+        with pdfplumber.open(pdf) as original:
+            printed = original.pages[0].extract_text()
+            assert all(line in printed for line in lines), printed
+        scan(process, root, pdf)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
+            rows = con.execute("SELECT consumo_total, unidad_consumo FROM facturas WHERE num_factura=?",
+                               (number,)).fetchall()
+            print("LECTURA PDF", number, lines, rows, flush=True)
+            if rows != [(expected, "kWh")]:
+                raise AssertionError((number, rows, con.execute(
+                    "SELECT code,message FROM review_issues WHERE status='open'").fetchall()))
+    check_historical_workbook(process, root, positive=True)
+    with closing(load_workbook(gui.OUT / "historico-con-control.xlsx", data_only=True)) as wb:
+        sheet = wb["ELECTRICIDAD"]
+        for month, lines, expected in cases:
+            cells = [row[4] for row in sheet.iter_rows(min_col=1, max_col=5)
+                     if isinstance(row[1].value, date) and row[1].value.date() == date(2026, month, 28)]
+            print("EXCEL kWh", lines, [(cell.coordinate, cell.value) for cell in cells], flush=True)
+            assert [cell.value for cell in cells] == [expected], lines
+
+
 def check_repairs():
     from openpyxl import load_workbook
 
@@ -348,6 +384,8 @@ def run():
                 results[-1]["tras_reanalizar"] = reanalyse_workshop(process, root, database, case_id, pdf.name, results[-1])
             if boilers:
                 results[-1]["excel"] = check_historical_workbook(process, root, positive=expected is not None)
+        if boilers:
+            check_electricity_scans(process, root, database)
         if scenario == "dos-cif":
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
                 known = con.execute("SELECT tax_id,provider_name FROM provider_custom_issuers").fetchall()
