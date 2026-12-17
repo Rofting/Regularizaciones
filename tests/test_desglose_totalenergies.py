@@ -191,9 +191,9 @@ class TotalEnergiesTest(unittest.TestCase):
                 case = expedient_service.create_case(con, cd, name='2023', start_date=date(2023,1,1), end_date=date(2023,12,31))
                 pdf = root / 'factura.pdf'
                 pdf.write_bytes(b'prueba documental')
-                def ingest():
+                def ingest(text=COVER+'\n'+DETAIL):
                     return case_ingestion.add_analysed_document_to_case(con, case.id_case, source_path=pdf,
-                        archive_root=root/'fuentes', analysis=_mixed_energy_analysis(None, COVER+'\n'+DETAIL))
+                        archive_root=root/'fuentes', analysis=_mixed_energy_analysis(None, text))
                 ingest()
                 issue, = document_review.list_open_issues(con, case.id_case)
                 self.assertEqual('156.37', review.details(con, issue.id_issue)['total_documento_conjunto'])
@@ -223,6 +223,13 @@ class TotalEnergiesTest(unittest.TestCase):
                 self.assertFalse(document_review.list_open_issues(con, case.id_case))
                 self.assertFalse(case_ingestion.list_pending_sources(con, case.id_case))
                 self.assertEqual(3, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
+                con.commit()
+                with patch.object(excel_generator, 'BASE_DIR', root):
+                    blocked = excel_generator.regenerar_historico_revisado(db, cd, root)
+                self.assertFalse(blocked['ok'])
+                self.assertIn('consumo válido', str(blocked['errores']))
+                ingest('\n'.join((COVER, ELEC, DETAIL, GAS)))
+                self.assertEqual(3, con.execute('SELECT COUNT(*) FROM facturas').fetchone()[0])
                 # Una segunda digitalización puede tener otra huella y el mismo contenido.
                 pdf.write_bytes(b'otra digitalizacion del mismo documento')
                 ingest()
@@ -234,6 +241,9 @@ class TotalEnergiesTest(unittest.TestCase):
                 result = excel_generator.regenerar_historico_revisado(db, cd, root)
             self.assertTrue(result['ok'], result['errores'])
             with closing(load_workbook(result['archivo'])) as wb:
+                self.assertEqual(215, wb['ELECTRICIDAD']['E12'].value)
+                self.assertEqual(159, wb['GAS']['I12'].value)
+                self.assertEqual(15, wb['GAS']['H12'].value)
                 self.assertEqual(99.80, wb['ELECTRICIDAD']['H12'].value)
                 self.assertEqual(28.59, wb['GAS']['L12'].value)
                 self.assertEqual(27.98, wb['OTROS GASTOS']['F10'].value)
