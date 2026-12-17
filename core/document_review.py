@@ -138,12 +138,13 @@ def _issue_reading_dates(
         return case_start, case_end
     inicio, barra, fin = intervalo.partition("/")
     if not barra:
-        return case_start, case_end
-    for fecha in (inicio, fin):
-        try:
-            datetime.strptime(fecha, "%Y-%m-%d")
-        except ValueError:
-            return case_start, case_end
+        raise LookupError("Falta una fecha en el intervalo del reinicio")
+    try:
+        dates = [datetime.strptime(day, "%Y-%m-%d").date().isoformat() for day in (inicio, fin)]
+    except ValueError:
+        raise LookupError("Revisa las fechas del intervalo del reinicio") from None
+    if dates != [inicio, fin] or inicio >= fin:
+        raise LookupError("El intervalo del reinicio no es válido")
     return inicio, fin
 
 
@@ -188,6 +189,10 @@ def _counter_reset_target(
         raise LookupError("La pareja de lecturas de la incidencia no pertenece al propietario y servicio")
     if target:
         initial_date, final_date = target["initial_date"], target["final_date"]
+        if "|" in issue["field_name"] and _issue_reading_dates(
+            issue["field_name"], case["fecha_inicio"], case["fecha_fin"]
+        ) != (initial_date, final_date):
+            raise LookupError("El intervalo del aviso no coincide con las lecturas vinculadas")
     else:
         # La incidencia lleva su propio intervalo en el nombre del campo
         # ('reading.PA2-2ºC.ACS|2025-11-01/2026-01-31'). Usar en su lugar las

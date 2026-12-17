@@ -1102,6 +1102,17 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         self.assertEqual(3, len(document_review.list_open_issues(self.connection, self.case.id_case)))
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM manual_corrections").fetchone()[0])
 
+    def test_reset_bad_interval_never_falls_back_to_whole_case(self):
+        full, old, dated = self._two_reset_intervals()
+        for issue, suffix in ((dated, "sin-fecha"), (dated, "2026-02-31/2026-03-01"),
+                              (dated, "2026-01-20/2026-01-10"), (old, "2026-01-01/2026-01-31")):
+            with self.subTest(suffix=suffix):
+                self.connection.execute("UPDATE review_issues SET field_name=? WHERE id_issue=?",
+                                        ("reading.A.ACS|" + suffix, issue.id_issue))
+                with self.assertRaisesRegex(LookupError, "intervalo"):
+                    document_review.counter_reset_preview(self.connection, issue.id_issue)
+        self.assertEqual(3, len(document_review.list_open_issues(self.connection, self.case.id_case)))
+
     def test_reset_preview_rejects_stale_individual_and_bulk(self):
         full, old, dated = self._two_reset_intervals()
         con = self.connection
