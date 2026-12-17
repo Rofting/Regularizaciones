@@ -1091,6 +1091,36 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         con.commit()
         return full, *extra
 
+    def test_reset_preview_uses_linked_dates_and_decimal_consumption(self):
+        full, old, dated = self._two_reset_intervals()
+        preview = document_review.counter_reset_preview(self.connection, old.id_issue)
+        self.assertEqual(("2026-01-10", "2026-01-20", 120, 4),
+                         (preview.start, preview.end, preview.previous, preview.observed))
+        self.assertEqual("133.5", str(preview.estimated_end("13,5")))
+        with self.assertRaises(ValueError):
+            preview.estimated_end("-1")
+        self.assertEqual(3, len(document_review.list_open_issues(self.connection, self.case.id_case)))
+        self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM manual_corrections").fetchone()[0])
+
+    def test_reset_preview_rejects_stale_individual_and_bulk(self):
+        full, old, dated = self._two_reset_intervals()
+        con = self.connection
+        preview = document_review.counter_reset_preview(con, old.id_issue)
+        con.execute("UPDATE lecturas_vecino SET valor_acumulado=6 WHERE id_lectura=?", (preview.final_id,))
+        with self.assertRaisesRegex(LookupError, "han cambiado"):
+            document_review.approve_counter_reset_estimate(
+                con, old.id_issue, consumption="13", reason="Prueba", approved_by="gestor", expected=preview)
+        with self.assertRaisesRegex(LookupError, "han cambiado"):
+            document_review.carry_forward_counter_resets_for_source(
+                con, case_id=self.case.id_case, document_id=old.id_document, reason="Prueba",
+                approved_by="gestor", expected={old.id_issue: preview})
+        with self.assertRaisesRegex(LookupError, "grupo"):
+            document_review.carry_forward_counter_resets_for_source(
+                con, case_id=self.case.id_case, document_id=old.id_document, reason="Prueba",
+                approved_by="gestor", expected={})
+        self.assertEqual(3, len(document_review.list_open_issues(con, self.case.id_case)))
+        self.assertEqual(0, con.execute("SELECT COUNT(*) FROM manual_corrections").fetchone()[0])
+
     def test_reset_interval_does_not_close_another_pair_or_leak_on_reimport(self):
         from importar_lecturas_metrigest import _counter_reset_status
         full, partial, duplicate = self._two_reset_intervals()

@@ -2,6 +2,7 @@ import re
 import json
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from itertools import count
@@ -1036,6 +1037,47 @@ def _reapply_bootstrap_master(connection, case_id, document_id):
     )
 
 
+@dataclass(frozen=True)
+class ResetPreview:
+    issue_id: int
+    case_id: int
+    document_id: int
+    field: str
+    initial_id: int
+    final_id: int
+    start: str
+    end: str
+    previous: Decimal
+    observed: Decimal
+
+    def estimated_end(self, consumption):
+        return self.previous + _positive_consumption(consumption)
+
+
+def _reset_preview(issue, initial, final):
+    start, end = initial["fecha_lectura"], final["fecha_lectura"]
+    if not start or not end or start >= end:
+        raise LookupError("El intervalo del reinicio no es válido")
+    return ResetPreview(
+        issue["id_issue"], issue["id_case"], issue["id_document"], issue["field_name"],
+        initial["id_lectura"], final["id_lectura"], start, end,
+        Decimal(str(initial["valor_acumulado"])), Decimal(str(final["valor_acumulado"])),
+    )
+
+
+def counter_reset_preview(connection, issue_id):
+    issue = _issue_row(connection, issue_id)
+    if issue is None or issue["status"] != "open":
+        raise LookupError("El reinicio ya no está pendiente")
+    _, _, initial, final = _counter_reset_target(connection, issue)
+    return _reset_preview(issue, initial, final)
+
+
+def _check_reset_preview(expected, issue, initial, final):
+    if expected is not None and expected != _reset_preview(issue, initial, final):
+        raise LookupError("Las lecturas han cambiado. Vuelve a abrir la incidencia antes de aprobar.")
+
+
 def _resolve_reset_interval(connection, case, owner, issue, initial, final):
     """Cierra solo avisos de la misma pareja de lecturas, incluso en otras fuentes."""
     field = issue["field_name"].partition("|")[0]
@@ -1077,6 +1119,7 @@ def approve_counter_reset_estimate(
     consumption: object,
     reason: str,
     approved_by: str,
+    expected: ResetPreview | None = None,
 ) -> ReviewIssue:
     """Aprueba una estimación humana para un contador reiniciado.
 
@@ -1098,6 +1141,7 @@ def approve_counter_reset_estimate(
         if issue is None or issue["status"] != "open":
             raise LookupError("Incidencia no encontrada")
         case, owner, initial, final = _counter_reset_target(connection, issue)
+        _check_reset_preview(expected, issue, initial, final)
         original_final = Decimal(str(final["valor_acumulado"]))
         corrected_final = Decimal(str(initial["valor_acumulado"])) + confirmed_consumption
         corrected_text = _decimal_text(corrected_final)
@@ -1146,6 +1190,7 @@ def carry_forward_counter_resets_for_source(
     document_id: int,
     reason: str,
     approved_by: str,
+    expected: Mapping[int, ResetPreview] | None = None,
 ) -> int:
     """Aprueba en bloque el criterio temporal para reinicios de una fuente.
 
@@ -1167,6 +1212,8 @@ def carry_forward_counter_resets_for_source(
                ORDER BY id_issue""",
             (case_id, document_id, _COUNTER_RESET_CODE),
         ).fetchall()
+        if expected is not None and set(expected) != {row["id_issue"] for row in rows}:
+            raise LookupError("El grupo ha cambiado. Vuelve a revisar las lecturas pendientes.")
         if not rows:
             return 0
         sources = set()
@@ -1177,6 +1224,8 @@ def carry_forward_counter_resets_for_source(
             if issue["status"] != "open":
                 continue
             case, owner, initial, final = _counter_reset_target(connection, issue)
+            if expected is not None:
+                _check_reset_preview(expected[issue["id_issue"]], issue, initial, final)
             original_text = _decimal_text(Decimal(str(final["valor_acumulado"])))
             corrected_text = _decimal_text(Decimal(str(initial["valor_acumulado"])))
             notes = (

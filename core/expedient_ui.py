@@ -3103,12 +3103,45 @@ def _meter_label(issue):
     return f"{code} · {service}" + (f" · {interval.replace('/', ' a ')}" if interval else "")
 
 
+def _reset_numbers(preview):
+    unit = " m³" if preview.field.partition("|")[0].endswith(".ACS") else ""
+    def number(value):
+        return document_review._decimal_text(value).replace(".", ",") + unit
+    return number
+
+
+def _reset_details(preview):
+    field = preview.field.partition("|")[0]
+    code, _, service = field.removeprefix("reading.").rpartition(".")
+    service = "Calefacción" if service == "CALEFACCION" else service
+    start, end = (date.fromisoformat(day).strftime("%d/%m/%Y") for day in (preview.start, preview.end))
+    number = _reset_numbers(preview)
+    return (f"{code} · {service}", f"{start} – {end}",
+            f"Anterior {number(preview.previous)}   ·   Detectada {number(preview.observed)}")
+
+
+def _reset_summary(preview, *, carry=False):
+    meter, interval, values = _reset_details(preview)
+    result = f"{meter}   ·   {interval}\n{values}"
+    if carry:
+        number = _reset_numbers(preview)
+        result += f"\nConsumo estimado {number(0)}   ·   Cierre previsto {number(preview.previous)}"
+    return result
+
+
 def open_meter_group_dialog(app, representative):
     """Recarga las pendientes del mismo documento y tipo después de cada decisión."""
     case_id, document = representative.id_case, representative.id_document
     with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
         pending = [i for i in document_review.list_open_issues(con, case_id)
                    if i.id_document == document and i.code == representative.code]
+        previews = {}
+        for item in pending:
+            if item.code == "COUNTER_RESET":
+                try:
+                    previews[item.id_issue] = document_review.counter_reset_preview(con, item.id_issue)
+                except (ValueError, LookupError):
+                    continue
     if not pending:
         return
     reset = representative.code == "COUNTER_RESET"
@@ -3145,12 +3178,19 @@ def open_meter_group_dialog(app, representative):
     for item in pending:
         row = ctk.CTkFrame(panel, fg_color=C["panel_2"])
         row.pack(fill="x", pady=4)
+        preview = previews.get(item.id_issue)
         title = _meter_label(item)
+        detail = (item.detected_value or item.message).replace("->", "→")
+        if preview:
+            meter, interval, detail = _reset_details(preview)
+            title = f"{meter} · {interval}"
+        elif reset:
+            detail = "Revisa las lecturas de origen antes de aprobar."
         ctk.CTkButton(row, text="Estimar" if reset else "Confirmar cero", width=132,
                       command=lambda current=item: choose(current)).pack(side="right", padx=12, pady=10)
         ctk.CTkLabel(row, text=title, font=UIM.fuente(13, "bold"), anchor="w",
                      wraplength=490).pack(fill="x", padx=12, pady=(6, 0))
-        ctk.CTkLabel(row, text=(item.detected_value or item.message).replace("->", "→"),
+        ctk.CTkLabel(row, text=detail,
                      anchor="w", wraplength=490).pack(fill="x", padx=12, pady=(0, 6))
 
 
@@ -3169,22 +3209,29 @@ def open_counter_reset_carry_forward_dialog(
     app: "AppGestionFincas", case_id: int, document_id: int, count: int, source_name: str,
 ) -> None:
     """Una sola autorización para un reinicio generalizado en una fuente."""
-    dialog = _dialog(app, "Reinicio masivo de contadores", 700, 430)
+    try:
+        with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+            previews = {i.id_issue: document_review.counter_reset_preview(con, i.id_issue)
+                        for i in document_review.list_open_issues(con, case_id)
+                        if i.id_document == document_id and i.code == "COUNTER_RESET"}
+        if not previews or len(previews) != count:
+            raise LookupError("Ha cambiado el grupo. Vuelve a abrir las incidencias.")
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        messagebox.showwarning("Revisa el grupo", str(error), parent=app)
+        return
+    dialog = _dialog(app, "Reinicio masivo de contadores", 720, 620)
     panel = ctk.CTkFrame(dialog, fg_color=C["panel"], corner_radius=16)
     panel.pack(fill="both", expand=True, padx=18, pady=18)
     ctk.CTkLabel(
         panel, text="Conservar las últimas lecturas válidas",
         font=UIM.fuente(20, "bold"), text_color=C["texto"],
     ).pack(anchor="w", padx=22, pady=(22, 6))
-    ctk.CTkLabel(
-        panel,
-        text=(
-            f"{source_name} contiene {count} contadores cuyo valor disminuye. "
-            "Se conservará la lectura previa como cierre temporal y se anotará un consumo provisional de 0. "
-            "Cuando llegue una lectura posterior fiable, podrás recalcular el período."
-        ),
-        wraplength=600, justify="left", text_color=C["texto_sec"],
-    ).pack(anchor="w", padx=22, pady=(0, 14))
+    ctk.CTkLabel(panel, text=source_name, wraplength=600, text_color=C["texto_sec"]).pack(anchor="w", padx=22)
+    readings = ctk.CTkScrollableFrame(panel, height=245, fg_color=C["panel_2"])
+    readings.pack(fill="both", expand=True, padx=22, pady=10)
+    for preview in previews.values():
+        ctk.CTkLabel(readings, text=_reset_summary(preview, carry=True), anchor="w", justify="left",
+                     wraplength=560, font=UIM.fuente(12)).pack(fill="x", padx=10, pady=8)
     reason = _packed_field(panel, "Motivo y fuente consultada")
     reason.insert(0, "Reinicio masivo; se conserva la última lectura válida hasta la siguiente lectura fiable.")
 
@@ -3206,7 +3253,7 @@ def open_counter_reset_carry_forward_dialog(
         try:
             resolved = document_review.carry_forward_counter_resets_for_source(
                 connection, case_id=case_id, document_id=document_id,
-                reason=rationale, approved_by="usuario_local",
+                reason=rationale, approved_by="usuario_local", expected=previews,
             )
             remaining = len(document_review.list_open_issues(connection, case_id))
             ready = None
@@ -4547,6 +4594,16 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
             parent=app,
         )
         return
+    if route == "counter_reset_estimate":
+        try:
+            with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                preview = document_review.counter_reset_preview(con, issue.id_issue)
+            meter, interval, readings = _reset_details(preview)
+        except (LookupError, ValueError, sqlite3.Error) as error:
+            messagebox.showwarning("Revisa el contador", str(error), parent=app)
+            if on_return:
+                on_return()
+            return
     dialog = _dialog(app, "Resolver incidencia", 680, 720)
     panel = ctk.CTkFrame(
         dialog,
@@ -4576,11 +4633,12 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
         ("POR QUÉ SE PIDE", guidance["why"]),
     ]
     if route == "counter_reset_estimate":
-        facts = [facts[0], ("VIVIENDA Y SERVICIO", _meter_label(issue))]
-    if issue.detected_value:
-        facts.insert(2, ("VALOR DETECTADO", issue.detected_value))
-    if issue_message(issue) != guidance["what_to_find"]:
-        facts.append(("RESULTADO DEL ANÁLISIS", issue.message))
+        facts = [facts[0], ("VIVIENDA Y SERVICIO", meter), ("PERÍODO", interval), ("LECTURAS", readings)]
+    else:
+        if issue.detected_value:
+            facts.insert(2, ("VALOR DETECTADO", issue.detected_value))
+        if issue_message(issue) != guidance["what_to_find"]:
+            facts.append(("RESULTADO DEL ANÁLISIS", issue.message))
     facts_frame = ctk.CTkFrame(panel, fg_color=C["panel_2"], corner_radius=11)
     facts_frame.grid(row=1, column=0, sticky="ew", padx=22, pady=(8, 5))
     facts_frame.grid_columnconfigure(1, weight=1)
@@ -4631,20 +4689,27 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
         action_row = 6
         action_text = "Guardar clasificación"
     elif route == "counter_reset_estimate":
-        ctk.CTkLabel(
-            panel,
-            text=(
-                "El contador bajó de valor. No se usará hasta que confirmes "
-                "un consumo estimado del período; se guardará como una "
-                "estimación aprobada y trazable."
-            ),
-            font=UIM.fuente(11),
-            text_color=C["texto_sec"],
-            justify="left",
-            wraplength=520,
-        ).grid(row=3, column=0, sticky="w", padx=22, pady=(14, 0))
-        unit = " (m³)" if issue.field_name.partition("|")[0].endswith(".ACS") else ""
+        number = _reset_numbers(preview)
+        result = ctk.CTkLabel(panel, text="", height=38, fg_color=C["panel_2"], corner_radius=8,
+                              font=UIM.fuente(13, "bold"), text_color=C["primario"], wraplength=535)
+        result.grid(row=3, column=0, sticky="ew", padx=22, pady=(12, 0))
+        unit = " (m³)" if preview.field.partition("|")[0].endswith(".ACS") else ""
         value = _field(panel, "Consumo estimado del período" + unit, 4)
+        amount = tk.StringVar(master=dialog)
+        value.configure(textvariable=amount)
+
+        def refresh_estimate(*_):
+            raw = amount.get().strip()
+            try:
+                projected = preview.estimated_end(raw)
+                consumption = document_review._positive_consumption(raw)
+                text = f"Consumo estimado {number(consumption)}   ·   Cierre previsto {number(projected)}"
+            except (ValueError, ArithmeticError):
+                text = "Introduce un consumo positivo para ver el cierre previsto."
+            result.configure(text=text)
+
+        amount.trace_add("write", refresh_estimate)
+        refresh_estimate()
         reason = _field(panel, "Motivo/soporte de la estimación", 6)
         action_row = 8
         action_text = "Aprobar estimación"
@@ -4760,7 +4825,7 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
             if route == "counter_reset_estimate":
                 document_review.approve_counter_reset_estimate(
                     connection, issue.id_issue, consumption=confirmed,
-                    reason=correction_reason, approved_by="usuario_local",
+                    reason=correction_reason, approved_by="usuario_local", expected=preview,
                 )
             elif route == "dismiss_invoice_outside_period":
                 document_review.dismiss_invoice_outside_period(

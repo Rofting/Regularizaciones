@@ -2446,7 +2446,8 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             yield child
             yield from widgets(child)
 
-    def press(label, dwelling=None):
+    previews = []
+    def press(label, dwelling=None, expected=()):
         deadline = time.monotonic() + 8
         while True:
             app.update()
@@ -2461,6 +2462,13 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             if errors or time.monotonic() >= deadline:
                 raise RuntimeError(f"Botón no disponible: {label} ({len(buttons)}) {errors}")
             app.after(25)
+        if expected:
+            labels = [str(w.cget("text")) for w in widgets(buttons[0].winfo_toplevel())
+                      if isinstance(w, ctk.CTkLabel) and w.winfo_viewable()]
+            for part in expected:
+                if not any(part in text for text in labels):
+                    raise RuntimeError(f"Falta {part!r} en la vista previa: {labels}")
+            previews.append([text for text in labels if any(part in text for part in expected)])
         buttons[0].invoke()
         app.update()
         if errors:
@@ -2471,9 +2479,11 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
         expedient_ui.open_confirm_sources_dialog(app, case_id)
         press("Resolver incidencia")
         value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
-        value.insert(0, "7")
+        value.insert(0, "7,5")
         reason.insert(0, "Comprobación de interfaz Windows")
-        press("Aprobar estimación")
+        interval = "01/09/2025 – 29/08/2026"
+        press("Aprobar estimación", expected=("1 11 · ACS", interval,
+              "Anterior 100 m³   ·   Detectada 5 m³", "Consumo estimado 7,5 m³   ·   Cierre previsto 107,5 m³"))
         with closing(sqlite3.connect(db)) as check:
             single = list(check.execute("""SELECT valor_acumulado,metodo_estimacion,approved_by,
                 (SELECT count(*) FROM review_issues WHERE id_case=? AND status='open')
@@ -2481,6 +2491,12 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
                 (case_id, owner, day)).fetchone())
 
         app.ruta_bd_expedientes = grouped_db
+        expedient_ui.open_confirm_sources_dialog(app, case_id)
+        press("Revisar por vivienda")
+        press("Mantener lecturas previas (2)")
+        press("Cancelar", expected=(interval, "Anterior 100 m³   ·   Detectada 5 m³",
+              "Anterior 200 m³   ·   Detectada 8 m³", "Consumo estimado 0 m³   ·   Cierre previsto 100 m³",
+              "Consumo estimado 0 m³   ·   Cierre previsto 200 m³"))
         expedient_ui.open_confirm_sources_dialog(app, case_id)
         press("Revisar por vivienda")
         press("Estimar", "1 11")
@@ -2491,7 +2507,9 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
             value, reason = [w for w in widgets(app) if isinstance(w, ctk.CTkEntry)]
             value.insert(0, amount)
             reason.insert(0, "Estimación de " + code)
-            press("Aprobar estimación")
+            projected = 213 if code == "11 1" else 107
+            press("Aprobar estimación", expected=(code + " · ACS", interval,
+                  f"Consumo estimado {amount} m³   ·   Cierre previsto {projected} m³"))
             with closing(sqlite3.connect(grouped_db)) as check:
                 readings = dict(check.execute("""SELECT p.codigo_vivienda,l.valor_acumulado
                     FROM lecturas_vecino l JOIN propietarios p USING(id_propietario)
@@ -2499,7 +2517,7 @@ def _test_meter_dialog(db, case_id, owner, day, grouped_db):
                 pending = [row[0] for row in check.execute("""SELECT field_name FROM review_issues
                     WHERE id_case=? AND status='open'""", (case_id,))]
                 states.append([readings, pending])
-        return single, states
+        return single, states, previews
     finally:
         messagebox.showwarning = warning
         app.destroy()
@@ -2608,7 +2626,18 @@ def _test_meter_readings(con, case_id, root):
                 readings=[dict(vivienda="11 1", tipo="ACS", fecha_ant=case["fecha_inicio"],
                                fecha_act="2026-08-29", val_ant=200, val_act=8)])
             group.commit()
-    report["interfaz"], report["grupo"] = _test_meter_dialog(
+        # Aviso antiguo sin sufijo ni texto de lectura. El vínculo conserva las fechas reales.
+        ui.execute("""INSERT INTO counter_reset_targets(id_issue,initial_reading_id,final_reading_id)
+                      SELECT i.id_issue,a.id_lectura,b.id_lectura FROM review_issues i
+                      JOIN lecturas_vecino a ON a.id_propietario=? AND a.tipo='ACS' AND a.fecha_lectura=?
+                      JOIN lecturas_vecino b ON b.id_propietario=a.id_propietario AND b.tipo=a.tipo
+                          AND b.fecha_lectura='2026-08-29'
+                      WHERE i.id_document=? AND i.code='COUNTER_RESET' AND i.status='open'""",
+                   (one, case["fecha_inicio"], document))
+        ui.execute("""UPDATE review_issues SET field_name='reading.1 11.ACS',detected_value=NULL
+                      WHERE id_document=? AND code='COUNTER_RESET'""", (document,))
+        ui.commit()
+    report["interfaz"], report["grupo"], report["previas"] = _test_meter_dialog(
         root / "interfaz.db", case_id, one, "2026-08-29", grouped_db)
     with closing(sqlite3.connect(grouped_db)) as check:
         check.row_factory = sqlite3.Row
