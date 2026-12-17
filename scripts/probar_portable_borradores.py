@@ -111,7 +111,8 @@ def check_water(exe):
         run.check_returncode()
         report = json.loads((root / "control.json").read_text(encoding="utf-8"))
         print("BLOQUEOS FACTURAS", report["invoice_checks"], flush=True)
-        assert len(report["invoice_checks"]) == 3
+        assert len(report["invoice_checks"]) == 5
+        assert all(t in report["invoice_checks"][0] for t in ("ANT-23", "consumo", "término variable"))
         meters = report["meters"]
         print("INTERVALOS", meters["intervalos"], flush=True)
         assert meters["intervalos"] == [

@@ -244,7 +244,8 @@ def _required_parameter_keys(profile: ExcelProfile) -> set[str]:
 
 def supply_review(connection, community_id, period_id, modules=("GAS", "AGUA", "ELECTRICIDAD")):
     """Misma comprobación en el histórico y en el libro de reparto."""
-    errors = []
+    errors = [item.message for item in case_coherence.supply_findings(connection, community_id, period_id)
+              if not item.accepted]
     units = set()
     for row in connection.execute(
         """SELECT tipo_suministro, num_factura, id_factura, consumo_total, unidad_consumo,

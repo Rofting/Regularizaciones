@@ -333,6 +333,7 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
         kind, identifier = key.split(':')[:2]
         basis = (by_id[identifier],) if kind == 'historical_invoice' and identifier in by_id else ()
         add(key, message, basis=basis)
+    findings.extend(supply_findings(con, case['id_comunidad'], case['id_periodo']))
     notes.extend(historical_notes)
     return CoherenceReport(signature, tuple(findings), tuple(notes))
 
@@ -341,33 +342,120 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
 _GAP_DAYS = 45
 
 
+def _coverage(rows, first, last):
+    groups = {}
+    for row in rows:
+        supply = row['tipo_suministro']
+        if supply not in ('GAS', 'ELECTRICIDAD', 'AGUA'):
+            continue
+        point = normalise_cups(row['cups_o_referencia'])
+        groups.setdefault(supply, {}).setdefault(point, []).append(row)
+    for supply, points in groups.items():
+        for point, invoices in points.items():
+            intervals = []
+            for row in invoices:
+                try:
+                    start, end = (date.fromisoformat(str(row[k])) for k in ('fecha_inicio', 'fecha_fin'))
+                except ValueError:
+                    continue
+                if start <= end and start <= last and end >= first:
+                    intervals.append((start, end))
+            if not intervals and len(points) == 1:
+                continue
+            covered_until = first
+            gaps = []
+            for start, end in [*sorted(intervals), (last + timedelta(days=1), last)]:
+                if (start - covered_until).days > _GAP_DAYS:
+                    gaps.append(f'del {covered_until:%d/%m/%Y} al {start - timedelta(days=1):%d/%m/%Y}')
+                covered_until = max(covered_until, end + timedelta(days=1))
+            if gaps:
+                label = f' · CUPS {point or "sin identificar"}' if len(points) > 1 else ''
+                yield supply, point, invoices, len(points) > 1, (
+                    f'No hay facturas de {supply}{label} ' + ' ni '.join(gaps) + '.')
+
+
+def supply_findings(con, community, period):
+    """Decisiones comunes a los dos Excel. Nunca rellenar ceros ni sumar CUPS distintos."""
+    info = con.execute("SELECT nombre,fecha_inicio,fecha_fin FROM periodos WHERE id_comunidad=? AND id_periodo=?",
+                       (community, period)).fetchone()
+    if not info:
+        return []
+    rows = con.execute("SELECT * FROM facturas WHERE id_comunidad=? AND id_periodo=? ORDER BY id_factura",
+                       (community, period)).fetchall()
+    scope = dict(id_comunidad=community, id_periodo=period)
+    history = _read(con, scope, 'supply_reviews', [])
+    approved = {r['fingerprint'] for r in history if r.get('reason')}
+    result = []
+
+    def add(key, message, basis):
+        key = f'supply:{period}:{key}'
+        message = f'{info[0]} · {message}'
+        fingerprint = _fingerprint(key, message, basis)
+        result.append(Finding(key, message, True, fingerprint in approved, fingerprint))
+
+    for row in rows:
+        kind = row['tipo_suministro']
+        if kind not in ('GAS', 'ELECTRICIDAD', 'AGUA'):
+            continue
+        ident = row['id_factura']
+        fields = []
+        if row['consumo_total'] == 0:
+            fields.append('consumo')
+        if row['importe_total'] and 0 in (row['termino_fijo'], row['termino_variable']):
+            components = dict(con.execute("SELECT component_key,amount FROM invoice_components WHERE id_factura=?",
+                                          (ident,)))
+            for key, name, label in (('fixed', 'termino_fijo', 'término fijo'),
+                                     ('variable', 'termino_variable', 'término variable')):
+                if row[name] == 0 and (components.get(key) != 0 or
+                        (row['termino_fijo'] or 0) + (row['termino_variable'] or 0) != row['importe_total']):
+                    fields.append(label)
+        if not fields:
+            continue
+        # Un desglose conjunto confirmado conserva la decisión manual en el documento.
+        if fields == ['consumo'] and con.execute("""
+            SELECT 1 FROM archivos_procesados a JOIN extraction_candidates e
+              ON a.nombre_archivo='source_document:' || e.id_document ||
+                 CASE WHEN e.field_name='consumo_kwh_gas' THEN ':GAS' ELSE '' END
+            WHERE a.id_factura=? AND e.validation_status='validated' AND e.source LIKE 'manual%'
+              AND e.field_name IN ('consumo_total',?,?) AND trim(e.value) IN ('0','0.0','0,0','0.00','0,00')
+            """, (ident, 'consumo_' + normalise_unit(row['unidad_consumo']),
+                  'consumo_kwh_' + kind.lower())).fetchone():
+            continue
+        add(f'zero:{ident}', f"{kind} {row['num_factura'] or 'sin número'} · ID {ident} · "
+            f"{row['proveedor'] or ''} · {row['fecha_factura'] or 'sin fecha'} · "
+            f"Cero sin confirmar en {', '.join(fields)}. Comprueba el original antes de justificarlo.", [row])
+    if info[1] and info[2]:
+        first, last = date.fromisoformat(info[1]), date.fromisoformat(info[2])
+        for kind, point, basis, multiple, message in _coverage(rows, first, last):
+            if multiple:
+                add(f'gap:{kind}:{point}', message, basis)
+    return result
+
+
+def accept_supply(con, community, item, reason, actor='usuario_local'):
+    if not reason.strip() or not actor.strip():
+        raise ValueError('Indica el motivo y quién confirma la revisión.')
+    period = int(item.key.split(':')[1])
+    scope = dict(id_comunidad=community, id_periodo=period)
+    from database_backup import backup_connection
+    backup_connection(con, reason='before_coherence_review')
+    with con:
+        con.execute('BEGIN IMMEDIATE')
+        if item not in supply_findings(con, community, period) or item.accepted:
+            raise ValueError('Los datos cambiaron. Actualiza la revisión.')
+        history = _read(con, scope, 'supply_reviews', [])
+        history.append(dict(key=item.key, fingerprint=item.fingerprint, reason=reason.strip(),
+                            actor=actor.strip(), reviewed_at=datetime.now(UTC).isoformat()))
+        _write(con, scope, 'supply_reviews', history)
+
+
 def plausibility_warnings(con, case_id) -> tuple[str, ...]:
     """Señales de que faltan datos. No bloquean: se confirman antes de las cartas."""
     case = _case(con, case_id)
     first, last = (date.fromisoformat(str(case[key])) for key in ('fecha_inicio', 'fecha_fin'))
-    warnings = []
-    for supply in ('GAS', 'ELECTRICIDAD', 'AGUA'):
-        intervals = []
-        for row in con.execute(
-            '''SELECT fecha_inicio,fecha_fin FROM facturas
-               WHERE id_comunidad=? AND id_periodo=? AND upper(tipo_suministro)=?''',
-            (case['id_comunidad'], case['id_periodo'], supply),
-        ):
-            try:
-                intervals.append((date.fromisoformat(str(row[0])), date.fromisoformat(str(row[1]))))
-            except ValueError:
-                continue
-        if not intervals:
-            continue
-        covered_until = first
-        gaps = []
-        for start, end in [*sorted(intervals), (last + timedelta(days=1), last + timedelta(days=1))]:
-            if (min(start, last + timedelta(days=1)) - covered_until).days > _GAP_DAYS:
-                gap_end = min(start - timedelta(days=1), last)
-                gaps.append(f'del {covered_until:%d/%m/%Y} al {gap_end:%d/%m/%Y}')
-            covered_until = max(covered_until, end + timedelta(days=1))
-        if gaps:
-            warnings.append(f'No hay facturas de {supply} ' + ' ni '.join(gaps) + '.')
+    rows = con.execute("SELECT * FROM facturas WHERE id_comunidad=? AND id_periodo=?",
+                       (case['id_comunidad'], case['id_periodo'])).fetchall()
+    warnings = [message for _, _, _, multiple, message in _coverage(rows, first, last) if not multiple]
     billed, actual = con.execute(
         'SELECT SUM(billed_cents),SUM(actual_cents) FROM owner_concept_results WHERE id_periodo=?',
         (case['id_periodo'],),
@@ -409,6 +497,8 @@ def accept_finding(con, case_id, profile, key, reason, actor='usuario_local', *,
     if finding is None or not finding.can_accept:
         raise ValueError('Este aviso debe corregirse o ya no corresponde a los datos actuales')
     case = _case(con, case_id)
+    if key.startswith('supply:'):
+        return accept_supply(con, case['id_comunidad'], finding, reason, actor)
     history = _read(con, case, f'coherence_reviews:{case_id}', [])
     history.append(dict(key=key, signature=report.signature, finding_signature=finding.fingerprint,
                         reason=reason, actor=actor,

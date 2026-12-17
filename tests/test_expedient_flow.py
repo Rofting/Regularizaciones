@@ -568,6 +568,18 @@ class ExpedientFlowTest(unittest.TestCase):
             "SELECT cups_o_referencia,consumo_total,unidad_consumo,proveedor FROM facturas"
         ).fetchone()
         self.assertEqual("ES0217900000000001AB", invoice["cups_o_referencia"])
+        volume = self.connection.execute("SELECT amount,unit FROM invoice_components WHERE component_key='consumo_m3'").fetchone()
+        self.assertEqual((110, "m3"), tuple(volume))
+        from contextlib import closing
+        from unittest.mock import patch
+        import excel_generator
+        from openpyxl import load_workbook
+        self.connection.commit()
+        with patch.object(excel_generator, 'BASE_DIR', self.root):
+            result = excel_generator.regenerar_historico_revisado(self.database_path, self.community_id, self.root)
+        self.assertTrue(result['ok'], result['errores'])
+        with closing(load_workbook(result['archivo'])) as book:
+            self.assertEqual((110, 1234), (book['GAS']['H12'].value, book['GAS']['I12'].value))
         self.assertEqual((1234.0, "kWh"), (invoice["consumo_total"], invoice["unidad_consumo"]))
         self.assertTrue(invoice["proveedor"])
 

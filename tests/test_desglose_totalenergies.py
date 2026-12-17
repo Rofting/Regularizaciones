@@ -84,6 +84,16 @@ class TotalEnergiesTest(unittest.TestCase):
             self.assertNotIn('consumo_m3_gas', data)
             self.assertEqual('159', data['consumo_kwh_gas'])
 
+    def test_equivalencia_con_millares_y_decimal(self):
+        for space in (' ', '\u00a0', '\u202f'):
+            gas = GAS.replace('159 kWh 0,143', f'12{space}345 kWh 0,143').replace(
+                '15 m³ = 159,00 kWh', f'1{space}234,50 m³ = 12{space}345,00 kWh')
+            data = _mixed_energy_analysis(None, '\n'.join((COVER, ELEC, DETAIL, gas))).candidates
+            self.assertEqual('12345', data.get('consumo_kwh_gas'))
+            self.assertEqual('1234.5', data.get('consumo_m3_gas'))
+            wrong = gas.replace('345,00 kWh', '346,00 kWh')
+            self.assertNotIn('consumo_m3_gas', _mixed_energy_analysis(None, COVER+'\n'+wrong).candidates)
+
     def test_importes_propuestos_solo_si_cuadran_los_impuestos(self):
         data = _mixed_energy_analysis(None, COVER + '\n' + DETAIL).candidates
         self.assertEqual('99.80', data.get('importe_electricidad'))

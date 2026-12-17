@@ -1226,6 +1226,9 @@ def _apply_confirmed_invoice(
         if field in values:
             invoice[field] = _confirmed_number(values, field)
 
+    volume = (_confirmed_number(values, "consumo_m3")
+              if invoice["tipo_suministro"] == "GAS" and str(invoice.get("unidad_consumo")).lower() == "kwh"
+              else None)
     invoice_id = already_applied["id_factura"] if already_applied is not None else None
     existing = None
     if invoice_id is None and invoice.get("num_factura") and invoice.get("proveedor") and not invoice.get("cups_o_referencia"):
@@ -1237,6 +1240,16 @@ def _apply_confirmed_invoice(
             (case.community_id, invoice["num_factura"], invoice["proveedor"], invoice["tipo_suministro"]),
         ).fetchone()
     if invoice_id is not None:
+        if volume is None:
+            old = connection.execute("""SELECT f.consumo_total FROM facturas f JOIN invoice_components c
+                ON c.id_factura=f.id_factura WHERE f.id_factura=? AND c.component_key='consumo_m3'""",
+                (invoice_id,)).fetchone()
+            if old and (invoice["tipo_suministro"] != "GAS" or old[0] != invoice.get("consumo_total")
+                        or str(invoice.get("unidad_consumo")).lower() != "kwh"):
+                document_review.create_review_issue(
+                    connection, case.id_case, document.id_document, code="INVOICE_CONFLICT",
+                    field_name="consumo_m3", message="El consumo ha cambiado. Confirma los m³ de gas asociados.")
+                return None
         _update_confirmed_invoice(connection, invoice_id, invoice)
     elif existing is None:
         invoice_id = gestor_bd.insertar_factura(
@@ -1275,6 +1288,15 @@ def _apply_confirmed_invoice(
                 detected_value=str(new) if new is not None else None,
             )
             return None
+        prior_volume = connection.execute(
+            "SELECT amount FROM invoice_components WHERE id_factura=? AND component_key='consumo_m3'",
+            (existing["id_factura"],)).fetchone()
+        if volume is not None and prior_volume and prior_volume[0] != volume:
+            document_review.create_review_issue(
+                connection, case.id_case, document.id_document, code="INVOICE_CONFLICT",
+                field_name="consumo_m3", detected_value=str(volume),
+                message=f"Volumen de gas guardado {prior_volume[0]} m³, nuevo {volume} m³. Revisa las versiones.")
+            return None
         if existing["id_periodo"] is None:
             _update_confirmed_invoice(connection, existing["id_factura"], invoice)
         invoice_id = existing["id_factura"]
@@ -1295,6 +1317,10 @@ def _apply_confirmed_invoice(
                    amount=excluded.amount,unit=excluded.unit""",
             (invoice_id, component_key, amount),
         )
+    if volume is not None:
+        connection.execute("""INSERT INTO invoice_components(id_factura,component_key,amount,unit)
+            VALUES (?,'consumo_m3',?,'m3') ON CONFLICT(id_factura,component_key)
+            DO UPDATE SET amount=excluded.amount,unit=excluded.unit""", (invoice_id, volume))
     return invoice_id
 
 

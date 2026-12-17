@@ -107,6 +107,17 @@ class CaseCoherenceTest(unittest.TestCase):
         self.connection.execute("UPDATE facturas SET proveedor='Calderas SL' WHERE num_factura='M-1'")
         self.assertTrue(any(f.key.startswith('overlap:') for f in self.report().pending))
 
+    def test_complete_second_cups_cannot_cover_first(self):
+        self.duplicate(cups='OTRO')
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2025-09-01',fecha_fin='2026-08-31' WHERE num_factura='G-2'")
+        self.connection.commit()
+        gaps = [item for item in self.report().pending if ':gap:' in item.key]
+        self.assertEqual(1, len(gaps))
+        self.assertIn('CUPS SINTETICO', gaps[0].message)
+        self.assertIn('01/10/2025', gaps[0].message)
+        self.connection.execute("UPDATE facturas SET fecha_fin='2026-08-31' WHERE num_factura='G-1'")
+        self.assertFalse(any(':gap:' in item.key for item in self.report().pending))
+
     def test_missing_months_and_implausible_balance_are_warned(self):
         self.connection.execute("UPDATE facturas SET id_periodo=NULL WHERE tipo_suministro='GAS'")
         self.connection.execute(

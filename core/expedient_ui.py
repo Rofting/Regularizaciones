@@ -3953,7 +3953,7 @@ def open_service_fees_dialog(
     refresh()
 
 
-def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None):
+def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None, past=()):
     """Filtra los avisos y abre su detalle por clave, conservando los motivos escritos."""
     from collections import Counter
     from textwrap import fill
@@ -3961,7 +3961,9 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
     case_excel = "Excel del expediente"
     historical_excel = "Excel histórico"
     message_counts = Counter(item.message for item in report.findings)
-    accepted = {item.key for item in report.findings if item.accepted}
+    accepted = {item.key for item in (*report.findings, *past) if item.accepted}
+    past_keys = {item.key for item in past}
+    both = "Excel del expediente y el Excel histórico"
     cards = {}
     expanded = None
     summary = ctk.CTkLabel(parent, text="", anchor="w")
@@ -3973,9 +3975,14 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
         for key, (card, target) in cards.items():
             justified = key in accepted
             if not justified:
-                pending[target] += 1
+                if target == both:
+                    pending[case_excel] += 1
+                    pending[historical_excel] += 1
+                else:
+                    pending[target] += 1
             visible = (choice == "Todos" or (justified and choice == "Justificados")
-                       or (not justified and choice in ("Pendientes", target)))
+                       or (not justified and (choice in ("Pendientes", target) or
+                           (target == both and choice in (case_excel, historical_excel)))))
             if visible:
                 card.grid()
             else:
@@ -4004,7 +4011,9 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
     def add_card(item, index, invoice=None):
         card = ctk.CTkFrame(listing, fg_color="transparent")
         card.grid(row=index, column=0, sticky="ew", pady=2)
-        target = historical_excel if invoice is not None else case_excel
+        target = historical_excel if invoice is not None or item.key in past_keys else case_excel
+        if target == case_excel and item.key.startswith('supply:'):
+            target = both
         cards[item.key] = (card, target)
         detail = ctk.CTkFrame(card, fg_color=C["panel"])
 
@@ -4060,7 +4069,7 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
                   f"{row['fecha_factura'] or 'sin fecha'} · ID {row['id_factura']}")
         add_card(case_coherence.Finding(f"historical_provider:{row['id_factura']}", titulo, False),
                  len(cards), row)
-    for item in report.findings:
+    for item in (*report.findings, *past):
         add_card(item, len(cards))
     filter_cards(selector.get())
 
@@ -4146,6 +4155,10 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
                 owners = con.execute("SELECT id_propietario,codigo_vivienda,coeficiente FROM propietarios WHERE id_comunidad=? AND activo=1 AND tipo_unidad='vivienda' ORDER BY codigo_vivienda", (community_id,)).fetchall()
             else:
                 report = case_coherence.CoherenceReport('', (), ())
+            active = {item.key for item in report.findings}
+            past = {item.key: item for period, in con.execute(
+                "SELECT id_periodo FROM periodos WHERE id_comunidad=? ORDER BY fecha_inicio DESC", (community_id,))
+                for item in case_coherence.supply_findings(con, community_id, period) if item.key not in active}
         def label(text):
             ctk.CTkLabel(content, text=text, wraplength=740, justify='left',
                         text_color=C['texto'], font=UIM.fuente(12)).pack(anchor='w', padx=12, pady=6)
@@ -4157,8 +4170,13 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
         def accept(key, reason):
             try:
                 with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
-                    case_coherence.accept_finding(con, case_id, profile, key, reason,
-                                                  expected_signature=report.signature)
+                    if app.id_comunidad != community_id:
+                        raise ValueError('Vuelve a abrir la comunidad que quieres revisar.')
+                    if key in past:
+                        case_coherence.accept_supply(con, community_id, past[key], reason)
+                    else:
+                        case_coherence.accept_finding(con, case_id, profile, key, reason,
+                                                      expected_signature=report.signature)
             except (ValueError, RuntimeError) as error:
                 messagebox.showwarning('Coherencia', str(error), parent=dialog)
                 return False
@@ -4170,7 +4188,7 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
             open_mixed_energy_dialog(app, issue, reopen_coherence=True)
 
         _coherence_findings(content, report, accept, historical=historical, correct=generate,
-                            mixed=mixed, split=split)
+                            mixed=mixed, split=split, past=tuple(past.values()))
         if profile is None:
             return
         if report.notes:

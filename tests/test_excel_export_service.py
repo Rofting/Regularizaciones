@@ -694,6 +694,11 @@ class ExcelExportServiceTest(unittest.TestCase):
             return supply_review(self.connection, self.community_id, self.period_id)
 
         self.connection.execute("UPDATE facturas SET consumo_total=0,termino_variable=0,termino_fijo=importe_total")
+        import case_coherence
+        self.connection.commit()
+        self.assertEqual(3, len(findings()))
+        for item in case_coherence.supply_findings(self.connection, self.community_id, self.period_id):
+            case_coherence.accept_supply(self.connection, self.community_id, item, "Cero comprobado en el original")
         self.assertEqual([], findings())
         self.connection.execute("UPDATE facturas SET consumo_total=NULL WHERE tipo_suministro='GAS'")
         self.connection.execute("UPDATE facturas SET termino_fijo=NULL WHERE tipo_suministro='AGUA'")

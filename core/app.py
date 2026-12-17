@@ -2819,8 +2819,47 @@ if __name__ == "__main__":
                 case_id = int(sys.argv[2])
                 args = dict(id_case=case_id, project_root=root)
                 from excel_export_service import ExportBlockedError
-                invoice_checks = []
+                import case_coherence
+                import excel_writer
+                from openpyxl import Workbook
+                archive_db = root / "historico-prueba.db"
+                with closing(sqlite3.connect(archive_db)) as archive:
+                    con.backup(archive)
+                    archive.row_factory = sqlite3.Row
+                    community = archive.execute("SELECT id_comunidad FROM regularization_cases WHERE id_case=?",
+                                                (case_id,)).fetchone()[0]
+                    period = archive.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+                        VALUES (?,'2023','2023-01-01','2023-12-31')""", (community,)).lastrowid
+                    archive.execute("""INSERT INTO facturas(id_comunidad,id_periodo,num_factura,tipo_suministro,
+                        proveedor,fecha_factura,fecha_inicio,fecha_fin,unidad_consumo,termino_fijo,importe_total)
+                        VALUES (?,?,'ANT-23','GAS','Prueba','2023-02-01','2023-01-01','2023-01-31','kWh',100,121)""",
+                        (community, period))
+                    archive.commit()
+                    target = root / "anterior.xlsx"
+                    Workbook().save(target)
+                    before = target.read_bytes()
+                    check = excel_writer.actualizar_excel_maestro(str(target), str(archive_db), community, period)
+                    legacy = case_coherence.supply_findings(archive, community, period)
+                    if (check["ok"] or len(legacy) != 1 or legacy[0].accepted or target.read_bytes() != before
+                            or legacy[0].message not in check["errores"]):
+                        raise RuntimeError(str(check))
+                    case_coherence.accept_supply(archive, community, legacy[0], "Original verificado en el ensayo")
+                    if not case_coherence.supply_findings(archive, community, period)[0].accepted:
+                        raise RuntimeError("No se guardó la justificación")
+                    saved = tuple(archive.execute("""SELECT consumo_total,termino_fijo,termino_variable,importe_total
+                        FROM facturas WHERE id_periodo=?""", (period,)).fetchone())
+                    if saved != (0, 100, 0, 121):
+                        raise RuntimeError(str(saved))
+                    archive.execute("UPDATE facturas SET importe_total=122 WHERE id_periodo=?", (period,))
+                    if case_coherence.supply_findings(archive, community, period)[0].accepted:
+                        raise RuntimeError("La decisión anterior no debe servir para otro importe")
+                invoice_checks = [legacy[0].message]
                 for expected, statement in (
+                    ("CUPS SINTETICO", """INSERT INTO facturas
+                         (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,
+                          fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
+                         SELECT id_comunidad,id_periodo,'GAS','G-3','OTRO','2025-09-01','2026-08-31',159,'kWh',2,8,10
+                         FROM facturas WHERE tipo_suministro='GAS' LIMIT 1"""),
                     ("mezcla m³ y kWh", """INSERT INTO facturas
                          (id_comunidad,id_periodo,tipo_suministro,num_factura,consumo_total,unidad_consumo,
                           termino_fijo,termino_variable,importe_total)
