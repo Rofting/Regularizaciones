@@ -304,6 +304,18 @@ def check_electricity_scans(process, root, database):
             if rows != [(expected, "kWh")]:
                 raise AssertionError((number, rows, con.execute(
                     "SELECT code,message FROM review_issues WHERE status='open'").fetchall()))
+    import case_coherence
+    with closing(gestor_bd.conectar(str(database))) as con:
+        community, period = con.execute("""
+            SELECT c.id_comunidad, p.id_periodo FROM comunidades c
+            JOIN periodos p USING(id_comunidad)
+            WHERE c.codigo='QA01' AND p.fecha_inicio='2026-01-01'
+        """).fetchone()
+        gap, = case_coherence.supply_findings(con, community, period)
+        print("HUECO DE CONTROL", gap.message, flush=True)
+        assert ':gap:ELECTRICIDAD:' in gap.key and not gap.accepted
+        assert '29/03/2026 al 31/12/2026' in gap.message
+        case_coherence.accept_supply(con, community, gap, "Fin del suministro de prueba el 28/03/2026")
     check_historical_workbook(process, root, positive=True)
     with closing(load_workbook(gui.OUT / "historico-con-control.xlsx", data_only=True)) as wb:
         sheet = wb["ELECTRICIDAD"]
