@@ -4157,7 +4157,7 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
                 report = case_coherence.CoherenceReport('', (), ())
             active = {item.key for item in report.findings}
             past = {item.key: item for period, in con.execute(
-                "SELECT id_periodo FROM periodos WHERE id_comunidad=? ORDER BY fecha_inicio DESC", (community_id,))
+                "SELECT id_periodo FROM periodos WHERE id_comunidad=? ORDER BY fecha_inicio DESC", (community_id,)).fetchall()
                 for item in case_coherence.supply_findings(con, community_id, period) if item.key not in active}
         def label(text):
             ctk.CTkLabel(content, text=text, wraplength=740, justify='left',

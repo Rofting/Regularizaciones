@@ -240,6 +240,17 @@ class LibreOfficeJourneyTest(unittest.TestCase):
             community = gestor_bd.obtener_o_crear_comunidad(con, '901', 'Sólo histórico')
             period, first = self._old_supplier_invoice(con, community, provider='ENDESA')
             _, second = self._old_supplier_invoice(con, community, number='F-2', period=period, provider='ENDESA')
+            import case_coherence
+            blocked = historical.regenerar_historico_revisado(self.database, community, self.root)
+            self.assertFalse(blocked['ok'])
+            self.assertIn('CUPS ANTIGUO-F-2', str(blocked['errores']))
+            def review_gaps(expected):
+                gaps = [item for item in case_coherence.supply_findings(con, community, period) if not item.accepted]
+                self.assertEqual(expected, len(gaps))
+                for gap in gaps:
+                    self.assertIn(':gap:', gap.key)
+                    case_coherence.accept_supply(con, community, gap, 'Suministro temporal documentado')
+            review_gaps(2)
             master = Path(historical.regenerar_historico_revisado(self.database, community, self.root)['archivo'])
             self.assertEqual(self.root / 'Excels_Maestros' / 'Comunidad_901.xlsx', master)
             before = master.read_bytes()
@@ -252,6 +263,7 @@ class LibreOfficeJourneyTest(unittest.TestCase):
             self.assertEqual(before, master.read_bytes())
             self.assertEqual([second], [r['id_factura'] for r in historical.proveedores_historicos_pendientes(con, community)])
             historical.corregir_proveedor_historico(con, community, period, second, 'ENDESA')
+            review_gaps(1)  # Solo cambió el proveedor de la primera factura.
             result = historical.regenerar_historico_revisado(self.database, community, self.root)
             self.assertTrue(result['ok'], result)
             self.assertEqual(str(master), result['archivo'])

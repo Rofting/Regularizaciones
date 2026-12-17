@@ -538,7 +538,20 @@ class SourceActionsTest(unittest.TestCase):
             for widget in self.dialog.descendants():
                 if 'Motivo de la diferencia' in widget.options.get('placeholder_text', ''):
                     widget.options['value'] = 'Rectificación de la primera factura'
-            self.click('Aceptar con motivo')
+            def accept_button(card):
+                return next(w for w in card.master.descendants() if w.options.get('text') == 'Aceptar con motivo')
+            accept_button(row).options['command']()
+            pending = case_coherence.evaluate(self.connection, self.case.id_case, profile).pending
+            self.assertEqual(2, len(pending))
+            self.assertTrue(all(':zero:' in item.key for item in pending))
+            zero_cards = [w for w in self.dialog.descendants() if 'command' in w.options
+                          and 'Cero sin confirmar' in w.options.get('text', '')]
+            self.assertEqual(2, len(zero_cards))
+            for card in zero_cards:
+                card.options['command']()
+                reason = next(w for w in card.master.descendants() if 'Motivo de la diferencia' in w.options.get('placeholder_text', ''))
+                reason.options['value'] = 'Ceros verificados en la factura de prueba'
+                accept_button(card).options['command']()
         report = case_coherence.evaluate(self.connection, self.case.id_case, profile)
         self.assertEqual((), report.pending)
         self.assertEqual('4', case_coherence.load_settings(self.connection, self.case.id_case)['historical_change_factor'])
