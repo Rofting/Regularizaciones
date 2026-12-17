@@ -580,6 +580,21 @@ class ExpedientFlowTest(unittest.TestCase):
         self.assertTrue(result['ok'], result['errores'])
         with closing(load_workbook(result['archivo'])) as book:
             self.assertEqual((110, 1234), (book['GAS']['H12'].value, book['GAS']['I12'].value))
+        # Simula el formato anterior, con candidatos validados pero sin componente de volumen.
+        self.connection.execute("DELETE FROM invoice_components WHERE component_key='consumo_m3'")
+        self.connection.commit()
+        with patch.object(excel_generator, 'BASE_DIR', self.root):
+            recovered = excel_generator.regenerar_historico_revisado(self.database_path, self.community_id, self.root)
+        self.assertTrue(recovered['ok'], recovered['errores'])
+        with closing(load_workbook(recovered['archivo'])) as book:
+            self.assertEqual((110, 1234), (book['GAS']['H12'].value, book['GAS']['I12'].value))
+        from excel_writer import _documented_gas_volume
+        stored = dict(self.connection.execute("SELECT * FROM facturas").fetchone())
+        self.assertIsNone(_documented_gas_volume(self.connection, dict(stored, consumo_total=999)))
+        self.assertIsNone(_documented_gas_volume(self.connection, dict(stored, fecha_inicio='2026-01-02')))
+        self.connection.execute("UPDATE extraction_candidates SET validation_status='rejected' WHERE field_name='consumo_m3'")
+        self.assertIsNone(_documented_gas_volume(self.connection, stored))
+        self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM invoice_components WHERE component_key='consumo_m3'").fetchone()[0])
         self.assertEqual((1234.0, "kWh"), (invoice["consumo_total"], invoice["unidad_consumo"]))
         self.assertTrue(invoice["proveedor"])
 

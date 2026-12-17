@@ -2855,6 +2855,17 @@ if __name__ == "__main__":
                         raise RuntimeError("La decisión anterior no debe servir para otro importe")
                 invoice_checks = [legacy[0].message]
                 for expected, statement in (
+                    ("sin facturas en todo el ejercicio", """INSERT INTO facturas
+                         (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,proveedor,
+                          fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
+                         SELECT id_comunidad,id_periodo,'GAS','ANT-24','ES0217900000000001AB','Prueba Gas',
+                             fecha_inicio,fecha_fin,1200,'kWh',10,90,100 FROM periodos WHERE nombre='QA anterior'"""),
+                    ("del 01/10/2025 al 31/10/2025", """INSERT INTO facturas
+                         (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,
+                          fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
+                         SELECT id_comunidad,id_periodo,'GAS','G-11',cups_o_referencia,
+                             '2025-11-01','2025-11-30',125,'kWh',10,90,100
+                         FROM facturas WHERE tipo_suministro='GAS' LIMIT 1"""),
                     ("CUPS SINTETICO", """INSERT INTO facturas
                          (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,
                           fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
@@ -2871,6 +2882,9 @@ if __name__ == "__main__":
                     with closing(sqlite3.connect(":memory:")) as bad:
                         con.backup(bad)
                         bad.row_factory = sqlite3.Row
+                        if expected == "sin facturas en todo el ejercicio":
+                            bad.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+                                VALUES (?,'QA anterior','2024-09-01','2025-08-31')""", (community,))
                         bad.execute(statement)
                         bad.commit()
                         try:

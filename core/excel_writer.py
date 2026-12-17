@@ -1177,6 +1177,64 @@ def volcar_facturas_a_excel(
 # FUNCIÓN PRINCIPAL
 # ---------------------------------------------------------------------------
 
+def _documented_gas_volume(con, invoice):
+    """Recupera en lectura los m³ validados que el importador antiguo no guardó como componente."""
+    from decimal import Decimal, InvalidOperation
+    if str(invoice['unidad_consumo'] or '').strip().lower() != 'kwh':
+        return None
+    evidence = {}
+    for doc, marker, field, value, status in con.execute("""
+        SELECT d.id_document,a.nombre_archivo,e.field_name,e.value,e.validation_status
+        FROM archivos_procesados a JOIN source_documents d
+          ON a.nombre_archivo IN ('source_document:' || d.id_document, 'source_document:' || d.id_document || ':GAS')
+         AND a.hash_md5=d.sha256
+        JOIN regularization_cases r ON r.id_case=d.id_case
+        JOIN facturas f ON f.id_factura=a.id_factura AND f.id_comunidad=r.id_comunidad AND f.id_periodo=r.id_periodo
+        JOIN extraction_candidates e ON e.id_document=d.id_document
+        WHERE f.id_factura=? AND a.resultado='ok' AND d.status='validated' AND d.document_kind='invoice'
+          AND NOT EXISTS (SELECT 1 FROM review_issues i WHERE i.id_document=d.id_document AND i.status='open')
+          AND e.field_name IN ('consumo_m3','consumo_kwh','consumo_total','unidad_consumo','fecha_inicio',
+            'fecha_fin','consumo_m3_gas','consumo_kwh_gas','periodo_gas','num_factura','num_factura_gas')
+        """, (invoice['id_factura'],)):
+        evidence.setdefault((doc, marker.endswith(':GAS')), {})[field] = (value, status)
+
+    def number(value):
+        amount = Decimal(str(value).strip().replace(',', '.'))
+        if not amount.is_finite():
+            raise ValueError('Cantidad no finita')
+        return amount
+
+    volumes = set()
+    for (_, mixed), fields in evidence.items():
+        suffix = '_gas' if mixed else ''
+        if 'consumo_m3' + suffix not in fields:
+            continue
+        values = {k: v for k, (v, status) in fields.items() if status == 'validated'}
+        if 'consumo_m3' + suffix not in values:
+            return None
+        try:
+            if mixed:
+                dates = tuple(datetime.strptime(v, '%d/%m/%Y').date().isoformat()
+                              for v in values['periodo_gas'].split(' – '))
+            else:
+                dates = values['fecha_inicio'], values['fecha_fin']
+            if dates != (invoice['fecha_inicio'], invoice['fecha_fin']):
+                return None
+            if values.get('num_factura' + suffix) and values['num_factura' + suffix] != invoice['num_factura']:
+                return None
+            kwh = values.get('consumo_kwh' + suffix)
+            if not mixed and kwh is None and str(values.get('unidad_consumo')).lower() == 'kwh':
+                kwh = values.get('consumo_total')
+            if number(kwh) != number(invoice['consumo_total']):
+                return None
+            volumes.add(number(values['consumo_m3' + suffix]))
+        except (KeyError, ValueError, InvalidOperation, AttributeError):
+            return None
+    if len(volumes) > 1:
+        raise ValueError(f"Factura {invoice['num_factura']}: varios volúmenes de gas distintos. Revisa los m³.")
+    return float(volumes.pop()) if volumes else None
+
+
 def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
                               id_comunidad: int, id_periodo: int,
                               hacer_backup: bool = True, *, project_root=None) -> dict:
@@ -1250,6 +1308,15 @@ def actualizar_excel_maestro(ruta_excel: str, ruta_bd: str,
             JOIN invoice_components c ON c.id_factura=f.id_factura
             WHERE f.id_comunidad=? AND f.id_periodo=? AND f.tipo_suministro='GAS'
               AND c.component_key='consumo_m3' AND c.unit='m3'""", (id_comunidad, id_periodo)))
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE name='extraction_candidates'").fetchone():
+        for invoice in facturas:
+            if invoice['tipo_suministro'] == 'GAS' and invoice['id_factura'] not in volumes:
+                try:
+                    volumes[invoice['id_factura']] = _documented_gas_volume(con, invoice)
+                except ValueError as error:
+                    con.close()
+                    return {"ok": False, "requiere_revision": True, "errores": [str(error)],
+                            "archivo": None, "filas_escritas": 0, "pestañas_actualizadas": []}
     for f in facturas:
         t = f.get("tipo_suministro", "")
         unidad = (f.get("unidad_consumo") or "").upper()

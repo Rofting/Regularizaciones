@@ -338,8 +338,40 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
     return CoherenceReport(signature, tuple(findings), tuple(notes))
 
 
-# Un hueco menor puede ser el ritmo normal de facturación (bimestral).
-_GAP_DAYS = 45
+def _point(row):
+    from community_cups import normalize_cups
+    value = row['cups_o_referencia']
+    return normalize_cups(value) or normalise_cups(value)
+
+
+def _missing_points(con, community, period, first, last, rows):
+    """Solo CUPS documentados y con actividad en un ejercicio anterior comparable."""
+    from case_year_comparison import comparable_interval
+    from community_cups import normalize_cups
+    previous = con.execute("""SELECT id_periodo,nombre,fecha_inicio,fecha_fin FROM periodos
+        WHERE id_comunidad=? AND id_periodo<>? AND fecha_fin<=?
+        ORDER BY fecha_fin DESC,id_periodo DESC LIMIT 2""", (community, period, first.isoformat())).fetchall()
+    if not previous or (len(previous) == 2 and previous[0][3] == previous[1][3]):
+        return
+    old_id, name, begin, end = previous[0]
+    if not comparable_interval((first, last), (begin, end), Decimal(10)):
+        return
+    current = {(r['tipo_suministro'], _point(r)) for r in rows}
+    previous_points = {}
+    for row in con.execute("""SELECT * FROM facturas WHERE id_comunidad=? AND id_periodo=?
+            AND tipo_suministro IN ('GAS','ELECTRICIDAD','AGUA') ORDER BY id_factura""",
+            (community, old_id)):
+        point = normalize_cups(row['cups_o_referencia'])
+        key = row['tipo_suministro'], point
+        if point and key not in current:
+            previous_points.setdefault(key, []).append(row)
+    for (kind, point), basis in previous_points.items():
+        if sum(Decimal(str(r['importe_total'] or 0)) for r in basis) <= 0:
+            continue
+        suppliers = ', '.join(sorted({r['proveedor'] for r in basis if r['proveedor']}))
+        yield kind, point, basis, (f'{kind} · CUPS {point} sin facturas en todo el ejercicio. '
+                                   f'Figura en {name} ({suppliers or "proveedor sin identificar"}). '
+                                   'Revisa las facturas o justifica la baja.')
 
 
 def _coverage(rows, first, last):
@@ -348,7 +380,7 @@ def _coverage(rows, first, last):
         supply = row['tipo_suministro']
         if supply not in ('GAS', 'ELECTRICIDAD', 'AGUA'):
             continue
-        point = normalise_cups(row['cups_o_referencia'])
+        point = _point(row)
         groups.setdefault(supply, {}).setdefault(point, []).append(row)
     for supply, points in groups.items():
         for point, invoices in points.items():
@@ -362,15 +394,26 @@ def _coverage(rows, first, last):
                     intervals.append((start, end))
             if not intervals and len(points) == 1:
                 continue
+            lengths = [(end - start).days + 1 for start, end in set(intervals)]
+            monthly_count = sum(21 <= days <= 40 for days in lengths)
+            threshold = 21 if monthly_count > len(lengths) / 2 else 28
+            established = (monthly_count >= 2 and
+                           max(s for s, _ in intervals) > min(e for _, e in intervals))
             covered_until = first
             gaps = []
+            requires_review = len(points) > 1
             for start, end in [*sorted(intervals), (last + timedelta(days=1), last)]:
-                if (start - covered_until).days > _GAP_DAYS:
+                days = (start - covered_until).days
+                if days >= threshold:
+                    # Un único recibo en un alta parcial no demuestra por sí solo un año de actividad.
+                    internal = covered_until > first and start <= last
+                    if internal or days <= 45 or established:
+                        requires_review = True
                     gaps.append(f'del {covered_until:%d/%m/%Y} al {start - timedelta(days=1):%d/%m/%Y}')
                 covered_until = max(covered_until, end + timedelta(days=1))
             if gaps:
-                label = f' · CUPS {point or "sin identificar"}' if len(points) > 1 else ''
-                yield supply, point, invoices, len(points) > 1, (
+                label = f' · CUPS {point or "sin identificar"}' if len(points) > 1 or point else ''
+                yield supply, point, invoices, requires_review, (
                     f'No hay facturas de {supply}{label} ' + ' ni '.join(gaps) + '.')
 
 
@@ -426,8 +469,10 @@ def supply_findings(con, community, period):
             f"Cero sin confirmar en {', '.join(fields)}. Comprueba el original antes de justificarlo.", [row])
     if info[1] and info[2]:
         first, last = date.fromisoformat(info[1]), date.fromisoformat(info[2])
-        for kind, point, basis, multiple, message in _coverage(rows, first, last):
-            if multiple:
+        for kind, point, basis, message in _missing_points(con, community, period, first, last, rows):
+            add(f'missing:{kind}:{point}', message, basis)
+        for kind, point, basis, requires_review, message in _coverage(rows, first, last):
+            if requires_review:
                 add(f'gap:{kind}:{point}', message, basis)
     return result
 
@@ -455,7 +500,7 @@ def plausibility_warnings(con, case_id) -> tuple[str, ...]:
     first, last = (date.fromisoformat(str(case[key])) for key in ('fecha_inicio', 'fecha_fin'))
     rows = con.execute("SELECT * FROM facturas WHERE id_comunidad=? AND id_periodo=?",
                        (case['id_comunidad'], case['id_periodo'])).fetchall()
-    warnings = [message for _, _, _, multiple, message in _coverage(rows, first, last) if not multiple]
+    warnings = [message for _, _, _, blocking, message in _coverage(rows, first, last) if not blocking]
     billed, actual = con.execute(
         'SELECT SUM(billed_cents),SUM(actual_cents) FROM owner_concept_results WHERE id_periodo=?',
         (case['id_periodo'],),

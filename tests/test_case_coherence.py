@@ -107,6 +107,33 @@ class CaseCoherenceTest(unittest.TestCase):
         self.connection.execute("UPDATE facturas SET proveedor='Calderas SL' WHERE num_factura='M-1'")
         self.assertTrue(any(f.key.startswith('overlap:') for f in self.report().pending))
 
+    def test_previous_cups_missing_then_restored_by_new_supplier(self):
+        old = self.connection.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+            VALUES (?,'Anterior','2024-09-01','2025-08-31')""", (self.community_id,)).lastrowid
+        self.connection.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
+            cups_o_referencia,importe_total) VALUES (?,?,'GAS','Antes','ES 0217 9000 0000 0001 AB',100)""",
+            (self.community_id,old))
+        def alerts():
+            return [item for item in self.report().pending if ':missing:' in item.key]
+        self.assertEqual(1, len(alerts()))
+        self.assertIn('ES0217900000000001AB', alerts()[0].message)
+        self.connection.execute("""UPDATE facturas SET proveedor='Ahora',cups_o_referencia='ES0217900000000001AB'
+            WHERE id_periodo=? AND tipo_suministro='GAS'""", (self.period_id,))
+        self.assertEqual([], alerts())
+        self.connection.execute("UPDATE periodos SET fecha_inicio='2025-06-01' WHERE id_periodo=?", (old,))
+        self.connection.execute("UPDATE facturas SET cups_o_referencia='OTRO' WHERE id_periodo=?", (self.period_id,))
+        self.assertEqual([], alerts())
+
+    def test_monthly_gap_including_february_and_short_boundary(self):
+        self.duplicate()
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2025-09-01',fecha_fin='2026-01-31' WHERE num_factura='G-1'")
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2026-03-01',fecha_fin='2026-08-31' WHERE num_factura='G-2'")
+        gaps = [item for item in self.report().pending if ':gap:' in item.key]
+        self.assertEqual(1, len(gaps))
+        self.assertIn('01/02/2026 al 28/02/2026', gaps[0].message)
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2026-02-02' WHERE num_factura='G-2'")
+        self.assertFalse(any(':gap:' in item.key for item in self.report().pending))
+
     def test_complete_second_cups_cannot_cover_first(self):
         self.duplicate(cups='OTRO')
         self.connection.execute("UPDATE facturas SET fecha_inicio='2025-09-01',fecha_fin='2026-08-31' WHERE num_factura='G-2'")
