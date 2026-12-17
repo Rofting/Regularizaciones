@@ -45,7 +45,15 @@ class CaseCoherenceTest(unittest.TestCase):
             inv.save(db, cid, **item)
         db.execute("UPDATE facturas SET cups_o_referencia='A2' WHERE tipo_suministro='AGUA'")
         db.commit()
+        self.assertTrue(any('Otro proveedor' in f.message for f in self.report().findings))
+        db.execute("UPDATE facturas SET proveedor='PROVEEDOR' WHERE tipo_suministro='AGUA'")
+        db.commit()
         self.assertFalse(any(':inventory:' in f.key for f in self.report().findings))
+
+        db.execute("""UPDATE facturas SET fecha_inicio='2026-06-01',fecha_fin='2026-06-30'
+                      WHERE tipo_suministro='AGUA'""")
+        db.commit()
+        self.assertTrue(any('fuera de vigencia' in f.message for f in self.report().findings))
 
     def test_inventory_rejects_stale_edit_and_cross_community(self):
         import supply_inventory as inv

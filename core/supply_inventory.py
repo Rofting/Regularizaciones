@@ -59,8 +59,25 @@ def save(con, community, *, kind, point, provider, cadence, starts, ends="", ori
                 WHERE id_comunidad=? AND supply_id=?""", (*values, original["supply_id"]))
 
 
+def _provider(value):
+    import unicodedata
+    value = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    return "".join(c for c in value if c.isalnum())
+
+
 def checks(contracts, rows, first, last):
     from case_coherence import _point
+    for row in rows:
+        kind, point = row["tipo_suministro"], _point(row)
+        known = [c for c in contracts if (c["kind"], c["point"]) == (kind, point)
+                 and c["starts"] <= last.isoformat()]
+        if not known:
+            continue
+        a, b = str(row["fecha_inicio"]), str(row["fecha_fin"])
+        if not any(c["starts"] <= b and (not c["ends"] or c["ends"] >= a) for c in known):
+            yield (f"outside:{row['id_factura']}",
+                   f"{kind} · {point} · {row['num_factura']} · {a} a {b} fuera de vigencia. "
+                   "Revisa las altas y bajas del inventario.", [row])
     for contract in contracts:
         start = max(first, date.fromisoformat(contract["starts"]))
         end = min(last, date.fromisoformat(contract["ends"])) if contract["ends"] else last
@@ -69,6 +86,7 @@ def checks(contracts, rows, first, last):
         kind, point, cadence = (contract[k] for k in ("kind", "point", "cadence"))
         periods = []
         basis = []
+        others = set()
         for row in rows:
             if row["tipo_suministro"] != kind or _point(row) != point:
                 continue
@@ -77,8 +95,11 @@ def checks(contracts, rows, first, last):
             except ValueError:
                 continue
             if a <= b and b >= start and a <= end:
-                periods.append((max(start, a), min(end, b)))
                 basis.append(row)
+                if _provider(row["proveedor"]) != _provider(contract["provider"]):
+                    others.add(str(row["proveedor"] or "sin proveedor"))
+                    continue
+                periods.append((max(start, a), min(end, b)))
         threshold = CADENCES[cadence]
         gaps = []
         if not periods:
@@ -91,8 +112,11 @@ def checks(contracts, rows, first, last):
                 cursor = max(cursor, b + timedelta(days=1))
             if (end - cursor).days + 1 >= threshold:
                 gaps.append((cursor, end))
-        if gaps:
+        if gaps or others:
             dates = " ni ".join(f"del {a:%d/%m/%Y} al {b:%d/%m/%Y}" for a, b in gaps)
             label = f"{kind} · {point} · {contract['provider']} · {cadence}"
+            detail = f"Sin facturas del proveedor {dates}. " if gaps else ""
+            if others:
+                detail += "Otro proveedor en el mismo punto: " + ", ".join(sorted(others)) + ". "
             yield (f"inventory:{contract['supply_id']}:{contract['starts']}:{contract['ends']}",
-                   f"{label} · Sin facturas {dates}. Revisa la cobertura o justifica el motivo.", basis)
+                   f"{label} · {detail}Revisa la cobertura o justifica el motivo.", basis)

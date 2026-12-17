@@ -2934,6 +2934,16 @@ if __name__ == "__main__":
                     inventory.save(qa, community, original=inventory.entries(qa, community)[0], **contract)
                     if len(monthly) != 1 or any(":inventory:" in i.key for i in case_coherence.supply_findings(*scope)):
                         raise RuntimeError("Periodicidad incorrecta")
+                    qa.execute("SAVEPOINT contrastes")
+                    qa.execute("UPDATE facturas SET proveedor='Ajeno' WHERE id_factura=?", (row["id_factura"],))
+                    mismatch = any("Otro proveedor" in i.message for i in case_coherence.supply_findings(*scope))
+                    qa.execute("UPDATE supply_inventory SET ends='2025-09-10' WHERE point=?", (point,))
+                    qa.execute("UPDATE facturas SET fecha_inicio='2025-09-12' WHERE id_factura=?", (row["id_factura"],))
+                    outside = any("fuera de vigencia" in i.message for i in case_coherence.supply_findings(*scope))
+                    qa.execute("ROLLBACK TO contrastes")
+                    qa.execute("RELEASE contrastes")
+                    if not mismatch or not outside:
+                        raise RuntimeError("No se detectó la discrepancia con el inventario")
                     proposal = gas.propose(qa, row, path)
                     if row not in gas.pending(qa, community):
                         raise RuntimeError("La propuesta modificó la factura")
@@ -2949,7 +2959,8 @@ if __name__ == "__main__":
                         gas_values = [check_book["GAS"][k].value for k in ("H10", "I10")] + [recovered["importe_total"]]
                     if gas_values != [15, 159, 100]:
                         raise RuntimeError(str(gas_values))
-                    inventory_report = dict(missing=missing, monthly=monthly, irregular=0, gas=gas_values)
+                    inventory_report = dict(missing=missing, monthly=monthly, irregular=0, gas=gas_values,
+                                            proveedor_distinto=mismatch, fuera_de_vigencia=outside)
                 result = generate_official_excel(con, output_root=root, **args)
                 calculate_case_distribution(con, **args)
                 set_case_status(con, case_id, "calculated")
