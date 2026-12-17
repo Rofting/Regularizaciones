@@ -129,7 +129,7 @@ def _iso_date(value: str) -> str | None:
 
 def _decimal(value: str) -> Decimal | None:
     """Parse Spanish (1.234,56) and English (1,234.56) money, incl. ``12,00-``."""
-    cleaned = "".join(value.split()).replace("−", "-")
+    cleaned = value.strip().replace(" ", "")
     negative = cleaned.endswith("-") or cleaned.startswith("-")
     cleaned = cleaned.strip("-")
     if "," in cleaned and "." in cleaned:
@@ -254,7 +254,7 @@ def extract_totalenergies_split_amounts(text: str, combined: str) -> dict[str, s
 
 
 def _quantity(value: str) -> str | None:
-    cleaned = value.strip().replace(" ", "")
+    cleaned = "".join(value.split()).replace("−", "-")
     if "," in cleaned:
         if "." in cleaned:
             cleaned = cleaned.replace(".", "")
