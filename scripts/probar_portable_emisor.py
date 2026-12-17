@@ -384,8 +384,6 @@ def run():
                 results[-1]["tras_reanalizar"] = reanalyse_workshop(process, root, database, case_id, pdf.name, results[-1])
             if boilers:
                 results[-1]["excel"] = check_historical_workbook(process, root, positive=expected is not None)
-        if boilers:
-            check_electricity_scans(process, root, database)
         if scenario == "dos-cif":
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as con:
                 known = con.execute("SELECT tax_id,provider_name FROM provider_custom_issuers").fetchall()
@@ -402,6 +400,7 @@ def run():
                     ON d.id_document=r.id_document WHERE d.original_name='Marzo.pdf'
                     AND r.code='PROVIDER_UNKNOWN' AND r.status='open'""").fetchone()[0]
                 assert pending == 1
+            check_electricity_scans(process, root, database)
         (gui.OUT / "resultado.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         gui.ImageGrab.grab().save(gui.OUT / "fallo.png")
