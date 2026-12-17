@@ -2858,14 +2858,17 @@ if __name__ == "__main__":
                     ("sin facturas en todo el ejercicio", """INSERT INTO facturas
                          (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,proveedor,
                           fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
-                         SELECT id_comunidad,id_periodo,'GAS','ANT-24','ES0217900000000001AB','Prueba Gas',
+                         SELECT id_comunidad,id_periodo,'GAS','ANT-24',printf('ES%016dZZ', 0),'Prueba Gas',
                              fecha_inicio,fecha_fin,1200,'kWh',10,90,100 FROM periodos WHERE nombre='QA anterior'"""),
-                    ("del 01/10/2025 al 31/10/2025", """INSERT INTO facturas
+                    ("del 01/10/2025 al 31/10/2025", """WITH RECURSIVE months(day) AS (
+                            VALUES('2025-11-01') UNION ALL SELECT date(day,'+1 month') FROM months
+                            WHERE day < '2026-08-01')
+                         INSERT INTO facturas
                          (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,
                           fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
-                         SELECT id_comunidad,id_periodo,'GAS','G-11',cups_o_referencia,
-                             '2025-11-01','2025-11-30',125,'kWh',10,90,100
-                         FROM facturas WHERE tipo_suministro='GAS' LIMIT 1"""),
+                         SELECT id_comunidad,id_periodo,'GAS','G-' || day,cups_o_referencia,
+                             day,date(day,'+1 month','-1 day'),125,'kWh',10,90,100
+                         FROM facturas CROSS JOIN months WHERE num_factura='G-1' AND tipo_suministro='GAS'"""),
                     ("CUPS SINTETICO", """INSERT INTO facturas
                          (id_comunidad,id_periodo,tipo_suministro,num_factura,cups_o_referencia,
                           fecha_inicio,fecha_fin,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
