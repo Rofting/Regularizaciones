@@ -183,7 +183,7 @@ def check_water(exe, partial=False):
         assert meters["reinicio_100_5"] and "incidencias abiertas" in meters["bloqueo"]
         assert meters["cambio_aprobado"] == [112, "counter_reset_manual", 12]
         with closing(load_workbook(report["excel"], data_only=True)) as book:
-            energy = [[book["ELECTRICIDAD"][f"{col}{row}"].value for col in "EFGH"] for row in (10, 11, 12)]
+            energy = [[book["ELECTRICIDAD"][f"{col}{row}"].value for col in "EFGH"] for row in range(10, 13 if partial else 15)]
             print("ABONO EXCEL kWh fijo variable total", energy, flush=True)
             if partial:
                 assert [[round(v,2) for v in r] for r in energy] == [
@@ -191,7 +191,8 @@ def check_water(exe, partial=False):
                 for name, result in report["inventory"]["casos31"].items():
                     print("CONTROL 31", name, result, flush=True)
             else:
-                assert energy == [[250,25,75,100],[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]], energy
+                assert sorted(energy) == sorted([[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]]*2 +
+                                                [[250,25,75,100]]), energy
             water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]
             totals = [book["ANALISIS"][cell].value for cell in ("H64", "J64", "H66", "J66")]
             print("AGUA fijo/variable/total", water, "ANALISIS", totals, "BLOQUEOS", report["blocks"])

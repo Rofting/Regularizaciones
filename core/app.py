@@ -3017,13 +3017,18 @@ if __name__ == "__main__":
                             audit.rollback()
                         audit.execute("""UPDATE facturas SET importe_total=CASE num_factura
                             WHEN 'AB20250902' THEN -70 ELSE -60 END WHERE importe_total<0""")
-                        verify("acumulado", "Exceso de 9.00")
+                        verify("acumulado", "Exceso de 9,00")
                         audit.execute("UPDATE facturas SET num_factura='ab20250902' WHERE num_factura='AB20250903'")
                         verify("duplicado", "Documento duplicado")
                         audit.execute("""UPDATE extraction_candidates SET value='AB20250902'
-                            WHERE field_name='ajuste_original' AND value='EN20250901'""")
+                            WHERE field_name='ajuste_original' AND id_document IN (
+                                SELECT CAST(substr(a.nombre_archivo,17) AS INTEGER) FROM archivos_procesados a JOIN facturas f
+                                ON f.id_factura=a.id_factura WHERE f.num_factura='AB20250903')""")
                         verify("cadena", "Cadena inválida")
-                        audit.execute("""UPDATE extraction_candidates SET value='AB20250902'
+                        audit.execute("""UPDATE extraction_candidates SET value=(
+                            SELECT CASE f.num_factura WHEN 'AB20250902' THEN 'AB20250903' ELSE 'AB20250902' END
+                            FROM archivos_procesados a JOIN facturas f ON f.id_factura=a.id_factura
+                            WHERE a.nombre_archivo='source_document:' || extraction_candidates.id_document)
                             WHERE field_name='ajuste_original' AND value='EN20250901'""")
                         verify("ciclo", "Referencia circular")
                         audit.execute("""UPDATE facturas SET importe_total=-96.8,termino_fijo=-16,
@@ -3038,10 +3043,38 @@ if __name__ == "__main__":
                         audit.commit()
                         verify("entre ejercicios", "Ajuste entre ejercicios", False)
                         audit.execute("UPDATE facturas SET importe_total=-100 WHERE num_factura='AB20250903'")
-                        verify("exceso entre ejercicios", "Exceso de 3.20")
+                        verify("exceso entre ejercicios", "Exceso de 3,20")
                 else:
-                    # E-1 sustituye el cargo, con importe y consumo rectificados.
-                    con.execute("""UPDATE facturas SET cups_o_referencia=?, proveedor=(
+                    # Original + abono + sustitución + segundo abono + sustitución definitiva.
+                    def linked(number, ref, source=None):
+                        if source:
+                            ident = con.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,
+                                proveedor,cups_o_referencia,num_factura,fecha_factura,fecha_inicio,fecha_fin,
+                                dias_facturados,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
+                                SELECT id_comunidad,id_periodo,tipo_suministro,proveedor,cups_o_referencia,?,
+                                '2025-10-10',fecha_inicio,fecha_fin,dias_facturados,consumo_total,unidad_consumo,
+                                termino_fijo,termino_variable,importe_total FROM facturas WHERE num_factura=?""",
+                                (number, source)).lastrowid
+                            con.execute("""INSERT INTO invoice_components(id_factura,component_key,amount,unit)
+                                SELECT ?,component_key,amount,unit FROM invoice_components
+                                WHERE id_factura=(SELECT id_factura FROM facturas WHERE num_factura=?)""",(ident,source))
+                        else:
+                            ident = con.execute("SELECT id_factura FROM facturas WHERE num_factura=?",(number,)).fetchone()[0]
+                        doc = con.execute("""INSERT INTO source_documents(id_case,original_name,archived_path,
+                            sha256,document_kind,status) VALUES (?,?,?,?,'invoice','validated')""",
+                            (case_id, number+'.pdf',number+'.pdf',number)).lastrowid
+                        con.execute("INSERT INTO archivos_procesados(nombre_archivo,hash_md5,id_factura) VALUES (?,?,?)",
+                                    (f"source_document:{doc}",number,ident))
+                        con.executemany("""INSERT INTO extraction_candidates(id_document,field_name,value,source,validation_status)
+                            VALUES (?,?,?,'analysis','validated')""",
+                            [(doc,'ajuste_original',ref),(doc,'ajuste_tipo','abono' if number.startswith('AB') else 'rectificativa')])
+                    linked("R-31", "EN20250901", "EN20250901")
+                    linked("AB-31", "R-31", "AB20250902")
+                    pending = case_coherence.supply_findings(con, community, period)
+                    if not any("R-31 anulada por AB-31" in f.message for f in pending):
+                        raise RuntimeError(str(pending))
+                    linked("E-1", "R-31")
+                    con.execute("""UPDATE facturas SET fecha_factura='2025-10-11', cups_o_referencia=?, proveedor=(
                         SELECT proveedor FROM facturas WHERE num_factura='EN20250901')
                         WHERE num_factura='E-1'""", ("ES" + "1" * 16 + "ZZ",))
                     con.commit()

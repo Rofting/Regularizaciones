@@ -180,7 +180,7 @@ class CaseCoherenceTest(unittest.TestCase):
         self.assertTrue(any("entre ejercicios" in item[1] for item in issues))
         rows[2]['importe_total'] = -60
         check()
-        self.assertTrue(any("Exceso de 9.00" in item[1] and not item[-1] for item in issues))
+        self.assertTrue(any("Exceso de 9,00" in item[1] and not item[-1] for item in issues))
         links[4]['ajuste_original'] = {'A3'}
         check()
         self.assertTrue(any("circular" in item[1] and not item[-1] for item in issues))

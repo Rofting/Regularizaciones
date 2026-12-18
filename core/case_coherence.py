@@ -442,6 +442,9 @@ def adjustment_history(con, community, period):
 
 def _check_groups(rows, links, period, add, notes):
     from supply_inventory import _provider
+    def euros(amount):
+        return f"{amount:.2f}".replace(".", ",") + " €"
+
     def references(r):
         return {_ref(v) for v in links.get(r['id_factura'], {}).get('ajuste_original', ()) if _ref(v)}
 
@@ -469,6 +472,11 @@ def _check_groups(rows, links, period, add, notes):
                 add(f"ambiguous:{ident}", f"{r['num_factura']} · Referencia original ambigua.", [r,*candidates], False)
             continue
         if not candidates:
+            conflicts = [old for old in rows if old['tipo_suministro'] == r['tipo_suministro']
+                         and _ref(old['num_factura']) in refs]
+            if current and conflicts:
+                add(f"issuer:{ident}", f"{r['num_factura']} · El proveedor no coincide con la factura vinculada.",
+                    [r, *conflicts], False)
             continue
         old = candidates[0]
         oid = old['id_factura']
@@ -504,8 +512,8 @@ def _check_groups(rows, links, period, add, notes):
             continue
         if amount > total:
             if current:
-                add(f"excess:{current[0]['id_factura']}", f"{label} · Abonos acumulados {amount:.2f} € sobre "
-                    f"{total:.2f} €. Exceso de {amount-total:.2f} €. Corrige los abonos.", basis, False)
+                add(f"excess:{current[0]['id_factura']}", f"{label} · Abonos acumulados {euros(amount)} sobre "
+                    f"{euros(total)}. Exceso de {euros(amount-total)}. Corrige los abonos.", basis, False)
             continue
         if len(credits) == 1 and not cross:
             continue
@@ -536,7 +544,7 @@ def _check_groups(rows, links, period, add, notes):
         if current and (cross or amount < total):
             prefix = "Ajuste entre ejercicios. " if cross else ""
             add(f"adjustment:{current[0]['id_factura']}", f"{label} · {prefix}Revisa el importe acumulado "
-                f"{amount:.2f} € de {total:.2f} €. Restan {total-amount:.2f} €.", basis)
+                f"{euros(amount)} de {euros(total)}. Restan {euros(total-amount)}.", basis)
     return handled, cancelled, pairs, parents
 
 
@@ -607,8 +615,7 @@ def _invoice_checks(con, community, period, rows, notes, approved):
         if len(originals) == 1 and len(refs) == 1:
             original = originals[0]
             oid = original['id_factura']
-            if (not credit['proveedor'] or str(credit['proveedor']).strip().casefold()
-                    != str(original['proveedor'] or '').strip().casefold()):
+            if not credit['proveedor'] or cid not in parents:
                 reason = "El proveedor no coincide"
             elif credit['consumo_total'] and original['consumo_total'] and credit['consumo_total'] * original['consumo_total'] > 0 and opposite(credit, original, 'importe_total'):
                 reason, hard = "El consumo del abono tiene el mismo signo que el original", True
