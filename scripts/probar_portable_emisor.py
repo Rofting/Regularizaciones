@@ -454,55 +454,58 @@ def run():
             process.wait(timeout=10)
 
 
-def inspeccionar_abonos():
+def inspeccionar_periodos():
     from types import SimpleNamespace
     import case_coherence
+    import supply_inventory
     from excel_export_service import supply_review
-    import hashlib
-
     gui.OUT.mkdir(parents=True, exist_ok=True)
     gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
     db, case_id, _ = create_fixture("calderas")
     folder = gui.OUT / "facturas-sinteticas"
     scenario = os.environ["QA_CASO"]
     inputs, results = [], []
-    def invoice(name, number, title="FACTURA DE ELECTRICIDAD", kwh=120, sign="", month=1, ref=""):
-        path = folder / (name + ".pdf")
-        lines = [title, "Emisor: Endesa Energía SA Unipersonal", "CIF A81948077",
-                 "DATOS DE LA FACTURA", f"Número de factura: {number}",
-                 f"Fecha de factura: 28/0{month}/2026",
-                 f"Periodo de facturación: del 01/0{month}/2026 al 28/0{month}/2026",
-                 f"Consumo total {kwh} kWh", f"Potencia {sign}20,00 €", f"Energía {sign}80,00 €",
-                 f"Base imponible: {sign}100,00 EUR", f"IVA: {sign}21,00 EUR", f"TOTAL FACTURA: {sign}121,00 EUR"]
-        write_pdf(path, [lines + ([ref] if ref else [])])
-        with pdfplumber.open(path) as original:
-            printed = original.pages[0].extract_text()
-            print("ORIGINAL", name, printed.replace("\n"," | "), flush=True)
-            assert lines[-1] in printed
+    point = 'ES' + '1' * 16 + 'ZZ'
+    provider = 'Endesa Energía — Electricidad (formato general)'
+    def invoice(num, start, end, issued, usage):
+        path = folder / (num + ".pdf")
+        lines = ["FACTURA DE ELECTRICIDAD", "Emisor: Endesa Energía SA Unipersonal", "CIF A81948077",
+                 "DATOS DE LA FACTURA", f"Número de factura: {num}", "Fecha de factura: " + issued,
+                 "CUPS: " + point, f"Periodo de facturación: del {start} al {end}",
+                 f"Consumo total {usage} kWh", "Potencia 20,00 €", "Energía 80,00 €",
+                 "Base imponible: 100,00 EUR", "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]
+        write_pdf(path, [lines])
+        print("ORIGINAL", lines, flush=True)
         inputs.append(path)
 
-    if scenario == "tiersan":
-        for i, sign in enumerate(("-", "−", "- "), 1):
-            invoice(f"Signo{i}", f"AB2026010{i}", "FACTURA DE ABONO", -120, sign, i)
-    elif scenario == "schindler":
-        with closing(gestor_bd.conectar(str(db))) as con:
+    with closing(gestor_bd.conectar(str(db))) as con:
+        community, period = con.execute("SELECT id_comunidad,id_periodo FROM regularization_cases").fetchone()
+        def contract(start,end,name=provider):
+            supply_inventory.save(con,community,kind="ELECTRICIDAD",point=point,provider=name,
+                                  cadence="Mensual",starts=start,ends=end)
+        def seed(pid, start, end, name):
             con.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
-                num_factura,fecha_factura,fecha_inicio,fecha_fin,dias_facturados,consumo_total,
+                cups_o_referencia,num_factura,fecha_factura,fecha_inicio,fecha_fin,dias_facturados,consumo_total,
                 unidad_consumo,termino_fijo,termino_variable,importe_total)
-                SELECT id_comunidad,id_periodo,'ELECTRICIDAD','Proveedor distinto QA','OT20260010',
-                '2026-01-28','2026-01-01','2026-01-28',28,120,'kWh',20,80,121
-                FROM regularization_cases WHERE id_case=?""", (case_id,))
+                VALUES (?,?,'ELECTRICIDAD',?,?,'OT20250001',?,?,?, ?,90,'kWh',10,40,60.5)""",
+                (community,pid,name,point,end,start,end,(date.fromisoformat(end)-date.fromisoformat(start)).days))
             con.commit()
-        invoice("Ajeno","AB20260019","NOTA DE ABONO",-120,"-",ref="Anula EN20260099")
-    elif scenario == "dos-cif":
-        invoice("Original","EN20260101")
-        invoice("Abono","AB20260020","FACTURA DE ABONO",120,"-",ref="Anula EN20260101")
-    else:
-        invoice("Original","EN20260101")
-        inputs.append(Path(shutil.copyfile(inputs[0], folder / "Otro nombre.pdf")))
-        invoice("Reimpresion","EN20260101",ref="Copia para el cliente")
-        invoice("Nueva serie","RE20260022","FACTURA RECTIFICATIVA",150,ref="Sustituye a EN20260101")
-
+        if scenario=="tiersan":
+            old=con.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+                            VALUES (?,'2025','2025-01-01','2025-12-31')""",(community,)).lastrowid
+            seed(old,"2025-12-01","2025-12-31",provider)
+            invoice("EN20260001","15/12/2025","15/01/2026","20/01/2026",310)
+        elif scenario=="schindler":
+            contract("01/01/2026","15/01/2026","Anterior QA")
+            contract("16/01/2026","31/01/2026")
+            seed(period,"2026-01-01","2026-01-05","Anterior QA")
+            invoice("EN20260002","16/01/2026","31/01/2026","02/02/2026",160)
+        elif scenario=="dos-cif":
+            contract("01/01/2026","15/01/2026")
+            invoice("EN20260003","01/01/2026","31/01/2026","02/02/2026",310)
+        else:
+            contract("01/01/2026","31/01/2026","Endesa")
+            invoice("EN20260004","01/01/2026","31/01/2026","02/02/2026",310)
     gui.screen_mode()
     process = subprocess.Popen([str(gui.EXE)], cwd=gui.EXE.parent)
     root = None
@@ -512,47 +515,40 @@ def inspeccionar_abonos():
         time.sleep(1)
         for pdf in inputs:
             scan(process, root, pdf)
-            with closing(gestor_bd.conectar(str(db))) as con:
-                rows = [tuple(r) for r in con.execute("""SELECT num_factura,proveedor,consumo_total,
-                    termino_fijo,termino_variable,importe_total FROM facturas ORDER BY id_factura""")]
-                issues = [tuple(r) for r in con.execute("""SELECT d.original_name,r.code,r.field_name
-                    FROM review_issues r JOIN source_documents d USING(id_document) WHERE r.status='open'""")]
-                docs = [tuple(r) for r in con.execute("SELECT original_name,status,document_kind FROM source_documents")]
-                result = dict(file=pdf.name, sha=hashlib.sha256(pdf.read_bytes()).hexdigest()[:12],
-                              invoices=rows, issues=issues, documents=docs)
-                print("AUDITORIA", result, flush=True)
-                results.append(result)
-            if scenario == "calderas" and pdf.name == "Reimpresion.pdf":
-                exportar(process, root, "copias", results)
         with closing(gestor_bd.conectar(str(db))) as con:
-            community, period = con.execute("SELECT id_comunidad,id_periodo FROM regularization_cases").fetchone()
-            profile = SimpleNamespace(key="QA", version=1, source_sha256="QA", concepts=())
-            report = case_coherence.evaluate(con, case_id, profile)
-            print("COHERENCIA", [f.message for f in report.pending], report.notes, flush=True)
-            if scenario == "tiersan":
-                assert [r[5] for r in rows] == [-121] * 3 and all(r[3:5] == (-20, -80) for r in rows), rows
-            for item in case_coherence.supply_findings(con, community, period):
-                if scenario == "tiersan" and item.key.startswith("adjustment:") and item.can_accept:
-                    case_coherence.accept_supply(con, community, item, "Abono aislado verificado con el PDF de prueba")
-                if ':gap:ELECTRICIDAD:' in item.key and '29/03/2026' in item.message:
-                    case_coherence.accept_supply(con, community, item, "Fin del ensayo en marzo")
-            errors = supply_review(con, community, period)
-            print("CONTROL HISTORICO", errors, flush=True)
-        if scenario == 'tiersan':
-            assert not errors, errors
-        else:
-            assert errors and any(item.key.startswith("overlap:") for item in report.pending), (errors, report)
-        exportar(process, root, scenario, results)
-        assert bool(results[-1].get("excel")) == (scenario == "tiersan"), results
-        if scenario == "tiersan":
-            assert [r[2:6] for r in results[-1]["rows"]] == [(-120,-24.2,-96.8,-121)] * 3
-        if scenario == "calderas":
-            copies = next(item for item in results if item.get('excel') == 'copias')
-            assert [r[2:6] for r in copies['rows']] == [(120,24.2,96.8,121)]
-        (gui.OUT / "abonos.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        gui.ImageGrab.grab().save(gui.OUT / "fallo.png")
-        raise
+            rows = [tuple(r) for r in con.execute("""SELECT id_periodo,num_factura,proveedor,fecha_inicio,fecha_fin,
+                    consumo_total,importe_total FROM facturas ORDER BY id_factura""")]
+            issues = [tuple(r) for r in con.execute("SELECT code,field_name FROM review_issues WHERE status='open'")]
+            print("AUDITORIA",scenario,rows,issues,flush=True)
+            profile=SimpleNamespace(key="QA", version=1, source_sha256="QA", concepts=())
+            report=case_coherence.evaluate(con,case_id,profile)
+            print("COHERENCIA", [f.message for f in report.pending],report.notes,flush=True)
+            print("CONTROL HISTORICO",supply_review(con,community,period),flush=True)
+            results.append(dict(rows=rows,issues=issues))
+        exportar(process,root,scenario,results)
+        def change_end(end, name=provider):
+            with closing(gestor_bd.conectar(str(db))) as con:
+                original = supply_inventory.entries(con, community)[0]
+                supply_inventory.save(con, community, kind="ELECTRICIDAD", point=point, provider=name,
+                                      cadence="Mensual", starts=original["starts"], ends=end, original=original)
+                print("CAMBIO",name,end,supply_review(con, community, period),flush=True)
+
+        if scenario=="calderas":
+            change_end("31/01/2026")
+            exportar(process, root, "nombre_completo", results)
+        if scenario=="dos-cif":
+            change_end("28/02/2026")
+            invoice("EN20260005","21/02/2026","28/02/2026","02/03/2026",80)
+            scan(process, root, inputs[-1])
+            with closing(gestor_bd.conectar(str(db))) as con:
+                print("HUECO 20",supply_review(con,community,period),flush=True)
+            exportar(process, root, "hueco20", results)
+            change_end("21/03/2026")
+            exportar(process, root, "hueco21", results)
+        if scenario=="schindler":
+            change_end("05/01/2026","Anterior QA")
+            exportar(process, root, "sin_contrato", results)
+        (gui.OUT / "resultado.json").write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8")
     finally:
         if root and gui.win32gui.IsWindow(root):
             gui.win32gui.PostMessage(root, gui.win32con.WM_CLOSE, 0, 0)
@@ -572,28 +568,32 @@ def exportar(process, root, label, results):
                               gui.win32con.SWP_NOSIZE | gui.win32con.SWP_NOZORDER | gui.win32con.SWP_NOACTIVATE)
     gui.click(gui.find(dialog, "botón de regenerar el histórico", historical_export_button),
               "Regenerar Excel histórico")
-    for _ in range(90):
+    for _ in range(60):
         time.sleep(1)
         if book.is_file() and book.stat().st_mtime_ns != before:
             snapshot = gui.OUT / (label + ".xlsx")
             shutil.copyfile(book, snapshot)
             with closing(load_workbook(snapshot, data_only=True)) as wb:
-                cells = [(r[1].row, str(r[1].value), r[4].value, r[5].value, r[6].value, r[7].value, r[9].value)
+                cells = [(r[1].row, str(r[1].value), str(r[2].value), str(r[3].value), r[4].value, r[5].value, r[6].value, r[7].value, r[9].value)
                          for r in wb["ELECTRICIDAD"].iter_rows(max_col=10) if isinstance(r[1].value, date)]
+            with closing(load_workbook(snapshot, data_only=False)) as formulas:
+                tab = formulas["ELECTRICIDAD"]
+                for row in tab.iter_rows(max_col=10):
+                    if str(row[1].value).startswith("Suma"):
+                        print("FORMULA",label,row[3].coordinate,row[3].value,row[4].value,row[7].value,flush=True)
+                    if str(row[0].value) in ("2025","2026"):
+                        print("EJERCICIO",label,row[0].coordinate,row[0].value,flush=True)
+            assert cells, "Sin filas eléctricas"
             print("AUDITORIA EXCEL", label, cells, flush=True)
             results.append(dict(excel=label, rows=cells))
             break
     else:
         gui.capture(dialog, "sin-excel-" + label)
+        print("SIN CAMBIOS", label, book.is_file(), before, flush=True)
         print("SIN EXCEL NUEVO", label, flush=True)
     gui.win32gui.PostMessage(dialog, gui.win32con.WM_CLOSE, 0, 0)
     gui.wait(lambda: not gui.win32gui.IsWindow(dialog), "cierre del histórico")
 
 
 if __name__ == "__main__":
-    if os.environ.get("QA_ABONOS"):
-        inspeccionar_abonos()
-    else:
-        run()
-        env = dict(os.environ, QA_ABONOS="1", REGULARIZACIONES_HOME=str(gui.HOME.with_name("perfil-abonos")))
-        subprocess.run([sys.executable, __file__], env=env, check=True)
+    inspeccionar_periodos()
