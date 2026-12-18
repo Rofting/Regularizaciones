@@ -432,6 +432,7 @@ def _invoice_checks(con, community, period, rows, notes, approved):
         return _number(a[field]) + _number(b[field]) == 0
 
     cancelled = set()
+    pairs = []
     dated_ids = {row['id_factura'] for row, _, _ in dated}
     # Resolver primero los abonos, aunque la factura sustitutiva se importara antes.
     credits_first = sorted(rows, key=lambda row: row['importe_total'] >= 0)
@@ -482,6 +483,7 @@ def _invoice_checks(con, community, period, rows, notes, approved):
                 reason = "El desglose fijo y variable no compensa el original"
             else:
                 cancelled.update((oid, cid))
+                pairs.append((original, credit))
                 notes.append(f"{original['num_factura']} y {number} se anulan entre sí (abono íntegro).")
                 continue
         if not refs and not kind and cid in dated_ids and any(
@@ -519,7 +521,53 @@ def _invoice_checks(con, community, period, rows, notes, approved):
                     f'{max(start, other_start)} a {min(end, other_end)}. Revisa la coherencia de duplicados, abonos o rectificaciones.',
                     basis=(first, second))
 
-    return result
+    return result, pairs
+
+
+def _coverage_rows(rows, pairs):
+    """Un abono nunca acredita servicio. Un abono parcial conserva el cargo."""
+    cancelled = {row['id_factura'] for pair in pairs for row in pair}
+    return [r for r in rows if r['id_factura'] not in cancelled and (r['importe_total'] or 0) >= 0]
+
+
+def _uncovered_cancellations(pairs, active):
+    # Incluso sin inventario ni recibos vecinos, la anulación deja un tramo que revisar.
+    for original, credit in pairs:
+        if not _is_metered(original):
+            continue
+        kind, point = original['tipo_suministro'], _point(original)
+        try:
+            cursor = date.fromisoformat(original['fecha_inicio'])
+            end = date.fromisoformat(original['fecha_fin'])
+        except (ValueError, TypeError):
+            continue
+        intervals = []
+        basis = [original, credit]
+        for row in active:
+            if (row['tipo_suministro'], _point(row)) != (kind, point) or not row['importe_total']:
+                continue
+            try:
+                a, b = (date.fromisoformat(row[k]) for k in ('fecha_inicio', 'fecha_fin'))
+            except (ValueError, TypeError):
+                continue
+            if a <= b and b >= cursor and a <= end:
+                intervals.append((a, b))
+                basis.append(row)
+        gaps = []
+        for a, b in sorted(intervals):
+            if a > cursor:
+                gaps.append((cursor, a - timedelta(days=1)))
+            if b >= end:
+                break
+            cursor = max(cursor, b + timedelta(days=1))
+        else:
+            if cursor <= end:
+                gaps.append((cursor, end))
+        if gaps:
+            dates = ' ni '.join(f'del {a:%d/%m/%Y} al {b:%d/%m/%Y}' for a, b in gaps)
+            yield (f"cancelled:{original['id_factura']}:{credit['id_factura']}",
+                   f"{kind} · {point} · {original['num_factura']} anulada por {credit['num_factura']}. "
+                   f"Sin factura de sustitución {dates}. Incorpórala o justifica la ausencia.", basis)
 
 
 def supply_findings(con, community, period, *, notes=None):
@@ -533,7 +581,7 @@ def supply_findings(con, community, period, *, notes=None):
     scope = dict(id_comunidad=community, id_periodo=period)
     history = _read(con, scope, 'supply_reviews', [])
     approved = {r['fingerprint'] for r in history if r.get('reason')}
-    result = _invoice_checks(con, community, period, rows, notes if notes is not None else [], approved) if rows else []
+    result, pairs = _invoice_checks(con, community, period, rows, notes if notes is not None else [], approved) if rows else ([], [])
 
     def add(key, message, basis):
         key = f'supply:{period}:{key}'
@@ -577,7 +625,10 @@ def supply_findings(con, community, period, *, notes=None):
         import supply_inventory
         contracts = supply_inventory.entries(con, community)
         managed = {(c['kind'], c['point']) for c in contracts if c['starts'] <= info[2]}
-        unmanaged = [r for r in rows if (r['tipo_suministro'], _point(r)) not in managed]
+        active = _coverage_rows(rows, pairs)
+        for key, message, basis in _uncovered_cancellations(pairs, active):
+            add(key, message, basis)
+        unmanaged = [r for r in active if (r['tipo_suministro'], _point(r)) not in managed]
         for name, a, b in previous_overlaps(con, community, period):
             start = max(a['fecha_inicio'], b['fecha_inicio'])
             end = min(a['fecha_fin'], b['fecha_fin'])
@@ -586,9 +637,9 @@ def supply_findings(con, community, period, *, notes=None):
                 f"{_point(a) or _point(b) or 'punto sin identificar'} · "
                 f"{a['num_factura'] or a['id_factura']} y {b['num_factura'] or b['id_factura']} "
                 f"del ejercicio {name} coinciden de {start} a {end}. Verifica ambos recibos.", [a, b])
-        for key, message, basis in supply_inventory.checks(contracts, rows, first, last):
+        for key, message, basis in supply_inventory.checks(contracts, active, first, last):
             add(key, message, basis)
-        for kind, point, basis, message in _missing_points(con, community, period, first, last, rows):
+        for kind, point, basis, message in _missing_points(con, community, period, first, last, active):
             if (kind, point) not in managed:
                 add(f'missing:{kind}:{point}', message, basis)
         for kind, point, basis, requires_review, message in _coverage(unmanaged, first, last):
@@ -631,6 +682,9 @@ def plausibility_warnings(con, case_id) -> tuple[str, ...]:
     from supply_inventory import entries
     managed = {(c['kind'], c['point']) for c in entries(con, case['id_comunidad'])
                if c['starts'] <= last.isoformat()}
+    if rows:
+        _, pairs = _invoice_checks(con, case['id_comunidad'], case['id_periodo'], rows, [], set())
+        rows = _coverage_rows(rows, pairs)
     rows = [r for r in rows if (r['tipo_suministro'], _point(r)) not in managed]
     warnings = [message for _, _, _, blocking, message in _coverage(rows, first, last) if not blocking]
     billed, actual = con.execute(

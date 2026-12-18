@@ -76,7 +76,7 @@ def check(exe, change):
         suite.doCleanups()
 
 
-def check_water(exe):
+def check_water(exe, partial=False):
     import shutil
     import sqlite3
     from contextlib import closing
@@ -111,14 +111,20 @@ def check_water(exe):
             ("cargo", "FACTURA DE ELECTRICIDAD", "EN20250901", "", ""),
             ("abono", "FACTURA DE ABONO", "AB20250902", "−", "Anula EN20250901"),
         ):
-            write_pdf(fixture.root / (file + ".pdf"), [[title, "Emisor: Endesa Energía SA Unipersonal",
+            lines = [title, "Emisor: Endesa Energía SA Unipersonal",
                 "CIF A81948077", "DATOS DE LA FACTURA", f"Número de factura: {number}",
                 "Fecha de factura: 09/10/2025", "Periodo de facturación: del 01/09/2025 al 30/09/2025",
                 "CUPS: ES" + "1" * 16 + "ZZ", f"Consumo total {sign}120 kWh", f"Potencia {sign}20,00 €",
                 f"Energía {sign}80,00 €", f"Base imponible: {sign}100,00 EUR", f"IVA: {sign}21,00 EUR",
-                f"TOTAL FACTURA: {sign}121,00 EUR", ref]])
+                f"TOTAL FACTURA: {sign}121,00 EUR", ref]
+            if partial and sign:
+                lines[8:] = ["Consumo total −60 kWh", "Potencia −10,00 €", "Energía −40,00 €",
+                             "Base imponible: −50,00 EUR", "IVA: −10,50 EUR",
+                             "TOTAL FACTURA: −60,50 EUR", ref]
+            print("PDF ENSAYO", lines, flush=True)
+            write_pdf(fixture.root / (file + ".pdf"), [lines])
         root = fixture.root / "ensayo-agua"
-        run = subprocess.run([str(exe), "--self-test-water", str(fixture.case_id)],
+        run = subprocess.run([str(exe), "--self-test-water", str(fixture.case_id)] + (["--partial-credit"] if partial else []),
                              cwd=fixture.root, timeout=240,
                              env={**os.environ, "REGULARIZACIONES_HOME": str(fixture.root / "aislado")})
         if (root / "error.txt").exists():
@@ -174,20 +180,30 @@ def check_water(exe):
         with closing(load_workbook(report["excel"], data_only=True)) as book:
             energy = [[book["ELECTRICIDAD"][f"{col}{row}"].value for col in "EFGH"] for row in (10, 11, 12)]
             print("ABONO EXCEL kWh fijo variable total", energy, flush=True)
-            assert energy == [[250,25,75,100],[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]], energy
+            if partial:
+                assert energy[:2] == [[120,24.2,96.8,121],[-60,-12.1,-48.4,-60.5]], energy
+                assert not any(energy[2]), energy
+            else:
+                assert energy == [[250,25,75,100],[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]], energy
             water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]
             totals = [book["ANALISIS"][cell].value for cell in ("H64", "J64", "H66", "J66")]
             print("AGUA fijo/variable/total", water, "ANALISIS", totals, "BLOQUEOS", report["blocks"])
-            assert water == [20, 40, 60] and totals == [65, 195, 105, 159]
+            assert water == [20, 40, 60]
+            assert [round(v, 2) for v in totals] == ([52.1, 168.4, 105, 159] if partial else [65, 195, 105, 159])
         with closing(sqlite3.connect(root / "prueba.db")) as db:
             amounts = db.execute("""SELECT p.codigo_vivienda, SUM(r.billed_cents), SUM(r.actual_cents),
                 SUM(r.difference_cents) FROM owner_concept_results r JOIN propietarios p USING(id_propietario)
                 GROUP BY p.id_propietario ORDER BY p.id_propietario""").fetchall()
         print("REPARTO vivienda, cobrado, real, saldo en céntimos", amounts)
-        assert amounts == [("1 11", 15188, 15438, 250), ("11 1", 11212, 10562, -650)]
+        expected = ([("1 11", 15188, 13130, -2058), ("11 1", 11212, 8920, -2292)] if partial else
+                    [("1 11", 15188, 15438, 250), ("11 1", 11212, 10562, -650)])
+        assert amounts == expected, amounts
         folder = Path(report["pdf"])
         assert len(list(folder.glob("*.pdf"))) == 2
-        for code, label, value in (("1_11", "a pagar", "2,50"), ("11_1", "a su favor", "6,50")):
+        for home, _, _, balance in expected:
+            code = home.replace(" ", "_")
+            label = "a pagar" if balance > 0 else "a su favor"
+            value = f"{abs(balance)/100:.2f}".replace(".", ",")
             path = next(folder.glob(f"CARTA_{code}_*.pdf"))
             with pdfplumber.open(path) as pdf:
                 text = " ".join(pdf.pages[0].extract_text().lower().split())
@@ -200,5 +216,6 @@ def check_water(exe):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve(strict=True)
     check_water(exe)
+    check_water(exe, partial=True)
     for change in ("saldo", "correo"):
         check(exe, change)

@@ -151,6 +151,13 @@ class CaseCoherenceTest(unittest.TestCase):
         def errors():
             return excel_export_service.supply_review(self.connection, self.community_id, self.period_id)
         self.assertFalse(any('Solape' in item for item in errors()))
+        self.assertFalse(any("Sin factura de sustitución" in msg for msg in errors()))
+        self.connection.execute("UPDATE facturas SET cups_o_referencia='OTRO' WHERE num_factura='FR-1'")
+        self.assertTrue(any("Sin factura de sustitución del 31/03/2026 al 23/04/2026" in msg for msg in errors()))
+        self.connection.execute("""UPDATE facturas SET cups_o_referencia='PUNTO-X',fecha_inicio='2026-04-04'
+                                   WHERE num_factura='FR-1'""")
+        self.assertTrue(any("Sin factura de sustitución del 31/03/2026 al 03/04/2026" in msg for msg in errors()))
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2026-03-31' WHERE num_factura='FR-1'")
         self.connection.execute("UPDATE facturas SET consumo_total=500 WHERE num_factura='AB-1'")
         self.assertTrue(any('mismo signo' in item for item in errors()))
         self.connection.execute("UPDATE facturas SET proveedor='Otro',consumo_total=-500 WHERE num_factura='AB-1'")

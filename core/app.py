@@ -2965,9 +2965,13 @@ if __name__ == "__main__":
                 from provider_registry import load_provider_registry
                 from case_ingestion import add_analysed_document_to_case
                 registry = load_provider_registry(root / "config" / "proveedores.json")
-                con.execute("UPDATE facturas SET cups_o_referencia=? WHERE num_factura='E-1'",
-                            ("ES" + "1" * 16 + "ZZ",))
-                con.commit()
+                partial = "--partial-credit" in sys.argv
+                if partial:
+                    # La copia desechable del segundo ensayo solo lleva los dos PDF de luz.
+                    con.execute("DELETE FROM invoice_components WHERE id_factura IN "
+                                "(SELECT id_factura FROM facturas WHERE num_factura='E-1')")
+                    con.execute("DELETE FROM facturas WHERE num_factura='E-1'")
+                    con.commit()
                 for file in ("cargo.pdf", "abono.pdf"):
                     path = Path.cwd() / file
                     analysis = analyse_pdf_pipeline(path, connection=con, community_code="658", provider_registry=registry)
@@ -2981,6 +2985,29 @@ if __name__ == "__main__":
                             "SELECT code,message FROM review_issues WHERE status='open'")])))
                 set_case_status(con, case_id, "ready_for_calculation")
                 con.commit()
+                period = con.execute("SELECT id_periodo FROM regularization_cases WHERE id_case=?", (case_id,)).fetchone()[0]
+                findings = case_coherence.supply_findings(con, community, period)
+                expected_issue = "Revisa el importe" if partial else "Sin factura de sustitución"
+                try:
+                    generate_official_excel(con, output_root=root, **args)
+                except ExportBlockedError as exc:
+                    if expected_issue not in str(exc):
+                        raise
+                    inventory_report["abono"] = str(exc)
+                else:
+                    raise RuntimeError("Abono sin revisar en el reparto")
+                if partial:
+                    if any(":cancelled:" in f.key for f in findings):
+                        raise RuntimeError("Un abono parcial anuló la factura")
+                    for item in findings:
+                        if item.key.startswith(("adjustment:", "overlap:")):
+                            case_coherence.accept_supply(con, community, item, "Abono del 50 % verificado en PDF de ensayo")
+                else:
+                    # E-1 sustituye el cargo, con importe y consumo rectificados.
+                    con.execute("""UPDATE facturas SET cups_o_referencia=?, proveedor=(
+                        SELECT proveedor FROM facturas WHERE num_factura='EN20250901')
+                        WHERE num_factura='E-1'""", ("ES" + "1" * 16 + "ZZ",))
+                    con.commit()
                 start, end, supplier = con.execute(
                     "SELECT fecha_inicio,fecha_fin,proveedor FROM facturas WHERE num_factura='G-1'").fetchone()
                 con.execute("UPDATE facturas SET cups_o_referencia=? WHERE num_factura='G-1'", (point,))
