@@ -68,7 +68,7 @@ class CoherenceFindingsUiTest(unittest.TestCase):
 
     def controls(self):
         return [w for w in self.dialog.descendants() if "command" in w.options
-                and w.options.get("text", "").startswith("Bloquea el Excel del expediente\nSolape de facturas\n")]
+                and w.options.get("text", "").startswith("Bloquea el Excel del expediente y el Excel histórico\nSolape de facturas\n")]
 
     def test_click_and_filter_keep_the_selected_reason_and_key(self):
         buttons = self.controls()
@@ -94,7 +94,7 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         self.accept.assert_called_once_with(self.connection, 3, "perfil", "overlap:3:4",
                                            "Rectificación de la segunda pareja", expected_signature="firma")
         self.assertEqual("Justificado\nSolape de facturas\nReferencia: overlap:3:4", buttons[1].options["text"])
-        self.control(self.dialog, text="Incoherencias que bloquean el Excel del expediente: 2 · Excel histórico: 0")
+        self.control(self.dialog, text="Incoherencias que bloquean el Excel del expediente: 2 · Excel histórico: 1")
 
     def test_correction_and_justified_rows_open_without_accepting(self):
         for label in ("Bloquea el Excel del expediente\nCorrige los coeficientes", "Justificado\nServicio puntual"):
@@ -147,4 +147,4 @@ class CoherenceFindingsUiTest(unittest.TestCase):
         self.control(button.master, text="Aceptar con motivo").options["command"]()
         self.warning.assert_called_once()
         self.assertEqual("Revisar con el original", reason.get())
-        self.assertEqual("Bloquea el Excel del expediente\nSolape de facturas\nReferencia: overlap:1:2", button.options["text"])
+        self.assertEqual("Bloquea el Excel del expediente y el Excel histórico\nSolape de facturas\nReferencia: overlap:1:2", button.options["text"])

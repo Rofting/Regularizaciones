@@ -739,6 +739,20 @@ def _multiple_invoice_analysis(text, locator):
     return replace(SourceAnalysis.unknown(message, locator=locator), disposition='multiple_invoices')
 
 
+def _adjustment_fields(provider_text: str, kind: str) -> dict[str, str]:
+    candidates = {}
+    if kind == "credit_note" or re.search(r"(?i)\bsustituye\s+a\s+(?:la\s+)?factura\b", provider_text):
+        refs = set(re.findall(
+            r"(?i)\b(?:anula|sustituye\s+a|rectifica(?:\s+a)?|factura\s+rectificada)\s*"
+            r"(?:la\s+)?(?:factura\s+)?(?:n[º°.]|n[uú]mero)?[:#]?\s*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)",
+            provider_text))
+        candidates["ajuste_tipo"] = ("rectificativa" if re.search(
+            r"(?i)\b(?:factura\s+rectificativa|sustituye\s+a)\b", provider_text) else "abono")
+        if len(refs) == 1:
+            candidates["ajuste_original"] = refs.pop()
+    return candidates
+
+
 def analyse_pdf_pipeline(
     path: Path,
     *,
@@ -898,8 +912,11 @@ def analyse_pdf_pipeline(
         if is_totalenergies_dual_invoice(generic_text):
             return _mixed_energy_analysis(locator, generic_text)
         bundle = extract_invoice_fields(generic_profile, generic_text)
+        generic_fields = _adjustment_fields(generic_text, classification.kind)
+        if forced_provider or learned_name:
+            generic_fields["proveedor"] = forced_provider or learned_name
         generic = SourceAnalysis.invoice(
-            {"proveedor": forced_provider or learned_name} if (forced_provider or learned_name) else None,
+            generic_fields,
             confidence="medium",
             locator=locator,
             field_evidence=bundle.fields,
@@ -993,15 +1010,7 @@ def analyse_pdf_pipeline(
     if profile.key == "AGUA_ZARAGOZA" and not legacy_candidates.get("num_factura"):
         candidates["num_factura"] = None
         evidence.pop("num_factura", None)
-    if classification.kind == "credit_note":
-        refs = set(re.findall(
-            r"(?i)\b(?:anula|sustituye\s+a|rectifica(?:\s+a)?|factura\s+rectificada)\s*"
-            r"(?:la\s+)?(?:factura\s+)?(?:n[º°.]?\s*)?[:#]?\s*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)",
-            provider_text))
-        candidates["ajuste_tipo"] = ("rectificativa" if re.search(
-            r"(?i)\b(?:factura\s+rectificativa|sustituye\s+a)\b", provider_text) else "abono")
-        if len(refs) == 1:
-            candidates["ajuste_original"] = refs.pop()
+    candidates.update(_adjustment_fields(provider_text, classification.kind))
     review_fields = set()
     unit = str(candidates.get('unidad_consumo') or '').lower().replace('³', '3')
     for key in ('consumo_kwh', 'consumo_m3'):

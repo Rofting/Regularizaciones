@@ -135,9 +135,17 @@ class CaseCoherenceTest(unittest.TestCase):
              SELECT ?, 'qa',id_factura FROM facturas WHERE num_factura='AB-1'""", (f"source_document:{doc}",))
         self.connection.executemany("""INSERT INTO extraction_candidates(id_document,field_name,value,source,validation_status)
             VALUES (?,?,?,'analysis','validated')""", [(doc,'ajuste_tipo','abono'),(doc,'ajuste_original','F-1')])
+        replacement = self.connection.execute("""INSERT INTO source_documents(id_case,original_name,archived_path,
+            sha256,document_kind,status) VALUES (?,'nueva.pdf','nueva.pdf','qa2','invoice','validated')""",
+            (self.case_id,)).lastrowid
+        self.connection.execute("""INSERT INTO archivos_procesados(nombre_archivo,hash_md5,id_factura)
+             SELECT ?, 'qa2',id_factura FROM facturas WHERE num_factura='FR-1'""", (f"source_document:{replacement}",))
+        self.connection.executemany("""INSERT INTO extraction_candidates(id_document,field_name,value,source,validation_status)
+            VALUES (?,?,?,'analysis','validated')""", [(replacement,'ajuste_tipo','rectificativa'),
+                                                      (replacement,'ajuste_original','F-1')])
         self.connection.commit()
         report = self.report()
-        self.assertFalse([f.key for f in report.pending if f.key.startswith('overlap:')])
+        self.assertFalse([f.key for f in report.pending if f.key.startswith(('overlap:', 'adjustment:'))])
         self.assertTrue(any('se anulan entre sí' in note for note in report.notes))
 
         def errors():

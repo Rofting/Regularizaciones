@@ -410,7 +410,10 @@ def _invoice_checks(con, community, period, rows, notes, approved):
         return _number(a[field]) + _number(b[field]) == 0
 
     cancelled = set()
-    for credit in rows:
+    dated_ids = {row['id_factura'] for row, _, _ in dated}
+    # Resolver primero los abonos, aunque la factura sustitutiva se importara antes.
+    credits_first = sorted(rows, key=lambda row: row['importe_total'] >= 0)
+    for credit in credits_first:
         cid = credit['id_factura']
         info = adjustments.get(cid, {})
         refs = info.get('ajuste_original', set())
@@ -422,6 +425,11 @@ def _invoice_checks(con, community, period, rows, notes, approved):
         number = credit['num_factura'] or cid
         label = f"{credit['tipo_suministro']} · {number} · original {', '.join(sorted(refs)) or 'sin identificar'}"
         if 'rectificativa' in kind and credit['importe_total'] >= 0:
+            if len(originals) == 1 and originals[0]['id_factura'] in cancelled:
+                old = originals[0]
+                if (old['proveedor'] == credit['proveedor'] and _point(old) == _point(credit)
+                        and old['fecha_inicio'] == credit['fecha_inicio'] and old['fecha_fin'] == credit['fecha_fin']):
+                    continue
             add(f"adjustment:{cid}", f"{label}. Rectificativa pendiente. Comprueba qué factura sustituye "
                 "antes de sumar los importes.", [credit, *originals], not originals)
             continue
@@ -454,13 +462,13 @@ def _invoice_checks(con, community, period, rows, notes, approved):
                 cancelled.update((oid, cid))
                 notes.append(f"{original['num_factura']} y {number} se anulan entre sí (abono íntegro).")
                 continue
-        if not refs and not kind and any(
+        if not refs and not kind and cid in dated_ids and any(
                 other['tipo_suministro'] == credit['tipo_suministro']
                 and (not _point(credit) or not _point(other) or _point(credit) == _point(other))
                 and str(credit['fecha_inicio']) < str(other['fecha_fin'])
                 and str(other['fecha_inicio']) < str(credit['fecha_fin'])
                 and other['importe_total'] > 0 and credit['termino_fijo'] is not None
-                and credit['termino_variable'] is not None for other in rows):
+                and credit['termino_variable'] is not None for other, _, _ in dated if other['id_factura'] not in cancelled):
             # El solape sin referencia ya exige la revisión de ambas filas.
             continue
         if credit['importe_total'] >= 0:
@@ -484,9 +492,9 @@ def _invoice_checks(con, community, period, rows, notes, approved):
             if max(start, other_start) < min(end, other_end):
                 certainty = 'Solape' if a and b else 'Posible solape (falta identificar el punto de suministro)'
                 add(f'overlap:{first["id_factura"]}:{second["id_factura"]}',
-                    f'Revisa la coherencia. {certainty}: {first["num_factura"] or first["id_factura"]} y '
+                    f'{certainty}: {first["num_factura"] or first["id_factura"]} y '
                     f'{second["num_factura"] or second["id_factura"]} de {first["tipo_suministro"]}, '
-                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa duplicados, abonos o rectificaciones.',
+                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa la coherencia de duplicados, abonos o rectificaciones.',
                     basis=(first, second))
 
     return result
@@ -503,7 +511,7 @@ def supply_findings(con, community, period, *, notes=None):
     scope = dict(id_comunidad=community, id_periodo=period)
     history = _read(con, scope, 'supply_reviews', [])
     approved = {r['fingerprint'] for r in history if r.get('reason')}
-    result = []
+    result = _invoice_checks(con, community, period, rows, notes if notes is not None else [], approved) if rows else []
 
     def add(key, message, basis):
         key = f'supply:{period}:{key}'
@@ -556,8 +564,6 @@ def supply_findings(con, community, period, *, notes=None):
         for kind, point, basis, requires_review, message in _coverage(unmanaged, first, last):
             if requires_review:
                 add(f'gap:{kind}:{point}', message, basis)
-    if rows:
-        result.extend(_invoice_checks(con, community, period, rows, notes if notes is not None else [], approved))
     return result
 
 
