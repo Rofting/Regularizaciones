@@ -141,13 +141,17 @@ class LibreOfficeJourneyTest(unittest.TestCase):
             finally:
                 book.close()
 
-        check_values(364)
+        check_values(365)
         # Una factura de marzo aparece antes en la tabla que la de enero.
         for dates, expected in (
             (((date(2026, 3, 1), date(2026, 3, 31)),
-              (date(2026, 1, 1), date(2026, 1, 31))), 89),
+              (date(2026, 1, 1), date(2026, 1, 31))), 62),
             (((date(2026, 1, 1), date(2026, 3, 31)),
-              (date(2026, 2, 1), date(2026, 2, 28))), 89),
+              (date(2026, 2, 1), date(2026, 2, 28))), 90),
+            (((date(2026, 1, 1), date(2026, 1, 5)),
+              (date(2026, 1, 16), date(2026, 1, 31))), 21),
+            (((date(2026, 1, 1), date(2026, 1, 31)),
+              (date(2026, 2, 21), date(2026, 2, 28))), 39),
             (((None, None), (None, None)), None),
         ):
             book = load_workbook(path)

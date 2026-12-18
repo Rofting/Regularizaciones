@@ -398,8 +398,8 @@ class ExcelExportServiceTest(unittest.TestCase):
         self.assertEqual("=I9/'DATOS'!$D$4", workbook["LECTURAS ACS M3"]["M9"].value)
         self.assertEqual("01/09/2025 a 31/08/2026", workbook["LECTURAS ACS M3"]["P6"].value)
         self.assertEqual(365, workbook["LECTURAS ACS M3"]["P7"].value)
-        self.assertEqual('=IF(AND(COUNT(F10:F21),COUNT(D10:D21)),MAX(D10:D21)-MIN(F10:F21),"")',
-                                 workbook["AGUA"]["D23"].value)
+        self.assertIn('COUNTIFS(F10:F21,">0",F10:F21', workbook["AGUA"]["D23"].value)
+        self.assertIn('MAX(D10:D21)', workbook["AGUA"]["D23"].value)
         self.assertEqual("=SUM(G8:G25)", workbook["LECTURAS ACS M3"]["G27"].value)
         for column in ("G", "J", "L", "M"):
             self.assertIsNone(workbook["LECTURAS ACS M3"][f"{column}15"].value)
@@ -426,7 +426,8 @@ class ExcelExportServiceTest(unittest.TestCase):
             sheet = book.active
             sheet["D12"].number_format = "dd/mm/yyyy"
             _escribir_fila_suma_elec(sheet, 12, 10, 11)
-            self.assertIn("MAX(D10:D11)-MIN(C10:C11)", sheet["D12"].value)
+            self.assertIn('COUNTIFS(C10:C11,">0",C10:C11', sheet["D12"].value)
+            self.assertIn('MAX(D10:D11)', sheet["D12"].value)
             self.assertEqual("0", sheet["D12"].number_format)
         finally:
             book.close()

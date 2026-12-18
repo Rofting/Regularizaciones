@@ -590,10 +590,179 @@ def exportar(process, root, label, results):
     gui.wait(lambda: not gui.win32gui.IsWindow(dialog), "cierre del histórico")
 
 
+def inspeccionar_periodos():
+    from types import SimpleNamespace
+    import case_coherence
+    import supply_inventory
+    from excel_export_service import supply_review
+    gui.OUT.mkdir(parents=True, exist_ok=True)
+    gui.pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+    db, case_id, _ = create_fixture("calderas")
+    folder = gui.OUT / "facturas-sinteticas"
+    scenario = os.environ["QA_CASO"]
+    inputs, results = [], []
+    point = 'ES' + '1' * 16 + 'ZZ'
+    provider = 'Endesa Energía — Electricidad (formato general)'
+    def invoice(num, start, end, issued, usage):
+        path = folder / (num + ".pdf")
+        lines = ["FACTURA DE ELECTRICIDAD", "Emisor: Endesa Energía SA Unipersonal", "CIF A81948077",
+                 "DATOS DE LA FACTURA", f"Número de factura: {num}", "Fecha de factura: " + issued,
+                 "CUPS: " + point, f"Periodo de facturación: del {start} al {end}",
+                 f"Consumo total {usage} kWh", "Potencia 20,00 €", "Energía 80,00 €",
+                 "Base imponible: 100,00 EUR", "IVA: 21,00 EUR", "TOTAL FACTURA: 121,00 EUR"]
+        write_pdf(path, [lines])
+        print("ORIGINAL", lines, flush=True)
+        inputs.append(path)
+
+    with closing(gestor_bd.conectar(str(db))) as con:
+        community, period = con.execute("SELECT id_comunidad,id_periodo FROM regularization_cases").fetchone()
+        def contract(start,end,name=provider):
+            supply_inventory.save(con,community,kind="ELECTRICIDAD",point=point,provider=name,
+                                  cadence="Mensual",starts=start,ends=end)
+        def seed(pid, start, end, name):
+            con.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
+                cups_o_referencia,num_factura,fecha_factura,fecha_inicio,fecha_fin,dias_facturados,consumo_total,
+                unidad_consumo,termino_fijo,termino_variable,importe_total)
+                VALUES (?,?,'ELECTRICIDAD',?,?,'OT20250001',?,?,?, ?,90,'kWh',10,40,60.5)""",
+                (community,pid,name,point,end,start,end,(date.fromisoformat(end)-date.fromisoformat(start)).days))
+            con.commit()
+        if scenario=="tiersan":
+            old=con.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+                            VALUES (?,'2025','2025-01-01','2025-12-31')""",(community,)).lastrowid
+            seed(old,"2025-12-01","2025-12-31",provider)
+            invoice("EN20260001","15/12/2025","15/01/2026","20/01/2026",310)
+        elif scenario=="schindler":
+            contract("01/01/2026","15/01/2026","Anterior QA")
+            contract("16/01/2026","31/01/2026")
+            seed(period,"2026-01-01","2026-01-05","Anterior QA")
+            invoice("EN20260002","16/01/2026","31/01/2026","02/02/2026",160)
+        elif scenario=="dos-cif":
+            contract("01/01/2026","15/01/2026")
+            invoice("EN20260003","01/01/2026","31/01/2026","02/02/2026",310)
+        else:
+            contract("01/01/2026","31/01/2026","Endesa")
+            invoice("EN20260004","01/01/2026","31/01/2026","02/02/2026",310)
+    gui.screen_mode()
+    process = subprocess.Popen([str(gui.EXE)], cwd=gui.EXE.parent)
+    root = None
+    try:
+        root = gui.wait(lambda: gui.window(process.pid, "Regularizaci", prefix=True), "ventana del portable", 90)
+        gui.win32gui.ShowWindow(root, gui.win32con.SW_MAXIMIZE)
+        time.sleep(1)
+        for pdf in inputs:
+            scan(process, root, pdf)
+        with closing(gestor_bd.conectar(str(db))) as con:
+            rows = [tuple(r) for r in con.execute("""SELECT id_periodo,num_factura,proveedor,fecha_inicio,fecha_fin,
+                    consumo_total,importe_total FROM facturas ORDER BY id_factura""")]
+            issues = [tuple(r) for r in con.execute("SELECT code,field_name FROM review_issues WHERE status='open'")]
+            print("AUDITORIA",scenario,rows,issues,flush=True)
+            profile=SimpleNamespace(key="QA", version=1, source_sha256="QA", concepts=())
+            report=case_coherence.evaluate(con,case_id,profile)
+            print("COHERENCIA", [f.message for f in report.pending],report.notes,flush=True)
+            print("CONTROL HISTORICO",supply_review(con,community,period),flush=True)
+            expected = {"tiersan":"solape entre ejercicios", "dos-cif":"fuera de vigencia",
+                        "schindler":"06/01/2026 al 15/01/2026"}.get(scenario)
+            problems = supply_review(con, community, period)
+            assert not issues and len(rows) == (2 if scenario in ("tiersan", "schindler") else 1), rows
+            if expected:
+                assert any(expected in msg for msg in problems), problems
+                assert any(expected in f.message for f in report.pending)
+            else:
+                assert not problems, problems
+            results.append(dict(rows=rows,issues=issues))
+        exportar_periodos(process,root,scenario,results)
+        def change_end(end, name=provider):
+            with closing(gestor_bd.conectar(str(db))) as con:
+                original = supply_inventory.entries(con, community)[0]
+                supply_inventory.save(con, community, kind="ELECTRICIDAD", point=point, provider=name,
+                                      cadence="Mensual", starts=original["starts"], ends=end, original=original)
+                problems = supply_review(con, community, period)
+                print("CAMBIO",name,end,problems,flush=True)
+                return problems
+
+        if scenario=="calderas":
+            change_end("31/01/2026")
+            exportar_periodos(process, root, "nombre_completo", results)
+        if scenario=="dos-cif":
+            change_end("28/02/2026")
+            invoice("EN20260005","21/02/2026","28/02/2026","02/03/2026",80)
+            scan(process, root, inputs[-1])
+            with closing(gestor_bd.conectar(str(db))) as con:
+                problems = supply_review(con,community,period)
+                print("HUECO 20",problems,flush=True)
+                assert any("01/02/2026 al 20/02/2026" in msg for msg in problems)
+            exportar_periodos(process, root, "hueco20", results)
+            problems = change_end("21/03/2026")
+            assert any("01/03/2026 al 21/03/2026" in msg and "01/02/2026 al 20/02/2026" in msg for msg in problems)
+            exportar_periodos(process, root, "hueco21", results)
+        if scenario=="schindler":
+            problems = change_end("05/01/2026","Anterior QA")
+            assert any("Sin contrato del 06/01/2026 al 15/01/2026" in msg for msg in problems)
+            exportar_periodos(process, root, "sin_contrato", results)
+            with closing(gestor_bd.conectar(str(db))) as con:
+                item, = case_coherence.supply_findings(con, community, period)
+                case_coherence.accept_supply(con, community, item, "Interrupción documentada en el ensayo")
+                con.commit()
+                assert not supply_review(con, community, period)
+            exportar_periodos(process, root, "justificado", results)
+        (gui.OUT / "periodos.json").write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8")
+    finally:
+        if root and gui.win32gui.IsWindow(root):
+            gui.win32gui.PostMessage(root, gui.win32con.WM_CLOSE, 0, 0)
+        try:
+            process.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+
+
+def exportar_periodos(process, root, label, results):
+    from openpyxl import load_workbook
+    book = gui.HOME / "Excels_Maestros" / "Historico" / "Comunidad_QA01.xlsx"
+    before = book.stat().st_mtime_ns if book.exists() else None
+    gui.click(gui.find(root, "herramienta Coherencia", lambda rows: gui.phrase(rows, "Coherencia")), "Coherencia")
+    dialog = gui.wait(lambda: gui.window(process.pid, "Coherencia y facturas históricas"), "diálogo del histórico")
+    gui.win32gui.SetWindowPos(dialog, 0, 4, 6, 0, 0,
+                              gui.win32con.SWP_NOSIZE | gui.win32con.SWP_NOZORDER | gui.win32con.SWP_NOACTIVATE)
+    gui.click(gui.find(dialog, "botón de regenerar el histórico", historical_export_button),
+              "Regenerar Excel histórico")
+    valid = {"calderas": (310,121), "nombre_completo": (310,121), "justificado": (250,181.5)}
+    for _ in range(30):
+        time.sleep(1)
+        if book.is_file() and book.stat().st_mtime_ns != before:
+            snapshot = gui.OUT / ("periodos-" + label + ".xlsx")
+            shutil.copyfile(book, snapshot)
+            with closing(load_workbook(snapshot, data_only=True)) as wb:
+                cells = [(r[1].row, str(r[1].value), str(r[2].value), str(r[3].value), r[4].value, r[5].value, r[6].value, r[7].value, r[9].value)
+                         for r in wb["ELECTRICIDAD"].iter_rows(max_col=10) if isinstance(r[1].value, date)]
+            with closing(load_workbook(snapshot, data_only=False)) as formulas:
+                tab = formulas["ELECTRICIDAD"]
+                for row in tab.iter_rows(max_col=10):
+                    if str(row[1].value).startswith("Suma"):
+                        print("FORMULA",label,row[3].coordinate,row[3].value,row[4].value,row[7].value,flush=True)
+                    if str(row[0].value) in ("2025","2026"):
+                        print("EJERCICIO",label,row[0].coordinate,row[0].value,flush=True)
+            assert cells, "Sin filas eléctricas"
+            print("AUDITORIA EXCEL", label, cells, flush=True)
+            assert label in valid and (sum(c[4] for c in cells), sum(c[7] for c in cells)) == valid[label], cells
+            results.append(dict(excel=label, rows=cells))
+            break
+    else:
+        gui.capture(dialog, "sin-excel-" + label)
+        print("SIN CAMBIOS", label, book.is_file(), before, flush=True)
+        print("SIN EXCEL NUEVO", label, flush=True)
+        assert label not in valid, label
+    gui.win32gui.PostMessage(dialog, gui.win32con.WM_CLOSE, 0, 0)
+    gui.wait(lambda: not gui.win32gui.IsWindow(dialog), "cierre del histórico")
+
+
 if __name__ == "__main__":
-    if os.environ.get("QA_ABONOS"):
+    if os.environ.get("QA_PERIODOS"):
+        inspeccionar_periodos()
+    elif os.environ.get("QA_ABONOS"):
         inspeccionar_abonos()
     else:
         run()
         env = dict(os.environ, QA_ABONOS="1", REGULARIZACIONES_HOME=str(gui.HOME.with_name("perfil-abonos")))
+        subprocess.run([sys.executable, __file__], env=env, check=True)
+        env = dict(os.environ, QA_PERIODOS="1", REGULARIZACIONES_HOME=str(gui.HOME.with_name("perfil-periodos")))
         subprocess.run([sys.executable, __file__], env=env, check=True)

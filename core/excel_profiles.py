@@ -132,11 +132,14 @@ def format_invoice_dates(sheet, table: Mapping[str, Any]) -> None:
 
 
 def write_invoice_period_days(cell, start: str, end: str, first: int, last: int) -> None:
-    """Días transcurridos entre la primera y la última fecha de suministro."""
+    """Cuenta una vez cada fecha cubierta, incluso con huecos y filas desordenadas."""
     starts = f"{start}{first}:{start}{last}"
     ends = f"{end}{first}:{end}{last}"
+    # Una posición por día, no por factura. COUNTIFS>0 evita duplicar los solapes.
+    days = f'ROW(INDIRECT("A"&MIN({starts})&":A"&MAX({ends})))'
+    covered = f'COUNTIFS({starts},">0",{starts},"<="&{days},{ends},">="&{days})'
     cell.value = (f'=IF(AND(COUNT({starts}),COUNT({ends})),'
-                  f'MAX({ends})-MIN({starts}),"")')
+                  f'SUMPRODUCT(--({covered}>0)),"")')
     if is_date_format(cell.number_format):
         cell.number_format = "0"
 

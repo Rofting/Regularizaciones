@@ -2981,6 +2981,21 @@ if __name__ == "__main__":
                             "SELECT code,message FROM review_issues WHERE status='open'")])))
                 set_case_status(con, case_id, "ready_for_calculation")
                 con.commit()
+                start, end, supplier = con.execute(
+                    "SELECT fecha_inicio,fecha_fin,proveedor FROM facturas WHERE num_factura='G-1'").fetchone()
+                con.execute("UPDATE facturas SET cups_o_referencia=? WHERE num_factura='G-1'", (point,))
+                con.commit()
+                trial = dict(kind="GAS", point=point, provider=supplier, cadence="Mensual", starts=start)
+                inventory.save(con, community, **trial, ends="15/09/2025")
+                try:
+                    generate_official_excel(con, output_root=root, **args)
+                except ExportBlockedError as exc:
+                    if "fuera de vigencia" not in str(exc):
+                        raise
+                    inventory_report["baja_parcial"] = str(exc)
+                else:
+                    raise RuntimeError("Reparto generado con baja parcial")
+                inventory.save(con, community, **trial, ends=end, original=inventory.entries(con, community)[0])
                 result = generate_official_excel(con, output_root=root, **args)
                 calculate_case_distribution(con, **args)
                 set_case_status(con, case_id, "calculated")

@@ -159,6 +159,7 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
     contracts = entries(con, case['id_comunidad'])
     if contracts:
         snapshot['inventory'] = contracts
+    snapshot['cross_period'] = previous_overlaps(con, case['id_comunidad'], case['id_periodo'])
     signature = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
     reviews = _read(con, case, f'coherence_reviews:{case_id}', [])
     if not isinstance(reviews, list):
@@ -299,6 +300,27 @@ def _point(row):
     return normalize_cups(value) or normalise_cups(value)
 
 
+def previous_overlaps(con, community, period):
+    """Asigna la revisión al ejercicio posterior y conserva ambas facturas."""
+    pairs = con.execute("""
+        SELECT f.id_factura,g.id_factura,p.nombre
+        FROM facturas f JOIN periodos current ON current.id_periodo=f.id_periodo
+        JOIN periodos p ON p.id_comunidad=f.id_comunidad AND p.fecha_inicio<current.fecha_inicio
+        JOIN facturas g ON g.id_periodo=p.id_periodo AND g.id_comunidad=f.id_comunidad
+             AND g.tipo_suministro=f.tipo_suministro
+        WHERE f.id_comunidad=? AND f.id_periodo=? AND f.tipo_suministro IN ('GAS','ELECTRICIDAD','AGUA')
+          AND g.fecha_inicio<f.fecha_fin AND f.fecha_inicio<g.fecha_fin
+        ORDER BY f.id_factura,g.id_factura""", (community, period)).fetchall()
+    result = []
+    for current, other, name in pairs:
+        a, b = [dict(con.execute("SELECT * FROM facturas WHERE id_factura=?", (ident,)).fetchone())
+                for ident in (current, other)]
+        if _point(a) and _point(b) and _point(a) != _point(b):
+            continue
+        result.append((name, a, b))
+    return result
+
+
 def _missing_points(con, community, period, first, last, rows):
     """Solo CUPS documentados y con actividad en un ejercicio anterior comparable."""
     from case_year_comparison import comparable_interval
@@ -359,9 +381,9 @@ def _coverage(rows, first, last):
             requires_review = len(points) > 1
             for start, end in [*sorted(intervals), (last + timedelta(days=1), last)]:
                 days = (start - covered_until).days
-                if days >= threshold:
+                internal = covered_until > first and start <= last
+                if days > 0 and (internal or established or days >= threshold):
                     # Un único recibo en un alta parcial no demuestra por sí solo un año de actividad.
-                    internal = covered_until > first and start <= last
                     if internal or days <= 45 or established:
                         requires_review = True
                     gaps.append(f'del {covered_until:%d/%m/%Y} al {start - timedelta(days=1):%d/%m/%Y}')
@@ -556,6 +578,14 @@ def supply_findings(con, community, period, *, notes=None):
         contracts = supply_inventory.entries(con, community)
         managed = {(c['kind'], c['point']) for c in contracts if c['starts'] <= info[2]}
         unmanaged = [r for r in rows if (r['tipo_suministro'], _point(r)) not in managed]
+        for name, a, b in previous_overlaps(con, community, period):
+            start = max(a['fecha_inicio'], b['fecha_inicio'])
+            end = min(a['fecha_fin'], b['fecha_fin'])
+            add(f"cross:{a['id_factura']}:{b['id_factura']}",
+                f"Posible solape entre ejercicios · {a['tipo_suministro']} · "
+                f"{_point(a) or _point(b) or 'punto sin identificar'} · "
+                f"{a['num_factura'] or a['id_factura']} y {b['num_factura'] or b['id_factura']} "
+                f"del ejercicio {name} coinciden de {start} a {end}. Verifica ambos recibos.", [a, b])
         for key, message, basis in supply_inventory.checks(contracts, rows, first, last):
             add(key, message, basis)
         for kind, point, basis, message in _missing_points(con, community, period, first, last, rows):

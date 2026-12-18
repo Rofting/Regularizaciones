@@ -278,8 +278,8 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
     ws[f"B{fila}"] = _fecha_excel(f.get("fecha_factura"))
     ws[f"B{fila}"].number_format = "DD/MM/YYYY"
 
-    # Col C: días (fórmula =F-D)
-    ws[f"C{fila}"] = f"=F{fila}-D{fila}"
+    # Col C: días cubiertos, incluidos ambos extremos
+    ws[f"C{fila}"] = f'=IF(COUNT(D{fila},F{fila})=2,F{fila}-D{fila}+1,"")'
 
     # Col D: fecha inicio
     ws[f"D{fila}"] = _fecha_excel(f.get("fecha_inicio"))
@@ -348,7 +348,7 @@ def _escribir_fila_gas(ws, fila: int, factura: dict, es_primera_del_bloque: bool
 def _escribir_fila_suma_gas(ws, fila_suma: int, fila_ini: int, fila_fin: int):
     """Escribe la fila 'Suma ….' de un bloque GAS."""
     ws[f"B{fila_suma}"] = "Suma …."
-    ws[f"C{fila_suma}"] = f"=SUM(C{fila_ini}:C{fila_fin})"
+    write_invoice_period_days(ws[f"C{fila_suma}"], "D", "F", fila_ini, fila_fin)
     ws[f"H{fila_suma}"] = f"=SUM(H{fila_ini}:H{fila_fin})"
     ws[f"I{fila_suma}"] = f"=SUM(I{fila_ini}:I{fila_fin})"
     ws[f"J{fila_suma}"] = f"=SUM(J{fila_ini}:J{fila_fin})"

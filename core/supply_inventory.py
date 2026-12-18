@@ -62,11 +62,30 @@ def save(con, community, *, kind, point, provider, cadence, starts, ends="", ori
 def _provider(value):
     import unicodedata
     value = unicodedata.normalize("NFKD", str(value or "")).casefold()
-    return "".join(c for c in value if c.isalnum())
+    key = "".join(c for c in value if c.isalnum())
+    # Solo equivalencias conocidas del emisor. Energía XXI es otra entidad.
+    if key in {"endesa", "endesaenergia", "endesaenergiasa", "endesaenergiasaunipersonal",
+               "endesaenergiaelectricidadformatogeneral", "endesaenergialuzcomunidadmercadolibre"}:
+        return "endesaenergia"
+    return key
 
 
 def checks(contracts, rows, first, last):
     from case_coherence import _point
+    previous = {}
+    for c in sorted(contracts, key=lambda item: item['starts']):
+        key = c['kind'], c['point']
+        old = previous.get(key)
+        previous[key] = c
+        if not old or not old['ends']:
+            continue
+        left = date.fromisoformat(old['ends'])
+        right = date.fromisoformat(c['starts'])
+        if (right - left).days > 1 and first <= right <= last:
+            yield (f"transition:{old['supply_id']}:{c['supply_id']}",
+                   f"{key[0]} · {key[1]} · Sin contrato del {left + timedelta(days=1):%d/%m/%Y} "
+                   f"al {right - timedelta(days=1):%d/%m/%Y} entre {old['provider']} y {c['provider']}. "
+                   "Confirma la interrupción o revisa las fechas de alta y baja.", [])
     for row in rows:
         kind, point = row["tipo_suministro"], _point(row)
         known = [c for c in contracts if (c["kind"], c["point"]) == (kind, point)
@@ -74,10 +93,11 @@ def checks(contracts, rows, first, last):
         if not known:
             continue
         a, b = str(row["fecha_inicio"]), str(row["fecha_fin"])
-        if not any(c["starts"] <= b and (not c["ends"] or c["ends"] >= a) for c in known):
+        if not any(c["starts"] <= a and (not c["ends"] or c["ends"] >= b) for c in known):
+            limits = ", ".join(f"{c['provider']} ({c['starts']} a {c['ends'] or 'en vigor'})" for c in known)
             yield (f"outside:{row['id_factura']}",
                    f"{kind} · {point} · {row['num_factura']} · {a} a {b} fuera de vigencia. "
-                   "Revisa las altas y bajas del inventario.", [row])
+                   f"Revisa si todo el período está cubierto por el contrato de {limits}.", [row])
     for contract in contracts:
         start = max(first, date.fromisoformat(contract["starts"]))
         end = min(last, date.fromisoformat(contract["ends"])) if contract["ends"] else last
@@ -100,7 +120,7 @@ def checks(contracts, rows, first, last):
                     others.add(str(row["proveedor"] or "sin proveedor"))
                     continue
                 periods.append((max(start, a), min(end, b)))
-        threshold = CADENCES[cadence]
+        threshold = None if cadence == "Irregular" else 1
         gaps = []
         if not periods:
             gaps.append((start, end))

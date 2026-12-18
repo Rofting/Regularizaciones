@@ -598,6 +598,9 @@ def _input_hash(
             ORDER BY f.id_factura,e.field_name,e.value""", (case["id_comunidad"], period_id))
     if adjustments:
         payload['adjustments'] = adjustments
+    cross_period = case_coherence.previous_overlaps(connection, case["id_comunidad"], period_id)
+    if cross_period:
+        payload["cross_period"] = cross_period
     from supply_inventory import entries
     inventory = entries(connection, case["id_comunidad"])
     if inventory:

@@ -236,7 +236,48 @@ class CaseCoherenceTest(unittest.TestCase):
         self.assertEqual(1, len(gaps))
         self.assertIn('01/02/2026 al 28/02/2026', gaps[0].message)
         self.connection.execute("UPDATE facturas SET fecha_inicio='2026-02-02' WHERE num_factura='G-2'")
+        self.assertTrue(any('01/02/2026 al 01/02/2026' in item.message for item in self.report().pending))
+        self.connection.execute("UPDATE facturas SET fecha_inicio='2026-02-01' WHERE num_factura='G-2'")
         self.assertFalse(any(':gap:' in item.key for item in self.report().pending))
+
+    def test_overlap_with_previous_exercise_needs_review_and_tracks_changes(self):
+        db = self.connection
+        old = db.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+            VALUES (?,'Anterior','2024-09-01','2025-08-31')""",(self.community_id,)).lastrowid
+        db.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,num_factura,
+                    cups_o_referencia,fecha_inicio,fecha_fin,importe_total)
+                    VALUES (?,?,'GAS','ANTES','SINTETICO','2025-08-01','2025-08-31',100)""",
+                    (self.community_id,old))
+        db.execute("UPDATE facturas SET fecha_inicio='2025-08-15' WHERE num_factura='G-1'")
+        db.commit()
+        item, = [f for f in self.report().pending if ':cross:' in f.key]
+        case_coherence.accept_supply(db, self.community_id, item, "Lecturas distintas verificadas")
+        self.assertFalse(any(':cross:' in f.key for f in self.report().pending))
+        db.execute("UPDATE facturas SET importe_total=108 WHERE num_factura='ANTES'")
+        self.assertTrue(any(':cross:' in f.key for f in self.report().pending))
+        db.execute("UPDATE facturas SET cups_o_referencia='OTRO' WHERE num_factura='ANTES'")
+        self.assertFalse(any(':cross:' in f.key for f in self.report().pending))
+        db.execute("UPDATE facturas SET cups_o_referencia='SINTETICO',fecha_fin='2025-08-15' WHERE num_factura='ANTES'")
+        self.assertFalse(any(':cross:' in f.key for f in self.report().pending))
+
+    def test_alias_provider_gap_and_partial_validity(self):
+        from datetime import date
+        import supply_inventory as inv
+        self.assertNotEqual(inv._provider("Endesa"), inv._provider("Energía XXI"))
+        self.assertNotEqual(inv._provider("Endesa"), inv._provider("Taller Endesa"))
+        point = 'ES' + '1'*16 + 'ZZ'
+        contract = dict(supply_id=1,kind='ELECTRICIDAD', point=point, provider='Endesa',
+                        starts='2026-01-01', ends='2026-01-31', cadence='Mensual')
+        row = dict(id_factura=1, num_factura='F1', tipo_suministro='ELECTRICIDAD', cups_o_referencia=point,
+                   proveedor='Endesa Energía — Electricidad (formato general)', fecha_inicio='2026-01-01',
+                   fecha_fin='2026-01-31')
+        def check():
+            return [msg for _, msg, _ in inv.checks([contract], [row], date(2026,1,1), date(2026,12,31))]
+        self.assertEqual([],check())
+        row['fecha_fin']='2026-01-11'
+        self.assertIn('12/01/2026 al 31/01/2026',check()[0])
+        contract['ends']='2026-01-10'
+        self.assertIn('fuera de vigencia',check()[0])
 
     def test_complete_second_cups_cannot_cover_first(self):
         self.duplicate(cups='OTRO')
