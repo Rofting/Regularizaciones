@@ -2971,6 +2971,7 @@ if __name__ == "__main__":
                 for file in ("cargo.pdf", "abono.pdf"):
                     path = Path.cwd() / file
                     analysis = analyse_pdf_pipeline(path, connection=con, community_code="658", provider_registry=registry)
+                    con.commit()  # Finalizar la caché antes del registro transaccional del documento.
                     add_analysed_document_to_case(con, case_id, source_path=path, archive_root=root / "archivo",
                                                  analysis=analysis)
                     con.commit()
