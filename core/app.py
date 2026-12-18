@@ -2972,7 +2972,7 @@ if __name__ == "__main__":
                                 "(SELECT id_factura FROM facturas WHERE num_factura='E-1')")
                     con.execute("DELETE FROM facturas WHERE num_factura='E-1'")
                     con.commit()
-                for file in ("cargo.pdf", "abono.pdf"):
+                for file in (("cargo.pdf", "abono.pdf", "abono2.pdf") if partial else ("cargo.pdf", "abono.pdf")):
                     path = Path.cwd() / file
                     analysis = analyse_pdf_pipeline(path, connection=con, community_code="658", provider_registry=registry)
                     con.commit()  # Finalizar la caché antes del registro transaccional del documento.
@@ -3002,6 +3002,43 @@ if __name__ == "__main__":
                     for item in findings:
                         if item.key.startswith(("adjustment:", "overlap:")):
                             case_coherence.accept_supply(con, community, item, "Abono del 50 % verificado en PDF de ensayo")
+                    from excel_export_service import supply_review
+                    cases = inventory_report["casos31"] = {}
+                    with closing(sqlite3.connect(":memory:")) as audit:
+                        con.backup(audit)
+                        audit.row_factory = sqlite3.Row
+                        def verify(name, token, hard=True):
+                            errors = supply_review(audit, community, period)
+                            matches = [f for f in case_coherence.supply_findings(audit, community, period)
+                                       if token in f.message and not f.accepted and f.can_accept != hard]
+                            if not matches or not any(token in msg for msg in errors):
+                                raise RuntimeError(str((name, errors)))
+                            cases[name] = matches[0].message
+                            audit.rollback()
+                        audit.execute("""UPDATE facturas SET importe_total=CASE num_factura
+                            WHEN 'AB20250902' THEN -70 ELSE -60 END WHERE importe_total<0""")
+                        verify("acumulado", "Exceso de 9.00")
+                        audit.execute("UPDATE facturas SET num_factura='ab20250902' WHERE num_factura='AB20250903'")
+                        verify("duplicado", "Documento duplicado")
+                        audit.execute("""UPDATE extraction_candidates SET value='AB20250902'
+                            WHERE field_name='ajuste_original' AND value='EN20250901'""")
+                        verify("cadena", "Cadena inválida")
+                        audit.execute("""UPDATE extraction_candidates SET value='AB20250902'
+                            WHERE field_name='ajuste_original' AND value='EN20250901'""")
+                        verify("ciclo", "Referencia circular")
+                        audit.execute("""UPDATE facturas SET importe_total=-96.8,termino_fijo=-16,
+                            termino_variable=-64,consumo_total=-96 WHERE num_factura='AB20250903'""")
+                        verify("anulacion", "Sin factura de sustitución", False)
+                        older = audit.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
+                            VALUES (?,'QA anterior 31','2024-09-01','2025-08-31')""",(community,)).lastrowid
+                        audit.execute("""UPDATE facturas SET id_periodo=?,fecha_factura='2025-08-31'
+                            WHERE num_factura IN ('EN20250901','AB20250902')""",(older,))
+                        audit.execute("""UPDATE facturas SET fecha_inicio='2025-08-01',fecha_fin='2025-08-30'
+                            WHERE tipo_suministro='ELECTRICIDAD'""")
+                        audit.commit()
+                        verify("entre ejercicios", "Ajuste entre ejercicios", False)
+                        audit.execute("UPDATE facturas SET importe_total=-100 WHERE num_factura='AB20250903'")
+                        verify("exceso entre ejercicios", "Exceso de 3.20")
                 else:
                     # E-1 sustituye el cargo, con importe y consumo rectificados.
                     con.execute("""UPDATE facturas SET cups_o_referencia=?, proveedor=(

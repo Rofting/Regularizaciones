@@ -118,9 +118,14 @@ def check_water(exe, partial=False):
                 f"Energía {sign}80,00 €", f"Base imponible: {sign}100,00 EUR", f"IVA: {sign}21,00 EUR",
                 f"TOTAL FACTURA: {sign}121,00 EUR", ref]
             if partial and sign:
-                lines[8:] = ["Consumo total −60 kWh", "Potencia −10,00 €", "Energía −40,00 €",
-                             "Base imponible: −50,00 EUR", "IVA: −10,50 EUR",
-                             "TOTAL FACTURA: −60,50 EUR", ref]
+                second = lines[:8] + ["Consumo total −36 kWh", "Potencia −6,00 €", "Energía −24,00 €",
+                             "Base imponible: −30,00 EUR", "IVA: −6,30 EUR", "TOTAL FACTURA: −36,30 EUR", ref]
+                second[4] = "Número de factura: AB20250903"
+                second[5] = "Fecha de factura: 10/10/2025"
+                write_pdf(fixture.root / "abono2.pdf", [second])
+                lines[8:] = ["Consumo total −24 kWh", "Potencia −4,00 €", "Energía −16,00 €",
+                             "Base imponible: −20,00 EUR", "IVA: −4,20 EUR",
+                             "TOTAL FACTURA: −24,20 EUR", ref]
             print("PDF ENSAYO", lines, flush=True)
             write_pdf(fixture.root / (file + ".pdf"), [lines])
         root = fixture.root / "ensayo-agua"
@@ -181,8 +186,10 @@ def check_water(exe, partial=False):
             energy = [[book["ELECTRICIDAD"][f"{col}{row}"].value for col in "EFGH"] for row in (10, 11, 12)]
             print("ABONO EXCEL kWh fijo variable total", energy, flush=True)
             if partial:
-                assert energy[:2] == [[120,24.2,96.8,121],[-60,-12.1,-48.4,-60.5]], energy
-                assert not any(energy[2]), energy
+                assert [[round(v,2) for v in r] for r in energy] == [
+                    [120,24.2,96.8,121],[-24,-4.84,-19.36,-24.2],[-36,-7.26,-29.04,-36.3]], energy
+                for name, result in report["inventory"]["casos31"].items():
+                    print("CONTROL 31", name, result, flush=True)
             else:
                 assert energy == [[250,25,75,100],[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]], energy
             water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]

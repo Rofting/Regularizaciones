@@ -163,6 +163,28 @@ class CaseCoherenceTest(unittest.TestCase):
         self.connection.execute("UPDATE facturas SET proveedor='Otro',consumo_total=-500 WHERE num_factura='AB-1'")
         self.assertTrue(any('proveedor no coincide' in item for item in errors()))
 
+    def test_adjustment_chain_across_periods(self):
+        def row(i, number, amount, period=1):
+            return dict(id_factura=i, num_factura=number, importe_total=amount, ejercicio=str(period),
+                        id_periodo=period, tipo_suministro='GAS', proveedor='Gas QA', cups_o_referencia='P1',
+                        fecha_inicio='2025-01-01', fecha_fin='2025-01-31', consumo_total=amount,
+                        termino_fijo=0, termino_variable=amount, unidad_consumo='kWh')
+        rows = [row(1,'F1',121),row(2,'A1',-70),row(3,'A2',-51,2),row(4,'R1',100,2),row(5,'A3',-100,2)]
+        links = {i: {'ajuste_original':{n}} for i,n in [(2,'F1'),(3,'F1'),(4,'F1'),(5,'R1')]}
+        issues = []
+        def check():
+            issues.clear()
+            return case_coherence._check_groups(rows, links, 2, lambda *args: issues.append(args), [])
+        _, cancelled, _, _ = check()
+        self.assertTrue({1,2,3}.issubset(cancelled))
+        self.assertTrue(any("entre ejercicios" in item[1] for item in issues))
+        rows[2]['importe_total'] = -60
+        check()
+        self.assertTrue(any("Exceso de 9.00" in item[1] and not item[-1] for item in issues))
+        links[4]['ajuste_original'] = {'A3'}
+        check()
+        self.assertTrue(any("circular" in item[1] and not item[-1] for item in issues))
+
     def test_credit_signs_and_breakdown(self):
         import invoice_extractors as reader
         from lector_pdf import extraer_datos_factura

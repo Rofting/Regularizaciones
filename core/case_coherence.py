@@ -159,6 +159,7 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
     contracts = entries(con, case['id_comunidad'])
     if contracts:
         snapshot['inventory'] = contracts
+    snapshot['adjustments'] = adjustment_history(con, case['id_comunidad'], case['id_periodo'])
     snapshot['cross_period'] = previous_overlaps(con, case['id_comunidad'], case['id_periodo'])
     signature = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
     reviews = _read(con, case, f'coherence_reviews:{case_id}', [])
@@ -394,6 +395,151 @@ def _coverage(rows, first, last):
                     f'No hay facturas de {supply}{label} ' + ' ni '.join(gaps) + '.')
 
 
+def _ref(value):
+    return ''.join(str(value or '').upper().split())
+
+
+def adjustment_context(con, community, period):
+    """Movimientos emitidos hasta este ejercicio. No reabrir ejercicios cerrados por cargos futuros."""
+    rows = con.execute("""SELECT f.*, p.nombre AS ejercicio FROM facturas f
+        JOIN periodos p ON p.id_periodo=f.id_periodo AND p.id_comunidad=f.id_comunidad
+        WHERE f.id_comunidad=? AND (p.id_periodo=? OR p.fecha_inicio <
+            (SELECT fecha_inicio FROM periodos WHERE id_periodo=?))
+        ORDER BY f.id_factura""", (community, period, period)).fetchall()
+    links = {}
+    for ident, field, value in con.execute("""
+            SELECT a.id_factura,e.field_name,e.value FROM facturas f
+            JOIN archivos_procesados a ON a.id_factura=f.id_factura
+            JOIN extraction_candidates e ON a.nombre_archivo='source_document:' || e.id_document
+            WHERE f.id_comunidad=? AND a.resultado='ok'
+              AND e.validation_status='validated' AND e.field_name IN ('ajuste_original','ajuste_tipo')
+            """, (community,)):
+        links.setdefault(ident, {}).setdefault(field, set()).add(value)
+    return rows, links
+
+
+def adjustment_history(con, community, period):
+    rows, links = adjustment_context(con, community, period)
+    numbers = set()
+    def related(r):
+        refs = links.get(r['id_factura'], {}).get('ajuste_original', ())
+        return {(r['tipo_suministro'], _ref(v)) for v in [r['num_factura'], *refs] if _ref(v)}
+    for r in rows:
+        if r['id_periodo'] == period and (r['id_factura'] in links or (r['importe_total'] or 0) < 0):
+            numbers.update(related(r))
+    result = []
+    remaining = [r for r in rows if r['id_periodo'] != period]
+    while numbers:
+        connected = [r for r in remaining if numbers & related(r)]
+        if not connected:
+            break
+        for r in connected:
+            numbers.update(related(r))
+            remaining.remove(r)
+            result.append((dict(r), {k: sorted(v) for k,v in links.get(r['id_factura'], {}).items()}))
+    return result
+
+
+def _check_groups(rows, links, period, add, notes):
+    from supply_inventory import _provider
+    def references(r):
+        return {_ref(v) for v in links.get(r['id_factura'], {}).get('ajuste_original', ()) if _ref(v)}
+
+    def key(r, number):
+        return r['tipo_suministro'], _provider(r['proveedor']), _ref(number)
+
+    index, parents, groups = {}, {}, {}
+    handled, cancelled, pairs = set(), set(), []
+    for r in rows:
+        if _ref(r['num_factura']):
+            index.setdefault(key(r, r['num_factura']), []).append(r)
+    for r in rows:
+        ident = r['id_factura']
+        refs = references(r)
+        current = r['id_periodo'] == period
+        copies = index.get(key(r, r['num_factura']), [])
+        if current and len(copies) > 1 and (r['importe_total'] < 0 or ident in links):
+            add(f"duplicate:{ident}", f"Documento duplicado {r['num_factura']} · {r['proveedor']}. "
+                "Corrige el registro repetido antes de repartir.", copies, False)
+        if not refs:
+            continue
+        candidates = [old for ref in sorted(refs) for old in index.get(key(r, ref), ())]
+        if len(refs) != 1 or len(candidates) > 1:
+            if current:
+                add(f"ambiguous:{ident}", f"{r['num_factura']} · Referencia original ambigua.", [r,*candidates], False)
+            continue
+        if not candidates:
+            continue
+        old = candidates[0]
+        oid = old['id_factura']
+        parents[ident] = old
+        if current and (oid == ident or old['importe_total'] <= 0):
+            add(f"chain:{ident}", f"{r['num_factura']} · Cadena inválida: la referencia debe ser una factura positiva.",
+                [r,old], False)
+        if r['importe_total'] < 0:
+            groups.setdefault(oid, []).append(r)
+    for row in rows:
+        ident = row['id_factura']
+        if row['id_periodo'] != period or ident not in parents:
+            continue
+        path, seen, node = [], set(), row
+        while node['id_factura'] in parents:
+            if node['id_factura'] in seen:
+                add(f"cycle:{ident}", f"{row['num_factura']} · Referencia circular entre rectificaciones.", path, False)
+                break
+            seen.add(node['id_factura'])
+            path.append(node)
+            node = parents[node['id_factura']]
+
+    for oid, credits in groups.items():
+        original = parents[credits[0]['id_factura']]
+        basis = [original, *credits]
+        current = [r for r in credits if r['id_periodo'] == period]
+        total = _number(original['importe_total'])
+        amount = -sum(_number(r['importe_total']) for r in credits)
+        cross = original['id_periodo'] != period
+        label = f"{original['num_factura']} ({original['ejercicio']}) · " + ', '.join(str(r['num_factura']) for r in credits)
+        if total <= 0 or (not current and not any(
+                r['id_periodo'] == period and parents.get(r['id_factura']) is original for r in rows)):
+            continue
+        if amount > total:
+            if current:
+                add(f"excess:{current[0]['id_factura']}", f"{label} · Abonos acumulados {amount:.2f} € sobre "
+                    f"{total:.2f} €. Exceso de {amount-total:.2f} €. Corrige los abonos.", basis, False)
+            continue
+        if len(credits) == 1 and not cross:
+            continue
+        valid = all(_point(r) and _point(r) == _point(original) and
+                    r['fecha_inicio'] and r['fecha_fin'] and
+                    all(r[k] == original[k] for k in ('fecha_inicio','fecha_fin')) and
+                    normalise_unit(r['unidad_consumo']) and
+                    normalise_unit(r['unidad_consumo']) == normalise_unit(original['unidad_consumo'])
+                    for r in credits)
+        fields = ('consumo_total','termino_fijo','termino_variable')
+        valid = valid and all(r[k] is not None for r in basis for k in fields)
+        if valid:
+            net = [sum(_number(r[k]) for r in basis) for k in fields]
+            valid = all(_number(r['consumo_total']) <= 0 for r in credits) and net[0] >= 0
+            if amount == total:
+                valid = valid and not any(net)
+        if not valid:
+            if current:
+                add(f"group:{current[0]['id_factura']}", f"{label} · Revisa punto, fechas, consumo y desglose acumulado.",
+                    basis, False)
+            continue
+        handled.update(r['id_factura'] for r in current)
+        if amount == total:
+            cancelled.update(r['id_factura'] for r in basis)
+            if current:
+                pairs.append(tuple(basis))
+                notes.append(f"{label} se anulan entre sí (abono íntegro).")
+        if current and (cross or amount < total):
+            prefix = "Ajuste entre ejercicios. " if cross else ""
+            add(f"adjustment:{current[0]['id_factura']}", f"{label} · {prefix}Revisa el importe acumulado "
+                f"{amount:.2f} € de {total:.2f} €. Restan {total-amount:.2f} €.", basis)
+    return handled, cancelled, pairs, parents
+
+
 def _invoice_checks(con, community, period, rows, notes, approved):
     """Los dos libros deben revisar las mismas facturas y las mismas decisiones."""
     result = []
@@ -408,15 +554,8 @@ def _invoice_checks(con, community, period, rows, notes, approved):
         fingerprint = _fingerprint(key, message, basis)
         result.append(Finding(key, message, can_accept, can_accept and fingerprint in approved, fingerprint))
 
-    adjustments = {}
-    for ident, field, value in con.execute("""
-            SELECT a.id_factura,e.field_name,e.value FROM facturas f
-            JOIN archivos_procesados a ON a.id_factura=f.id_factura
-            JOIN extraction_candidates e ON a.nombre_archivo='source_document:' || e.id_document
-            WHERE f.id_comunidad=? AND f.id_periodo=? AND a.resultado='ok'
-              AND e.validation_status='validated' AND e.field_name IN ('ajuste_original','ajuste_tipo')
-            """, (community, period)):
-        adjustments.setdefault(ident, {}).setdefault(field, set()).add(value)
+    history, adjustments = adjustment_context(con, community, period)
+    handled, cancelled, pairs, parents = _check_groups(history, adjustments, period, add, notes)
     dated = []
     for row in rows:
         try:
@@ -431,13 +570,13 @@ def _invoice_checks(con, community, period, rows, notes, approved):
             return False
         return _number(a[field]) + _number(b[field]) == 0
 
-    cancelled = set()
-    pairs = []
     dated_ids = {row['id_factura'] for row, _, _ in dated}
     # Resolver primero los abonos, aunque la factura sustitutiva se importara antes.
     credits_first = sorted(rows, key=lambda row: row['importe_total'] >= 0)
     for credit in credits_first:
         cid = credit['id_factura']
+        if cid in handled:
+            continue
         info = adjustments.get(cid, {})
         refs = info.get('ajuste_original', set())
         kind = info.get('ajuste_tipo', set())
@@ -445,6 +584,8 @@ def _invoice_checks(con, community, period, rows, notes, approved):
             continue
         originals = [r for r in rows if r['num_factura'] in refs and r['id_factura'] != cid
                      and r['tipo_suministro'] == credit['tipo_suministro']]
+        if cid in parents:
+            originals = [parents[cid]]
         number = credit['num_factura'] or cid
         label = f"{credit['tipo_suministro']} · {number} · original {', '.join(sorted(refs)) or 'sin identificar'}"
         if 'rectificativa' in kind and credit['importe_total'] >= 0:
@@ -452,6 +593,9 @@ def _invoice_checks(con, community, period, rows, notes, approved):
                 old = originals[0]
                 if (old['proveedor'] == credit['proveedor'] and _point(old) == _point(credit)
                         and old['fecha_inicio'] == credit['fecha_inicio'] and old['fecha_fin'] == credit['fecha_fin']):
+                    if old['id_periodo'] != period:
+                        add(f"adjustment:{cid}", f"{label}. Sustituye una factura de {old['ejercicio']}. "
+                            "Confirma la imputación entre ejercicios.", [credit, old])
                     continue
             add(f"adjustment:{cid}", f"{label}. Rectificativa pendiente. Comprueba qué factura sustituye "
                 "antes de sumar los importes.", [credit, *originals], not originals)
@@ -532,7 +676,9 @@ def _coverage_rows(rows, pairs):
 
 def _uncovered_cancellations(pairs, active):
     # Incluso sin inventario ni recibos vecinos, la anulación deja un tramo que revisar.
-    for original, credit in pairs:
+    for original, *credits in pairs:
+        credit = credits[0]
+        numbers = ', '.join(str(r['num_factura']) for r in credits)
         if not _is_metered(original):
             continue
         kind, point = original['tipo_suministro'], _point(original)
@@ -542,7 +688,7 @@ def _uncovered_cancellations(pairs, active):
         except (ValueError, TypeError):
             continue
         intervals = []
-        basis = [original, credit]
+        basis = [original, *credits]
         for row in active:
             if (row['tipo_suministro'], _point(row)) != (kind, point) or not row['importe_total']:
                 continue
@@ -566,7 +712,7 @@ def _uncovered_cancellations(pairs, active):
         if gaps:
             dates = ' ni '.join(f'del {a:%d/%m/%Y} al {b:%d/%m/%Y}' for a, b in gaps)
             yield (f"cancelled:{original['id_factura']}:{credit['id_factura']}",
-                   f"{kind} · {point} · {original['num_factura']} anulada por {credit['num_factura']}. "
+                   f"{kind} · {point} · {original['num_factura']} anulada por {numbers}. "
                    f"Sin factura de sustitución {dates}. Incorpórala o justifica la ausencia.", basis)
 
 
