@@ -204,7 +204,6 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
                 notes.append(f'Coeficientes: suma {total}; ' + ('porcentajes comprobados.' if settings['coefficient_mode'] == 'percent'
                              else 'pesos relativos normalizados por su suma para repartir.'))
 
-    dated = []
     for invoice in invoices:
         try:
             start, end = (date.fromisoformat(str(invoice[k])) for k in ('fecha_inicio', 'fecha_fin'))
@@ -223,7 +222,6 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
                     f'empieza y termina el {start}. Confirma que es un servicio puntual o corrige el período.',
                     basis=(invoice,))
             continue
-        dated.append((invoice, start, end))
     for invoice in invoices:
         try:
             fixed, variable, total = (_number(invoice[k] or 0) for k in ('termino_fijo', 'termino_variable', 'importe_total'))
@@ -239,53 +237,6 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
                 f'término fijo + variable = {components} € y total = {total} €. La diferencia es mayor que '
                 'los impuestos habituales; revisa el desglose en la factura. El Excel reparte el total '
                 'entre fijo y variable en proporción a ese desglose.')
-    # Una factura y su abono íntegro (mismo suministro, mismo período, importe
-    # opuesto) se anulan entre sí: no son un duplicado que revisar y dejan sitio
-    # a la factura rectificada que las sustituye.
-    cancelled: set[int] = set()
-    for index, (first, start, end) in enumerate(dated):
-        if first['id_factura'] in cancelled:
-            continue
-        for second, other_start, other_end in dated[index + 1:]:
-            if second['id_factura'] in cancelled or (start, end) != (other_start, other_end):
-                continue
-            if first['tipo_suministro'] != second['tipo_suministro']:
-                continue
-            a, b = (normalise_cups(r['cups_o_referencia']) for r in (first, second))
-            if a and b and a != b:
-                continue
-            try:
-                one, two = (_number(r['importe_total'] or 0) for r in (first, second))
-            except ValueError:
-                continue
-            if one and one + two == 0:
-                cancelled.update((first['id_factura'], second['id_factura']))
-                notes.append(
-                    f'{first["num_factura"] or first["id_factura"]} y '
-                    f'{second["num_factura"] or second["id_factura"]} de {first["tipo_suministro"]} '
-                    'se anulan entre sí (factura y abono íntegro): no cuentan como solape.')
-                break
-    dated = [item for item in dated if item[0]['id_factura'] not in cancelled]
-    for index, (first, start, end) in enumerate(dated):
-        for second, other_start, other_end in dated[index + 1:]:
-            if first['tipo_suministro'] != second['tipo_suministro']:
-                continue
-            a, b = (normalise_cups(r['cups_o_referencia']) for r in (first, second))
-            if a and b and a != b:
-                continue
-            if not _is_metered(first):
-                # Dos proveedores distintos no se duplican entre sí.
-                providers = {str(r['proveedor'] or '').strip().casefold() for r in (first, second)}
-                if len(providers) == 2 and '' not in providers:
-                    continue
-            if max(start, other_start) < min(end, other_end):
-                certainty = 'Solape' if a and b else 'Posible solape (falta identificar el punto de suministro)'
-                add(f'overlap:{first["id_factura"]}:{second["id_factura"]}',
-                    f'{certainty}: {first["num_factura"] or first["id_factura"]} y '
-                    f'{second["num_factura"] or second["id_factura"]} de {first["tipo_suministro"]}, '
-                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa duplicados, abonos o rectificaciones.',
-                    basis=(first, second))
-
     if not settings['comparisons']:
         notes.append('Consumos no comparados: declara qué suministro y contador son equivalentes y sus unidades. Agua general y ACS pueden medir consumos diferentes.')
     for index, rule in enumerate(settings['comparisons']):
@@ -337,7 +288,7 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
         kind, identifier = key.split(':')[:2]
         basis = (by_id[identifier],) if kind == 'historical_invoice' and identifier in by_id else ()
         add(key, message, basis=basis)
-    findings.extend(supply_findings(con, case['id_comunidad'], case['id_periodo']))
+    findings.extend(supply_findings(con, case['id_comunidad'], case['id_periodo'], notes=notes))
     notes.extend(historical_notes)
     return CoherenceReport(signature, tuple(findings), tuple(notes))
 
@@ -421,7 +372,127 @@ def _coverage(rows, first, last):
                     f'No hay facturas de {supply}{label} ' + ' ni '.join(gaps) + '.')
 
 
-def supply_findings(con, community, period):
+def _invoice_checks(con, community, period, rows, notes, approved):
+    """Los dos libros deben revisar las mismas facturas y las mismas decisiones."""
+    result = []
+    case = con.execute("SELECT id_case FROM regularization_cases WHERE id_comunidad=? AND id_periodo=?",
+                       (community, period)).fetchone()
+    if case:
+        scope = dict(id_comunidad=community, id_periodo=period)
+        approved = approved | {r.get("finding_signature") for r in
+                               _read(con, scope, f"coherence_reviews:{case[0]}", []) if r.get("reason")}
+
+    def add(key, message, basis, can_accept=True):
+        fingerprint = _fingerprint(key, message, basis)
+        result.append(Finding(key, message, can_accept, can_accept and fingerprint in approved, fingerprint))
+
+    adjustments = {}
+    for ident, field, value in con.execute("""
+            SELECT a.id_factura,e.field_name,e.value FROM facturas f
+            JOIN archivos_procesados a ON a.id_factura=f.id_factura
+            JOIN extraction_candidates e ON a.nombre_archivo='source_document:' || e.id_document
+            WHERE f.id_comunidad=? AND f.id_periodo=? AND a.resultado='ok'
+              AND e.validation_status='validated' AND e.field_name IN ('ajuste_original','ajuste_tipo')
+            """, (community, period)):
+        adjustments.setdefault(ident, {}).setdefault(field, set()).add(value)
+    dated = []
+    for row in rows:
+        try:
+            a, b = (date.fromisoformat(str(row[k])) for k in ('fecha_inicio', 'fecha_fin'))
+        except ValueError:
+            continue
+        if a < b:
+            dated.append((row, a, b))
+
+    def opposite(a, b, field):
+        if a[field] is None or b[field] is None:
+            return False
+        return _number(a[field]) + _number(b[field]) == 0
+
+    cancelled = set()
+    for credit in rows:
+        cid = credit['id_factura']
+        info = adjustments.get(cid, {})
+        refs = info.get('ajuste_original', set())
+        kind = info.get('ajuste_tipo', set())
+        if not kind and _number(credit['importe_total'] or 0) >= 0:
+            continue
+        originals = [r for r in rows if r['num_factura'] in refs and r['id_factura'] != cid
+                     and r['tipo_suministro'] == credit['tipo_suministro']]
+        number = credit['num_factura'] or cid
+        label = f"{credit['tipo_suministro']} · {number} · original {', '.join(sorted(refs)) or 'sin identificar'}"
+        if 'rectificativa' in kind and credit['importe_total'] >= 0:
+            add(f"adjustment:{cid}", f"{label}. Rectificativa pendiente. Comprueba qué factura sustituye "
+                "antes de sumar los importes.", [credit, *originals], not originals)
+            continue
+        if not _is_metered(credit) and not kind:
+            continue
+        reason = "Confirma la factura original del abono"
+        hard = False
+        if len(originals) == 1 and len(refs) == 1:
+            original = originals[0]
+            oid = original['id_factura']
+            if (not credit['proveedor'] or str(credit['proveedor']).strip().casefold()
+                    != str(original['proveedor'] or '').strip().casefold()):
+                reason = "El proveedor no coincide"
+            elif credit['consumo_total'] and original['consumo_total'] and credit['consumo_total'] * original['consumo_total'] > 0 and opposite(credit, original, 'importe_total'):
+                reason, hard = "El consumo del abono tiene el mismo signo que el original", True
+            elif not _point(credit) or _point(credit) != _point(original):
+                reason = "El punto de suministro no coincide o falta"
+            elif not credit['fecha_inicio'] or not credit['fecha_fin'] or any(
+                    credit[k] != original[k] for k in ('fecha_inicio','fecha_fin')):
+                reason = "El período no coincide"
+            elif oid in cancelled or not credit['importe_total'] < 0 or not opposite(credit, original, 'importe_total'):
+                reason = "Revisa el importe y los abonos ya aplicados"
+            elif (not normalise_unit(credit['unidad_consumo']) or
+                  normalise_unit(credit['unidad_consumo']) != normalise_unit(original['unidad_consumo'])
+                  or not opposite(credit, original, 'consumo_total')):
+                reason, hard = "El consumo del abono no compensa el original", True
+            elif not all(opposite(credit, original, k) for k in ('termino_fijo','termino_variable')):
+                reason = "El desglose fijo y variable no compensa el original"
+            else:
+                cancelled.update((oid, cid))
+                notes.append(f"{original['num_factura']} y {number} se anulan entre sí (abono íntegro).")
+                continue
+        if not refs and not kind and any(
+                other['tipo_suministro'] == credit['tipo_suministro']
+                and (not _point(credit) or not _point(other) or _point(credit) == _point(other))
+                and str(credit['fecha_inicio']) < str(other['fecha_fin'])
+                and str(other['fecha_inicio']) < str(credit['fecha_fin'])
+                and other['importe_total'] > 0 and credit['termino_fijo'] is not None
+                and credit['termino_variable'] is not None for other in rows):
+            # El solape sin referencia ya exige la revisión de ambas filas.
+            continue
+        if credit['importe_total'] >= 0:
+            reason, hard = "El abono no tiene importe negativo", True
+        if _is_metered(credit) and (credit['termino_fijo'] is None or credit['termino_variable'] is None):
+            reason, hard = "Falta el desglose del abono", True
+        add(f"adjustment:{cid}", f"{label}. {reason}. Revisa la factura y el abono.", [credit, *originals], not hard)
+    dated = [item for item in dated if item[0]['id_factura'] not in cancelled]
+    for index, (first, start, end) in enumerate(dated):
+        for second, other_start, other_end in dated[index + 1:]:
+            if first['tipo_suministro'] != second['tipo_suministro']:
+                continue
+            a, b = (normalise_cups(r['cups_o_referencia']) for r in (first, second))
+            if a and b and a != b:
+                continue
+            if not _is_metered(first):
+                # Dos proveedores distintos no se duplican entre sí.
+                providers = {str(r['proveedor'] or '').strip().casefold() for r in (first, second)}
+                if len(providers) == 2 and '' not in providers:
+                    continue
+            if max(start, other_start) < min(end, other_end):
+                certainty = 'Solape' if a and b else 'Posible solape (falta identificar el punto de suministro)'
+                add(f'overlap:{first["id_factura"]}:{second["id_factura"]}',
+                    f'Revisa la coherencia. {certainty}: {first["num_factura"] or first["id_factura"]} y '
+                    f'{second["num_factura"] or second["id_factura"]} de {first["tipo_suministro"]}, '
+                    f'{max(start, other_start)} a {min(end, other_end)}. Revisa duplicados, abonos o rectificaciones.',
+                    basis=(first, second))
+
+    return result
+
+
+def supply_findings(con, community, period, *, notes=None):
     """Decisiones comunes a los dos Excel. Nunca rellenar ceros ni sumar CUPS distintos."""
     info = con.execute("SELECT nombre,fecha_inicio,fecha_fin FROM periodos WHERE id_comunidad=? AND id_periodo=?",
                        (community, period)).fetchone()
@@ -485,13 +556,23 @@ def supply_findings(con, community, period):
         for kind, point, basis, requires_review, message in _coverage(unmanaged, first, last):
             if requires_review:
                 add(f'gap:{kind}:{point}', message, basis)
+    if rows:
+        result.extend(_invoice_checks(con, community, period, rows, notes if notes is not None else [], approved))
     return result
 
 
 def accept_supply(con, community, item, reason, actor='usuario_local'):
     if not reason.strip() or not actor.strip():
         raise ValueError('Indica el motivo y quién confirma la revisión.')
+    if not item.can_accept:
+        raise ValueError('Corrige el dato antes de exportar.')
     period = int(item.key.split(':')[1])
+    if not item.key.startswith('supply:'):
+        current = con.execute("SELECT id_periodo FROM facturas WHERE id_comunidad=? AND id_factura=?",
+                              (community, period)).fetchone()
+        if not current:
+            raise ValueError('La factura cambió. Actualiza la revisión.')
+        period = current[0]
     scope = dict(id_comunidad=community, id_periodo=period)
     from database_backup import backup_connection
     backup_connection(con, reason='before_coherence_review')

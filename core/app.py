@@ -2961,6 +2961,25 @@ if __name__ == "__main__":
                         raise RuntimeError(str(gas_values))
                     inventory_report = dict(missing=missing, monthly=monthly, irregular=0, gas=gas_values,
                                             proveedor_distinto=mismatch, fuera_de_vigencia=outside)
+                from source_analysis import analyse_pdf_pipeline
+                from provider_registry import load_provider_registry
+                from case_ingestion import add_analysed_document_to_case
+                registry = load_provider_registry(root / "config" / "proveedores.json")
+                con.execute("UPDATE facturas SET cups_o_referencia=? WHERE num_factura='E-1'",
+                            ("ES" + "1" * 16 + "ZZ",))
+                con.commit()
+                for file in ("cargo.pdf", "abono.pdf"):
+                    path = Path.cwd() / file
+                    analysis = analyse_pdf_pipeline(path, connection=con, community_code="658", provider_registry=registry)
+                    add_analysed_document_to_case(con, case_id, source_path=path, archive_root=root / "archivo",
+                                                 analysis=analysis)
+                    con.commit()
+                    if not con.execute("SELECT 1 FROM facturas WHERE num_factura=?",
+                                       (analysis.candidates.get("num_factura"),)).fetchone():
+                        raise RuntimeError(str((analysis.candidates, [tuple(r) for r in con.execute(
+                            "SELECT code,message FROM review_issues WHERE status='open'")])))
+                set_case_status(con, case_id, "ready_for_calculation")
+                con.commit()
                 result = generate_official_excel(con, output_root=root, **args)
                 calculate_case_distribution(con, **args)
                 set_case_status(con, case_id, "calculated")

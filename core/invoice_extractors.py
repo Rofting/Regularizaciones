@@ -42,7 +42,7 @@ _RANGE_SEPARATOR = r"\s*(?:a|al|hasta(?:\s+el)?|y(?:\s+el)?|-|–|—)\s*"
 
 # 1.234,56 | 1234,56 | 1,234.56 | 1234.56, optionally with a trailing minus.
 _MONEY_CORE = (
-    r"-?(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d+,\d{2}|\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2})-?"
+    r"(?:[-−][^\S\r\n]*)?(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d+,\d{2}|\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2})-?"
 )
 # Una cifra seguida de una unidad de consumo («980,00 kWh», «12,50 m³») no es
 # un importe: sin esto «Consumo Total 980,00 kWh» pasaba por el total.
@@ -129,7 +129,7 @@ def _iso_date(value: str) -> str | None:
 
 def _decimal(value: str) -> Decimal | None:
     """Parse Spanish (1.234,56) and English (1,234.56) money, incl. ``12,00-``."""
-    cleaned = value.strip().replace(" ", "")
+    cleaned = "".join(value.split()).replace("−", "-")
     negative = cleaned.endswith("-") or cleaned.startswith("-")
     cleaned = cleaned.strip("-")
     if "," in cleaned and "." in cleaned:

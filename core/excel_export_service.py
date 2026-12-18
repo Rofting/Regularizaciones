@@ -559,7 +559,7 @@ def _input_hash(
         "profile": [profile.key, profile.version, profile_hash],
         "invoices": _query_dicts(
             connection,
-            """SELECT id_factura,tipo_suministro,proveedor,num_factura,fecha_factura,
+            """SELECT id_factura,tipo_suministro,proveedor,num_factura,fecha_factura,cups_o_referencia,
                       fecha_inicio,fecha_fin,dias_facturados,consumo_total,unidad_consumo,
                       termino_fijo,termino_variable,importe_total
                FROM facturas WHERE id_comunidad=? AND id_periodo=? ORDER BY id_factura""",
@@ -589,6 +589,15 @@ def _input_hash(
             (case["id_comunidad"],),
         ),
     }
+    # Una corrección del punto o del vínculo de abono invalida el Excel previo.
+    adjustments = _query_dicts(connection, """SELECT DISTINCT f.id_factura,e.field_name,e.value
+            FROM facturas f JOIN archivos_procesados a ON a.id_factura=f.id_factura
+            JOIN extraction_candidates e ON a.nombre_archivo='source_document:' || e.id_document
+            WHERE f.id_comunidad=? AND f.id_periodo=? AND e.validation_status='validated'
+              AND e.field_name IN ('ajuste_original','ajuste_tipo')
+            ORDER BY f.id_factura,e.field_name,e.value""", (case["id_comunidad"], period_id))
+    if adjustments:
+        payload['adjustments'] = adjustments
     from supply_inventory import entries
     inventory = entries(connection, case["id_comunidad"])
     if inventory:

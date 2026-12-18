@@ -4012,7 +4012,7 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
         card = ctk.CTkFrame(listing, fg_color="transparent")
         card.grid(row=index, column=0, sticky="ew", pady=2)
         target = historical_excel if invoice is not None or item.key in past_keys else case_excel
-        if target == case_excel and item.key.startswith('supply:'):
+        if target == case_excel and item.key.startswith(('supply:', 'overlap:', 'adjustment:')):
             target = both
         cards[item.key] = (card, target)
         detail = ctk.CTkFrame(card, fg_color=C["panel"])

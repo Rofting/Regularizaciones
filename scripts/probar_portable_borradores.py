@@ -99,13 +99,24 @@ def check_water(exe):
         con.commit()
         shutil.copy2(ROOT / "plantillas/Plantilla_Cartas.docx", fixture.project_root / "plantillas")
         with closing(load_workbook(fixture.template)) as book:
-            book["ANALISIS"]["H64"] = "=GAS!K10+ELECTRICIDAD!F10+AGUA!U10"
-            book["ANALISIS"]["J64"] = "=GAS!L10+ELECTRICIDAD!G10+AGUA!T10"
+            book["ANALISIS"]["H64"] = "=GAS!K10+SUM(ELECTRICIDAD!F10:F21)+AGUA!U10"
+            book["ANALISIS"]["J64"] = "=GAS!L10+SUM(ELECTRICIDAD!G10:G21)+AGUA!T10"
             book.save(fixture.template)
         from test_source_preview import write_pdf
         write_pdf(fixture.root / "gas-qa.pdf", [["FACTURA DE GAS", "Número de factura: GN20260101",
             "CUPS: ES" + "0" * 16 + "ZZ", "Periodo de facturación: del 01/09/2025 al 30/09/2025",
             "Consumo del periodo 159 kWh", "Volumen facturado 15 m³", "TOTAL FACTURA: 100,00 EUR"]])
+        shutil.copy2(ROOT / "config/proveedores.json", fixture.project_root / "config")
+        for file, title, number, sign, ref in (
+            ("cargo", "FACTURA DE ELECTRICIDAD", "EN20250901", "", ""),
+            ("abono", "FACTURA DE ABONO", "AB20250902", "−", "Anula EN20250901"),
+        ):
+            write_pdf(fixture.root / (file + ".pdf"), [[title, "Emisor: Endesa Energía SA Unipersonal",
+                "CIF A81948077", "DATOS DE LA FACTURA", f"Número de factura: {number}",
+                "Fecha de factura: 09/10/2025", "Periodo de facturación: del 01/09/2025 al 30/09/2025",
+                "CUPS: ES" + "1" * 16 + "ZZ", f"Consumo total {sign}120 kWh", f"Potencia {sign}20,00 €",
+                f"Energía {sign}80,00 €", f"Base imponible: {sign}100,00 EUR", f"IVA: {sign}21,00 EUR",
+                f"TOTAL FACTURA: {sign}121,00 EUR", ref]])
         root = fixture.root / "ensayo-agua"
         run = subprocess.run([str(exe), "--self-test-water", str(fixture.case_id)],
                              cwd=fixture.root, timeout=240,
@@ -161,6 +172,9 @@ def check_water(exe):
         assert meters["reinicio_100_5"] and "incidencias abiertas" in meters["bloqueo"]
         assert meters["cambio_aprobado"] == [112, "counter_reset_manual", 12]
         with closing(load_workbook(report["excel"], data_only=True)) as book:
+            energy = [[book["ELECTRICIDAD"][f"{col}{row}"].value for col in "EFGH"] for row in (10, 11, 12)]
+            print("ABONO EXCEL kWh fijo variable total", energy, flush=True)
+            assert energy == [[250,25,75,100],[120,24.2,96.8,121],[-120,-24.2,-96.8,-121]], energy
             water = [book["AGUA"][cell].value for cell in ("U10", "T10", "R10")]
             totals = [book["ANALISIS"][cell].value for cell in ("H64", "J64", "H66", "J66")]
             print("AGUA fijo/variable/total", water, "ANALISIS", totals, "BLOQUEOS", report["blocks"])

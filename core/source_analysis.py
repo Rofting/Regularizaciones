@@ -993,6 +993,15 @@ def analyse_pdf_pipeline(
     if profile.key == "AGUA_ZARAGOZA" and not legacy_candidates.get("num_factura"):
         candidates["num_factura"] = None
         evidence.pop("num_factura", None)
+    if classification.kind == "credit_note":
+        refs = set(re.findall(
+            r"(?i)\b(?:anula|sustituye\s+a|rectifica(?:\s+a)?|factura\s+rectificada)\s*"
+            r"(?:la\s+)?(?:factura\s+)?(?:n[º°.]?\s*)?[:#]?\s*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)",
+            provider_text))
+        candidates["ajuste_tipo"] = ("rectificativa" if re.search(
+            r"(?i)\b(?:factura\s+rectificativa|sustituye\s+a)\b", provider_text) else "abono")
+        if len(refs) == 1:
+            candidates["ajuste_original"] = refs.pop()
     review_fields = set()
     unit = str(candidates.get('unidad_consumo') or '').lower().replace('³', '3')
     for key in ('consumo_kwh', 'consumo_m3'):

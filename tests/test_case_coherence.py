@@ -126,10 +126,36 @@ class CaseCoherenceTest(unittest.TestCase):
                 cups_o_referencia,num_factura,fecha_inicio,fecha_fin,importe_total,termino_variable)
                 VALUES (?,?, 'ELECTRICIDAD','PUNTO-X',?,'2026-03-31','2026-04-23',?,?)''',
                                     (self.community_id, self.period_id, number, amount, amount))
+        self.connection.execute("""UPDATE facturas SET proveedor='Luz QA',unidad_consumo='kWh',
+            consumo_total=importe_total WHERE cups_o_referencia='PUNTO-X'""")
+        doc = self.connection.execute("""INSERT INTO source_documents(id_case,original_name,archived_path,
+            sha256,document_kind,status) VALUES (?,'abono.pdf','abono.pdf','qa','invoice','validated')""",
+            (self.case_id,)).lastrowid
+        self.connection.execute("""INSERT INTO archivos_procesados(nombre_archivo,hash_md5,id_factura)
+             SELECT ?, 'qa',id_factura FROM facturas WHERE num_factura='AB-1'""", (f"source_document:{doc}",))
+        self.connection.executemany("""INSERT INTO extraction_candidates(id_document,field_name,value,source,validation_status)
+            VALUES (?,?,?,'analysis','validated')""", [(doc,'ajuste_tipo','abono'),(doc,'ajuste_original','F-1')])
         self.connection.commit()
         report = self.report()
         self.assertFalse([f.key for f in report.pending if f.key.startswith('overlap:')])
         self.assertTrue(any('se anulan entre sí' in note for note in report.notes))
+
+        def errors():
+            return excel_export_service.supply_review(self.connection, self.community_id, self.period_id)
+        self.assertFalse(any('Solape' in item for item in errors()))
+        self.connection.execute("UPDATE facturas SET consumo_total=500 WHERE num_factura='AB-1'")
+        self.assertTrue(any('mismo signo' in item for item in errors()))
+        self.connection.execute("UPDATE facturas SET proveedor='Otro',consumo_total=-500 WHERE num_factura='AB-1'")
+        self.assertTrue(any('proveedor no coincide' in item for item in errors()))
+
+    def test_credit_signs_and_breakdown(self):
+        import invoice_extractors as reader
+        from lector_pdf import extraer_datos_factura
+        for sign in ('-', '−', '- '):
+            text = f"Potencia {sign}20,00 €\nEnergía {sign}80,00 €\nTOTAL FACTURA: {sign}121,00 EUR"
+            self.assertEqual(float(reader._money_in(text.splitlines()[-1])[0][1]), -121)
+            result = extraer_datos_factura(text, {"regex": {}})
+            self.assertEqual((result["termino_fijo"], result["termino_variable"]), (-20, -80))
 
     def test_partial_credit_note_still_needs_review(self):
         for number, amount in (('F-1', 500), ('AB-1', -200)):

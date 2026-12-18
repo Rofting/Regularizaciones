@@ -69,7 +69,7 @@ def _limpiar_numero(texto: str, puntos_millares: bool = False) -> float:
     """
     if not texto:
         return 0.0
-    t = texto.strip().replace("€", "").replace(" ", "")
+    t = "".join(texto.split()).replace("€", "").replace("−", "-")
     if puntos_millares and "," not in t and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", t):
         t = t.replace(".", "")
     elif "." in t and "," in t:
@@ -1091,6 +1091,7 @@ def extraer_datos_factura(texto: str, config: dict) -> dict:
       Capa B — anclas genéricas por palabras clave legales → si A falla en críticos
       Capa C — LLM Gemini API (GEMINI_API_KEY en entorno)  → último recurso
     """
+    texto = re.sub(r"[-−][^\S\r\n]*(?=\d+[.,]\d{2}\b)", "-", texto)
     regex = config.get("regex", {})
     regex_preferidos = config.get("regex_preferidos", {})
     campos_con_puntos_millares = set(config.get("campos_con_puntos_millares", []))
@@ -1118,6 +1119,15 @@ def extraer_datos_factura(texto: str, config: dict) -> dict:
             val_b = _extraer_campo_capa_b(texto, campo)
             if val_b:
                 datos[campo] = val_b
+
+    # Un abono puede conservar las mismas etiquetas con importes negativos.
+    for key, label in (("termino_fijo", r"potencia|t[ée]rmino fijo|cuota fija"),
+                       ("termino_variable", r"energ[íi]a|t[ée]rmino variable|cuota variable"),
+                       ("importe_total", r"total(?: factura)?|importe total|total a pagar")):
+        signed = set(re.findall(
+            rf"(?im)^[ \t]*(?:{label})[ \t:.·]*(-\d[\d.,]*[.,]\d{{2}})[ \t]*(?:€|EUR\b|$)", texto))
+        if len(signed) == 1 and not datos.get(key):
+            datos[key] = signed.pop()
 
     # ── Normalizar fechas ─────────────────────────────────────────────────────
     for campo_fecha in ["fecha_factura", "fecha_inicio", "fecha_fin"]:
