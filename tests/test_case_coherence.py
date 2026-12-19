@@ -333,8 +333,26 @@ class CaseCoherenceTest(unittest.TestCase):
 
         self.assertIn('No hay facturas de GAS del 01/11/2025 al 31/08/2026.', warnings)
 
-    def test_credit_overlap_can_be_accepted_with_an_audited_reason(self):
+    def test_credit_without_document_needs_verified_link(self):
         self.duplicate(amount=-100)
+        db = self.connection
+        db.execute("""UPDATE facturas SET proveedor='Gas sintético',importe_total=-40,
+            consumo_total=-44,termino_fijo=-8,termino_variable=-32,fecha_inicio='2025-09-01',
+            fecha_fin='2025-09-30' WHERE num_factura='G-2'""")
+        db.commit()
+        item, = [f for f in self.report().pending if f.key.startswith("reference:")]
+        self.assertFalse(item.can_accept)
+        ident = int(item.key.split(':')[1])
+        choice, = case_coherence.original_choices(db, self.community_id, ident).values()
+        with self.assertRaises(ValueError):
+            case_coherence.accept_supply(db, self.community_id, item, "Sin comprobar")
+        case_coherence.bind_original(db, self.community_id, item, choice, "Verificado en papel")
+        self.assertFalse(any(f.key.startswith("reference:") for f in self.report().pending))
+        db.execute("UPDATE facturas SET importe_total=120 WHERE num_factura='G-1'")
+        self.assertTrue(any("Cambió el abono" in f.message for f in self.report().pending))
+
+    def test_overlap_can_be_accepted_with_an_audited_reason(self):
+        self.duplicate()
         finding = self.report().pending[0]
         case_coherence.accept_finding(self.connection, self.case_id, self.profile, finding.key, 'Abono de la factura original')
         self.assertEqual((), self.report().pending)

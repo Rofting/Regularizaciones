@@ -532,20 +532,18 @@ def inspeccionar_abonos():
             if scenario == "tiersan":
                 assert [r[5] for r in rows] == [-121] * 3 and all(r[3:5] == (-20, -80) for r in rows), rows
             for item in case_coherence.supply_findings(con, community, period):
-                if scenario == "tiersan" and item.key.startswith("adjustment:") and item.can_accept:
-                    case_coherence.accept_supply(con, community, item, "Abono aislado verificado con el PDF de prueba")
+                if scenario == "tiersan" and item.key.startswith("reference:"):
+                    assert not item.can_accept, item
                 if ':gap:ELECTRICIDAD:' in item.key and '29/03/2026' in item.message:
                     case_coherence.accept_supply(con, community, item, "Fin del ensayo en marzo")
             errors = supply_review(con, community, period)
             print("CONTROL HISTORICO", errors, flush=True)
         if scenario == 'tiersan':
-            assert not errors, errors
+            assert sum("Vincula la factura original" in msg for msg in errors) == 3, errors
         else:
             assert errors and any(item.key.startswith("overlap:") for item in report.pending), (errors, report)
         exportar(process, root, scenario, results)
-        assert bool(results[-1].get("excel")) == (scenario == "tiersan"), results
-        if scenario == "tiersan":
-            assert [r[2:6] for r in results[-1]["rows"]] == [(-120,-24.2,-96.8,-121)] * 3
+        assert not results[-1].get("excel"), results
         if scenario == "calderas":
             copies = next(item for item in results if item.get('excel') == 'copias')
             assert [r[2:6] for r in copies['rows']] == [(120,24.2,96.8,121)]

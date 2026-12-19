@@ -3034,6 +3034,23 @@ if __name__ == "__main__":
                         audit.execute("""UPDATE facturas SET importe_total=-96.8,termino_fijo=-16,
                             termino_variable=-64,consumo_total=-96 WHERE num_factura='AB20250903'""")
                         verify("anulacion", "Sin factura de sustitución", False)
+                        for label, wrong, token in (
+                                ("OCR", "EN20250988", "No se encontró el original"),
+                                ("cero/O", "EN2O250901", "Posible confusión OCR"),
+                                ("uno/I", "EN2025090I", "Posible confusión OCR")):
+                            audit.execute("""UPDATE extraction_candidates SET value=?
+                                WHERE field_name='ajuste_original' AND value='EN20250901'""", (wrong,))
+                            verify(label, token)
+                        audit.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
+                            num_factura,fecha_inicio,fecha_fin,importe_total,cups_o_referencia)
+                            SELECT id_comunidad,id_periodo,tipo_suministro,'Otro emisor QA',num_factura,
+                            fecha_inicio,fecha_fin,15,cups_o_referencia FROM facturas WHERE num_factura='EN20250901'""")
+                        cid = audit.execute("SELECT id_factura FROM facturas WHERE num_factura='AB20250902'").fetchone()[0]
+                        options = case_coherence.original_choices(audit, community, cid)
+                        if len(options) != 1 or '121.00' not in next(iter(options)):
+                            raise RuntimeError(str(options))
+                        audit.execute("UPDATE facturas SET importe_total=-100 WHERE num_factura='AB20250903'")
+                        verify("mismo número con otro proveedor", "Exceso de 3,20")
                         older = audit.execute("""INSERT INTO periodos(id_comunidad,nombre,fecha_inicio,fecha_fin)
                             VALUES (?,'QA anterior 31','2024-09-01','2025-08-31')""",(community,)).lastrowid
                         audit.execute("""UPDATE facturas SET id_periodo=?,fecha_factura='2025-08-31'
@@ -3044,6 +3061,26 @@ if __name__ == "__main__":
                         verify("entre ejercicios", "Ajuste entre ejercicios", False)
                         audit.execute("UPDATE facturas SET importe_total=-100 WHERE num_factura='AB20250903'")
                         verify("exceso entre ejercicios", "Exceso de 3,20")
+                    # Corregir en la copia de prueba los dos abonos antes de generar los PDF.
+                    con.execute("""UPDATE extraction_candidates SET value='EN2O250901'
+                        WHERE field_name='ajuste_original' AND value='EN20250901'""")
+                    con.execute("""DELETE FROM archivos_procesados WHERE id_factura IN
+                        (SELECT id_factura FROM facturas WHERE num_factura='AB20250903')""")
+                    con.commit()
+                    for token in ("Falta la referencia", "Posible confusión OCR"):
+                        item, = [f for f in case_coherence.supply_findings(con, community, period)
+                                 if not f.can_accept and token in f.message]
+                        cases[token] = item.message
+                        ident = int(item.key.split(':')[1])
+                        option, = case_coherence.original_choices(con, community, ident).values()
+                        case_coherence.bind_original(con, community, item, option, "Original comprobado en ensayo 32")
+                    if supply_review(con, community, period):
+                        raise RuntimeError(str(supply_review(con, community, period)))
+                    with closing(sqlite3.connect(":memory:")) as audit:
+                        con.backup(audit)
+                        audit.row_factory = sqlite3.Row
+                        audit.execute("UPDATE facturas SET importe_total=100 WHERE num_factura='EN20250901'")
+                        verify("vínculo caducado", "Cambió el abono")
                 else:
                     # Original + abono + sustitución + segundo abono + sustitución definitiva.
                     def linked(number, ref, source=None):

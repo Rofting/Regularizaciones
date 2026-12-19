@@ -399,6 +399,56 @@ def _ref(value):
     return ''.join(str(value or '').upper().split())
 
 
+def _visual_ref(value):
+    return _ref(value).translate(str.maketrans("OI", "01"))
+
+
+def _compatible_original(credit, original):
+    from supply_inventory import _provider
+    return (original['importe_total'] > 0 and bool(_ref(original['num_factura']))
+            and credit['tipo_suministro'] == original['tipo_suministro']
+            and bool(_provider(credit['proveedor']))
+            and _provider(credit['proveedor']) == _provider(original['proveedor'])
+            and (not _point(credit) or not _point(original) or _point(credit) == _point(original)))
+
+
+def _manual_signature(credit, original, raw):
+    return _fingerprint(str(credit['id_factura']), str((original['id_factura'], sorted(raw))), [credit, original])
+
+
+def original_choices(con, community, ident):
+    credit = con.execute("SELECT * FROM facturas WHERE id_comunidad=? AND id_factura=?",
+                         (community, ident)).fetchone()
+    if not credit or credit['importe_total'] >= 0:
+        return {}
+    rows, links = adjustment_context(con, community, credit['id_periodo'])
+    raw = links.get(ident, {}).get('ajuste_original', set())
+    return {f"{r['num_factura']} · {r['ejercicio']} · {r['fecha_factura']} · {r['importe_total']:.2f} € · "
+            f"{_point(r) or 'sin CUPS'} · ID {r['id_factura']}":
+            (r['id_factura'], _manual_signature(credit, r, raw))
+            for r in reversed(rows) if _compatible_original(credit, r)}
+
+
+def bind_original(con, community, item, choice, reason):
+    if not item.key.startswith('reference:') or not reason.strip():
+        raise ValueError('Selecciona el original e indica el motivo de la corrección.')
+    ident = int(item.key.split(':')[1])
+    from database_backup import backup_connection
+    backup_connection(con, reason='before_coherence_review')
+    with con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute("SELECT id_periodo FROM facturas WHERE id_comunidad=? AND id_factura=?",
+                          (community, ident)).fetchone()
+        if (not row or item not in supply_findings(con, community, row[0])
+                or choice not in original_choices(con, community, ident).values()):
+            raise ValueError('La factura ha cambiado. Actualiza la revisión.')
+        scope = dict(id_comunidad=community, id_periodo=row[0])
+        history = _read(con, scope, 'credit_links', [])
+        history.append(dict(credit=ident, original=choice[0], signature=choice[1],
+                            actor='usuario_local', reason=reason.strip(), reviewed_at=datetime.now(UTC).isoformat()))
+        _write(con, scope, 'credit_links', history)
+
+
 def adjustment_context(con, community, period):
     """Movimientos emitidos hasta este ejercicio. No reabrir ejercicios cerrados por cargos futuros."""
     rows = con.execute("""SELECT f.*, p.nombre AS ejercicio FROM facturas f
@@ -415,6 +465,21 @@ def adjustment_context(con, community, period):
               AND e.validation_status='validated' AND e.field_name IN ('ajuste_original','ajuste_tipo')
             """, (community,)):
         links.setdefault(ident, {}).setdefault(field, set()).add(value)
+    by_id = {r['id_factura']: r for r in rows}
+    for pid in {r['id_periodo'] for r in rows if r['importe_total'] < 0}:
+        history = _read(con, dict(id_comunidad=community,id_periodo=pid), 'credit_links', [])
+        for ident, record in {e['credit']:e for e in history}.items():
+            credit, old = by_id.get(ident), by_id.get(record['original'])
+            if credit is None or credit['id_periodo'] != pid:
+                continue
+            info = links.setdefault(ident, {})
+            raw = info.get('ajuste_original', set())
+            if (old is not None and _compatible_original(credit, old)
+                    and record['signature'] == _manual_signature(credit, old, raw)):
+                info['ajuste_original'] = {old['num_factura']}
+                info['confirmed_id'] = {old['id_factura']}
+            else:
+                info['stale'] = {ident}
     return rows, links
 
 
@@ -427,7 +492,8 @@ def adjustment_history(con, community, period):
     for r in rows:
         if r['id_periodo'] == period and (r['id_factura'] in links or (r['importe_total'] or 0) < 0):
             numbers.update(related(r))
-    result = []
+    result = [(r['id_factura'], {k:sorted(v) for k,v in links[r['id_factura']].items()})
+              for r in rows if r['id_periodo'] == period and r['id_factura'] in links]
     remaining = [r for r in rows if r['id_periodo'] != period]
     while numbers:
         connected = [r for r in remaining if numbers & related(r)]
@@ -464,9 +530,36 @@ def _check_groups(rows, links, period, add, notes):
         if current and len(copies) > 1 and (r['importe_total'] < 0 or ident in links):
             add(f"duplicate:{ident}", f"Documento duplicado {r['num_factura']} · {r['proveedor']}. "
                 "Corrige el registro repetido antes de repartir.", copies, False)
+        candidates = [old for ref in sorted(refs) for old in index.get(key(r, ref), ())]
+        info = links.get(ident, {})
+        if 'confirmed_id' in info:
+            candidates = [old for old in candidates if old['id_factura'] in info['confirmed_id']]
+        if r['importe_total'] < 0 and (_is_metered(r) or 'ajuste_tipo' in info):
+            similar = [old for old in rows if refs and _compatible_original(r, old)
+                       and any(_visual_ref(old['num_factura']) == _visual_ref(ref) for ref in refs)
+                       and _ref(old['num_factura']) not in refs]
+            problem = None
+            if 'stale' in info:
+                problem = 'Cambió el abono o su original. Vuelve a verificar el vínculo.'
+            elif not refs:
+                problem = 'Falta la referencia de la factura original.'
+            elif len(refs) != 1 or len(candidates) > 1:
+                problem = 'Referencia ambigua.'
+            elif similar and 'confirmed_id' not in info:
+                problem = 'Posible confusión OCR entre 0/O o 1/I. Comprueba el número en el documento.'
+            elif not candidates:
+                problem = 'No se encontró el original o el proveedor no coincide. Revisa la referencia.'
+            elif candidates[0]['importe_total'] > 0 and not _compatible_original(r, candidates[0]):
+                problem = 'El proveedor o el punto de suministro no coincide.'
+            if problem:
+                if current:
+                    add(f"reference:{ident}", f"{r['tipo_suministro']} · {r['proveedor'] or 'sin proveedor'} · "
+                        f"Abono {r['num_factura'] or ident} · Original {', '.join(sorted(refs)) or 'sin identificar'}. "
+                        f"{problem} Vincula la factura original.", [r,*candidates,*similar], False)
+                handled.add(ident)
+                continue
         if not refs:
             continue
-        candidates = [old for ref in sorted(refs) for old in index.get(key(r, ref), ())]
         if len(refs) != 1 or len(candidates) > 1:
             if current:
                 add(f"ambiguous:{ident}", f"{r['num_factura']} · Referencia original ambigua.", [r,*candidates], False)

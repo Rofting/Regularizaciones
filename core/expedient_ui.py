@@ -3953,7 +3953,7 @@ def open_service_fees_dialog(
     refresh()
 
 
-def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None, past=()):
+def _coherence_findings(parent, report, accept, *, historical=(), correct=None, mixed=(), split=None, past=(), link=None):
     """Filtra los avisos y abre su detalle por clave, conservando los motivos escritos."""
     from collections import Counter
     from textwrap import fill
@@ -4012,7 +4012,7 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
         card = ctk.CTkFrame(listing, fg_color="transparent")
         card.grid(row=index, column=0, sticky="ew", pady=2)
         target = historical_excel if invoice is not None or item.key in past_keys else case_excel
-        if target == case_excel and item.key.startswith(('supply:', 'overlap:', 'adjustment:')):
+        if target == case_excel and item.key.startswith(('supply:', 'overlap:', 'adjustment:', 'reference:', 'duplicate:', 'issuer:', 'excess:', 'chain:', 'cycle:', 'group:', 'ambiguous:')):
             target = both
         cards[item.key] = (card, target)
         detail = ctk.CTkFrame(card, fg_color=C["panel"])
@@ -4036,6 +4036,10 @@ def _coherence_findings(parent, report, accept, *, historical=(), correct=None, 
             entry.pack(fill="x", padx=8, pady=4)
             ctk.CTkButton(detail, text="Guardar proveedor y regenerar histórico",
                           command=lambda: correct(invoice, entry.get())).pack(anchor="w", padx=8, pady=4)
+            return
+        if item.key.startswith('reference:') and link:
+            ctk.CTkButton(detail, text="Vincular factura original",
+                          command=lambda: link(item, detail)).pack(anchor="w", padx=8, pady=4)
             return
         if item.accepted or not item.can_accept:
             hint = "Este aviso ya está justificado." if item.accepted else "Corrige el dato y pulsa Actualizar revisión."
@@ -4192,8 +4196,38 @@ def open_coherence_dialog(app: "AppGestionFincas") -> None:
             dialog.destroy()
             open_mixed_energy_dialog(app, issue, reopen_coherence=True)
 
+        def link(item, detail):
+            ident = int(item.key.split(':')[1])
+            with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                options = case_coherence.original_choices(con, community_id, ident)
+            if not options:
+                messagebox.showwarning('Abono', 'Registra primero el original o revisa proveedor y suministro.',
+                                       parent=dialog)
+                return
+            if hasattr(detail, 'original_selector'):
+                return
+            menu = ctk.CTkOptionMenu(detail, values=list(options))
+            detail.original_selector = menu
+            menu.set('Selecciona el original verificado')
+            menu.pack(fill='x', padx=8, pady=4)
+            reason = ctk.CTkEntry(detail, placeholder_text='Motivo de la corrección')
+            reason.pack(fill='x', padx=8, pady=4)
+
+            def save_link():
+                try:
+                    if app.id_comunidad != community_id or menu.get() not in options:
+                        raise ValueError('Comprueba la comunidad y elige una factura.')
+                    with closing(gestor_bd.conectar(str(app.ruta_bd_expedientes))) as con:
+                        case_coherence.bind_original(con, community_id, item, options[menu.get()], reason.get())
+                except (ValueError, RuntimeError) as error:
+                    messagebox.showwarning('Abono', str(error), parent=dialog)
+                    return
+                app._refrescar_expediente()
+                refresh()
+            ctk.CTkButton(detail, text='Guardar vínculo y revisar', command=save_link).pack(anchor='w', padx=8)
+
         _coherence_findings(content, report, accept, historical=historical, correct=generate,
-                            mixed=mixed, split=split, past=tuple(past.values()))
+                            mixed=mixed, split=split, past=tuple(past.values()), link=link)
         if profile is None:
             return
         if report.notes:
