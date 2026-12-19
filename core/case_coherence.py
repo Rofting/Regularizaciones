@@ -423,7 +423,7 @@ def original_choices(con, community, ident):
         return {}
     rows, links = adjustment_context(con, community, credit['id_periodo'])
     raw = links.get(ident, {}).get('ajuste_original', set())
-    return {f"{r['num_factura']} · {r['ejercicio']} · {r['fecha_factura']} · {r['importe_total']:.2f} € · "
+    return {f"{r['num_factura']} · {r['proveedor']} · {r['ejercicio']} · {r['fecha_factura']} · {r['importe_total']:.2f} € · "
             f"{_point(r) or 'sin CUPS'} · ID {r['id_factura']}":
             (r['id_factura'], _manual_signature(credit, r, raw))
             for r in reversed(rows) if _compatible_original(credit, r)}

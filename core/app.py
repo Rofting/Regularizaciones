@@ -3041,10 +3041,20 @@ if __name__ == "__main__":
                             audit.execute("""UPDATE extraction_candidates SET value=?
                                 WHERE field_name='ajuste_original' AND value='EN20250901'""", (wrong,))
                             verify(label, token)
-                        audit.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
+                        other = """INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,proveedor,
                             num_factura,fecha_inicio,fecha_fin,importe_total,cups_o_referencia)
                             SELECT id_comunidad,id_periodo,tipo_suministro,'Otro emisor QA',num_factura,
-                            fecha_inicio,fecha_fin,15,cups_o_referencia FROM facturas WHERE num_factura='EN20250901'""")
+                            fecha_inicio,fecha_fin,15,? FROM facturas WHERE num_factura='EN20250901'"""
+                        try:
+                            audit.execute(other, ("ES" + "1" * 16 + "ZZ",))
+                        except sqlite3.IntegrityError as exc:
+                            if "UNIQUE constraint failed: facturas.id_comunidad" not in str(exc):
+                                raise
+                            cases["colisión exacta"] = str(exc)
+                            audit.rollback()
+                        else:
+                            raise RuntimeError("Se admitió la misma clave dos veces")
+                        audit.execute(other, (None,))
                         cid = audit.execute("SELECT id_factura FROM facturas WHERE num_factura='AB20250902'").fetchone()[0]
                         options = case_coherence.original_choices(audit, community, cid)
                         if len(options) != 1 or '121.00' not in next(iter(options)):
