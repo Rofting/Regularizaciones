@@ -3074,8 +3074,10 @@ if __name__ == "__main__":
                     # Corregir en la copia de prueba los dos abonos antes de generar los PDF.
                     con.execute("""UPDATE extraction_candidates SET value='EN2O250901'
                         WHERE field_name='ajuste_original' AND value='EN20250901'""")
-                    con.execute("""DELETE FROM archivos_procesados WHERE id_factura IN
-                        (SELECT id_factura FROM facturas WHERE num_factura='AB20250903')""")
+                    con.execute("""DELETE FROM extraction_candidates WHERE field_name='ajuste_original'
+                        AND id_document IN (SELECT CAST(substr(a.nombre_archivo,17) AS INTEGER)
+                        FROM archivos_procesados a JOIN facturas f ON f.id_factura=a.id_factura
+                        WHERE f.num_factura='AB20250903')""")
                     con.commit()
                     for token in ("Falta la referencia", "Posible confusión OCR"):
                         item, = [f for f in case_coherence.supply_findings(con, community, period)
@@ -3091,6 +3093,18 @@ if __name__ == "__main__":
                         audit.row_factory = sqlite3.Row
                         audit.execute("UPDATE facturas SET importe_total=100 WHERE num_factura='EN20250901'")
                         verify("vínculo caducado", "Cambió el abono")
+                        manual = audit.execute("""INSERT INTO facturas(id_comunidad,id_periodo,tipo_suministro,
+                            proveedor,cups_o_referencia,num_factura,fecha_factura,fecha_inicio,fecha_fin,
+                            dias_facturados,consumo_total,unidad_consumo,termino_fijo,termino_variable,importe_total)
+                            SELECT id_comunidad,id_periodo,tipo_suministro,proveedor,cups_o_referencia,
+                            'MANUAL-32','2025-10-12',fecha_inicio,fecha_fin,dias_facturados,-70,unidad_consumo,
+                            -14,-56,-70 FROM facturas WHERE num_factura='EN20250901'""").lastrowid
+                        audit.commit()
+                        item, = [f for f in case_coherence.supply_findings(audit, community, period)
+                                 if f.key == f"reference:{manual}" and not f.can_accept]
+                        choice, = case_coherence.original_choices(audit, community, manual).values()
+                        case_coherence.bind_original(audit, community, item, choice, "Abono sin PDF en papel")
+                        verify("manual sin PDF acumulado", "Exceso de 9,50")
                 else:
                     # Original + abono + sustitución + segundo abono + sustitución definitiva.
                     def linked(number, ref, source=None):
