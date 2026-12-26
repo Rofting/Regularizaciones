@@ -179,6 +179,12 @@ def normalise_reading_source(
     table = _reading_table(path, text_reader)
     if table is None:
         raise ValueError(f"{path.name}: no se reconoce la tabla de lecturas")
+    from community_folder import start_after_opening_month
+
+    def opening(when: str, closing: str) -> str:
+        # La lectura «7/2025» que cierra el año anterior abre este período.
+        return start.isoformat() if start_after_opening_month(when, closing) == start.isoformat() else when
+
     services: list[str] = []
     readings: dict[tuple[str, str], dict[str, tuple[str, object]]] = {}
     for row in table.rows:
@@ -188,8 +194,9 @@ def normalise_reading_source(
         if service not in services:
             services.append(service)
         meter = row.get("contador") or row["vivienda"]
-        for when, value in ((row.get("fecha_ant") or table.start or start.isoformat(), row.get("val_ant")),
-                            (row.get("fecha_act") or table.end or end.isoformat(), row.get("val_act"))):
+        first = str(row.get("fecha_ant") or table.start or start.isoformat())[:10]
+        last = str(row.get("fecha_act") or table.end or end.isoformat())[:10]
+        for when, value in ((opening(first, last), row.get("val_ant")), (last, row.get("val_act"))):
             if value is not None:
                 readings.setdefault((row["vivienda"], str(when)[:10]), {})[service] = (meter, value)
     from openpyxl import Workbook
@@ -309,6 +316,8 @@ def scan_batch(
         entry.name = proposal.name or folder_name
         if proposal.name_warning:
             entry.reasons.append(proposal.name_warning)
+        if proposal.period_note:
+            entry.reasons.append(proposal.period_note)
         entry.start, entry.end = _parse_iso(proposal.start), _parse_iso(proposal.end)
         entry.owners = proposal.owners
         entry.readings = tuple(proposal.readings)

@@ -66,6 +66,22 @@ class CommunityFolderTest(unittest.TestCase):
                 self.assertEqual("LAS ACACIAS 12", proposal.name)
                 self.assertIsNone(proposal.name_warning)
 
+    def test_a_year_between_two_readings_of_the_same_month_starts_the_next_month(self):
+        """«7/2025» a «7/2026» son doce meses: la primera cierra el ejercicio anterior."""
+        from openpyxl import Workbook
+        for first, last, start in (("7/2025", "7/2026", "2025-08-01"), ("12/2024", "12/2025", "2025-01-01"),
+                                   ("8/2025", "7/2026", "2025-08-01"), ("7/2025", "9/2025", "2025-07-01")):
+            with self.subTest(first=first, last=last), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory) / "731"
+                folder.mkdir()
+                book = Workbook()
+                book.active.append(["Cod.", "Propiedad", "Nombre", first, last, "8 CONS. ACS"])
+                book.active.append([1, "1ºA", "Uno", 10, 25, 15])
+                book.save(folder / "Lecturas.xlsx")
+                proposal = propose_from_folder(folder)
+                self.assertEqual(start, proposal.start)
+                self.assertEqual(first[:-5] == last[:-5], bool(proposal.period_note))
+
     def test_community_name_patterns(self):
         for text, expected in (
             ("C.P. Residencial Sol 4 - CIF H12345674", "RESIDENCIAL SOL 4"),

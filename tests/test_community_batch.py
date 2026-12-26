@@ -115,6 +115,23 @@ class CommunityBatchTest(unittest.TestCase):
                          [tuple(row) for row in rows])
         self.assertEqual(2, self.connection.execute("SELECT count(*) FROM regularization_cases").fetchone()[0])
 
+    def test_the_opening_reading_of_a_twelve_month_report_is_loaded_at_the_period_start(self):
+        """«7/2025» a «7/2026»: período desde agosto y ninguna lectura inicial perdida."""
+        path = self.community("904 - CP Cuatro")
+        workbook = Workbook()
+        workbook.active.append(["Cod.", "Propiedad", "Nombre", "7/2025", "7/2026", "8 CONS. ACS"])
+        workbook.active.append([1, "1º A", "Vecino uno", 100, 130, 30])
+        workbook.active.append([2, "1º B", "Vecino dos", 50, 60, 10])
+        workbook.save(path / "lecturas.xlsx")
+        entries = self.scan()
+        self.assertEqual((date(2025, 8, 1), date(2026, 7, 31)),
+                         (entries["904 - CP Cuatro"].start, entries["904 - CP Cuatro"].end))
+        self.assertEqual("created", self.create(entries)[0].status)
+        self.assertEqual(
+            [("2025-08-01", 50), ("2025-08-01", 100), ("2026-07-31", 60), ("2026-07-31", 130)],
+            [tuple(row) for row in self.connection.execute(
+                "SELECT fecha_lectura,valor_acumulado FROM lecturas_vecino ORDER BY 1,2")])
+
     def test_repeating_the_batch_does_not_duplicate(self):
         self.community("901 - CP Uno")
         self.create(self.scan())

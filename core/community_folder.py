@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -46,6 +47,7 @@ class FolderProposal:
     start: str | None = None
     end: str | None = None
     name_warning: str | None = None
+    period_note: str | None = None
 
     @property
     def summary(self) -> str:
@@ -61,6 +63,8 @@ class FolderProposal:
             lines.append(f"Período de las lecturas: {self.start} → {self.end}")
         if self.name_warning:
             lines.append(self.name_warning)
+        if self.period_note:
+            lines.append(self.period_note)
         if self.ignored:
             lines.append(f"Sin usar: {len(self.ignored)} archivo(s)")
         return "\n".join(lines)
@@ -172,8 +176,25 @@ def propose_from_folder(
         proposal.name = folder_name
     proposal.cif = Counter(tax_ids).most_common(1)[0][0] if tax_ids else None
     if periods:
-        proposal.start, proposal.end = Counter(periods).most_common(1)[0][0]
+        first, proposal.end = Counter(periods).most_common(1)[0][0]
+        proposal.start = start_after_opening_month(first, proposal.end)
+        if proposal.start != first:
+            proposal.period_note = (
+                f"Las lecturas van de {first[5:7]}/{first[:4]} a {proposal.end[5:7]}/{proposal.end[:4]}: la primera "
+                "cierra el ejercicio anterior, así que el período empieza el mes siguiente. Comprueba las fechas.")
     return proposal
+
+
+def start_after_opening_month(start: str, end: str) -> str:
+    """Un informe «7/2025 – 7/2026» abarca doce meses, no trece: abre en agosto."""
+    try:
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError:
+        return start
+    whole_months = first.day == 1 and (last + timedelta(days=1)).day == 1
+    if whole_months and (last.year, last.month) == (first.year + 1, first.month):
+        return date(first.year + first.month // 12, first.month % 12 + 1, 1).isoformat()
+    return start
 
 
 _GENERIC_WORDS = frozenset(
