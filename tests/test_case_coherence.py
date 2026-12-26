@@ -163,6 +163,17 @@ class CaseCoherenceTest(unittest.TestCase):
         self.connection.execute("UPDATE facturas SET proveedor='Otro',consumo_total=-500 WHERE num_factura='AB-1'")
         self.assertTrue(any('proveedor no coincide' in item for item in errors()))
 
+    def test_water_bill_missing_one_block_is_flagged(self):
+        """Recibo real: 150,23 € de desglose y 201,64 € de total; faltaba una cuota."""
+        def flagged(total):
+            self.connection.execute("""UPDATE facturas SET termino_fijo=46.94,termino_variable=103.29,
+                importe_total=? WHERE tipo_suministro='AGUA'""", (total,))
+            self.connection.commit()
+            return any(f.key.startswith('invoice_components:') and 'AGUA' in f.message
+                       for f in self.report().findings)
+        self.assertTrue(flagged(201.64))
+        self.assertFalse(flagged(165.25))  # sólo el 10 % de IVA
+
     def test_adjustment_chain_across_periods(self):
         def row(i, number, amount, period=1):
             return dict(id_factura=i, num_factura=number, importe_total=amount, ejercicio=str(period),

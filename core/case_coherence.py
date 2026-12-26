@@ -233,7 +233,9 @@ def evaluate(con: sqlite3.Connection, case_id: int, profile) -> CoherenceReport:
         if not components or not total or abs(components - total) <= Decimal('0.01'):
             continue
         ratio = total / components
-        if ratio < Decimal('0.98') or ratio > Decimal('1.40'):
+        # El agua lleva un 10 % de IVA: una diferencia mayor es un bloque sin leer.
+        highest = Decimal('1.15') if str(invoice['tipo_suministro']).upper() == 'AGUA' else Decimal('1.40')
+        if ratio < Decimal('0.98') or ratio > highest:
             add(f'invoice_components:{invoice["id_factura"]}',
                 f'Factura {invoice["num_factura"] or invoice["id_factura"]} de {invoice["tipo_suministro"]}: '
                 f'término fijo + variable = {components} € y total = {total} €. La diferencia es mayor que '

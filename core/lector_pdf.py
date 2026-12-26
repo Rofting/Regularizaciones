@@ -1292,6 +1292,9 @@ def extraer_datos_agua_zaragoza(texto: str, config: dict) -> dict:
         # Cada bloque declara su total (cuota fija + cuota variable): si el OCR
         # pierde una cuota variable se recupera restando la fija de su total.
         variables = [round(total - fijo, 2) for total, fijo in zip(totales, fijos)]
+    elif variables and len(fijos) < len(variables) and len(totales) == len(variables):
+        # Lo mismo cuando la perdida es una cuota fija.
+        fijos = [round(total - variable, 2) for total, variable in zip(totales, variables)]
 
     if fijos:
         datos["termino_fijo"] = sum(fijos)

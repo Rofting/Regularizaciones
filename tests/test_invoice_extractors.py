@@ -229,6 +229,29 @@ class ZaragozaWaterBillTest(unittest.TestCase):
         other = self.DETALLE.replace("00000038887SC", "00000099999SC")
         self.assertNotEqual((), batched_invoice_numbers(self.PORTADA + other))
 
+    def test_a_fixed_quota_lost_by_ocr_is_recovered_from_its_block_total(self):
+        from lector_pdf import extraer_datos_agua_zaragoza
+
+        # «e1,228943»: el símbolo € leído como letra rompía el segundo bloque.
+        broken = self.DETALLE.replace("1,228943", "e1,228943")
+        datos = extraer_datos_agua_zaragoza(
+            self.PORTADA + broken, {"regex": {"importe_total": r"TOTAL A PAGAR\s+([\d.,]+)"}},
+        )
+
+        self.assertAlmostEqual(85.65, datos["termino_fijo"], places=2)
+        self.assertAlmostEqual(175.14, datos["termino_fijo"] + datos["termino_variable"], places=2)
+
+    METER = (
+        "Consumo (m³)\n69\nlitros/día\nLectura anterior (m³)\n1.850 23-02-26\n"
+        "Última lectura (m³)\n1.919 21-03-26\nPrecio último m³ consumido (€)\n1,50\n"
+        "(*) Consumo medio histórico = 2.274 litros/día\n1 m³ = 1 metro cubico = 1.000 litros\n"
+    )
+
+    def test_volume_is_read_when_both_meter_readings_confirm_it(self):
+        self.assertEqual(("found", "69"), period_consumption(self.METER, "consumo_m3")[:2])
+        doubtful = self.METER.replace("1.919", "1.991")
+        self.assertNotEqual("found", period_consumption(doubtful, "consumo_m3")[0])
+
     def test_ocr_accent_does_not_lose_the_supply_variable_quota(self):
         from lector_pdf import extraer_datos_agua_zaragoza
 

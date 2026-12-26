@@ -746,11 +746,30 @@ def _meter_volume_rows(text):
     return results
 
 
+_METER_M3 = r'\s*\(m.{0,3}\)\s*(\d{1,3}(?:\.\d{3})+|\d+)(?![\d.,])'
+
+
+def _meter_box_volume(text):
+    """Recuadro del contador: el consumo impreso es última lectura menos anterior."""
+    plain = _strip_accents(text).casefold()
+
+    def values(label):
+        return {int(hit.replace('.', '')) for hit in re.findall(label + _METER_M3, plain)}
+
+    previous, last = values(r'\blectura anterior'), values(r'ltima lectura')
+    if len(previous) != 1 or len(last) != 1:
+        return []
+    used = last.pop() - previous.pop()
+    if used < 0 or used not in values(r'(?m:^)\s*consumo'):
+        return []
+    return [(4, str(used), f'Lecturas del contador: consumo {used} m³')]
+
+
 def period_consumption(text: str, field_name: str):
     """Clasifica cantidades por unidad, concepto y periodo sin escoger un gráfico."""
     unit = {'consumo_kwh': r'kwh', 'consumo_m3': r'm(?:3|³)'}[field_name]
     pattern = re.compile(rf'(?<![\d.,]){_QUANTITY}\s*{unit}(?![\w³])')
-    candidates = _meter_volume_rows(text) if field_name == 'consumo_m3' else []
+    candidates = _meter_volume_rows(text) + _meter_box_volume(text) if field_name == 'consumo_m3' else []
     if field_name == 'consumo_kwh':
         # «Total (kWh): 84.684,16» es el total del periodo con su etiqueta: gana
         # a cualquier cifra suelta (promedios, histórico, comparativas).
