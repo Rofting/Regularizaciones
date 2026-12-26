@@ -35,7 +35,7 @@ _MONTH_NAMES = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _DATE_NUMERIC = r"\d{1,2}\s?[./-]\s?\d{1,2}\s?[./-]\s?(?:\d{4}|\d{2})(?!\d)"
 _DATE_ISO = r"\d{4}-\d{2}-\d{2}"
 _DATE_TEXT = (
-    rf"\d{{1,2}}\s+(?:de\s+)?(?:{_MONTH_NAMES})\.?\s+(?:de\s+)?(?:\d{{4}}|\d{{2}})(?!\d)"
+    rf"\d{{1,2}}(?:\s+|\s?[-/]\s?)(?:de\s+)?(?:{_MONTH_NAMES})\.?(?:\s+|\s?[-/]\s?)(?:de\s+)?(?:\d{{4}}|\d{{2}})(?!\d)"
 )
 _DATE = rf"(?:{_DATE_ISO}|{_DATE_NUMERIC}|{_DATE_TEXT})"
 _RANGE_SEPARATOR = r"\s*(?:a|al|hasta(?:\s+el)?|y(?:\s+el)?|-|–|—)\s*"
@@ -105,7 +105,7 @@ def _iso_date(value: str) -> str | None:
             return None
     else:
         textual = re.fullmatch(
-            rf"(\d{{1,2}})\s+(?:de\s+)?({_MONTH_NAMES})\.?\s+(?:de\s+)?(\d{{4}}|\d{{2}})",
+            rf"(\d{{1,2}})(?:\s+|\s?[-/]\s?)(?:de\s+)?({_MONTH_NAMES})\.?(?:\s+|\s?[-/]\s?)(?:de\s+)?(\d{{4}}|\d{{2}})",
             cleaned,
         )
         if textual:
@@ -331,9 +331,12 @@ _INVOICE_DATE_PATTERNS: tuple[tuple[str, str], ...] = (
         rf"(?:\s+(?:de\s+)?(?:la\s+)?factura)?\s*[:\-]?\s*(?P<value>{_DATE})",
         "high",
     ),
-    (rf"\bfactura\b[^\n]{{0,60}}?\b(?:de\s+)?fecha\s*[:\-]?\s*(?P<value>{_DATE})", "high"),
+    (rf"\b(?:factura|fra)\b[^\n]{{0,60}}?\b(?:de\s+)?fecha[^\S\n]*[:\-]?[^\S\n]*(?P<value>{_DATE})", "high"),
     (rf"\bemitida\s+el\s+(?P<value>{_DATE})", "high"),
+    (rf"^\s*factura\s+(?P<value>{_DATE})", "high"),
     (rf"^\s*fecha\s*[:\-]?\s*(?P<value>{_DATE})", "medium"),
+    # «… 50014 Zaragoza FECHA 31/03/2026»; «en fecha …» habla de otra cosa.
+    (rf"(?<!\ben )(?<!\bde )\bfecha[^\S\n]*[:=]?[^\S\n]*(?P<value>{_DATE})", "medium"),
 )
 
 _NUMBER_PATTERNS = (
@@ -378,7 +381,8 @@ def invoice_header_numbers(text: str) -> tuple[str, ...]:
         _extract_number(line, 'header', fields)
         if 'num_factura' in fields:
             value = fields['num_factura'].value
-            numbers.setdefault(value.casefold(), value)
+            # El OCR confunde la O con el cero y la I con el uno en el mismo número.
+            numbers.setdefault(value.casefold().translate(str.maketrans("oil", "011")), value)
     return tuple(numbers.values())
 
 
@@ -416,8 +420,56 @@ def batched_invoice_numbers(text: str) -> tuple[str, ...]:
     return numbers if len(numbers) > 2 else ()
 
 
+_HEADER_ROW = re.compile(
+    r"\b(?:factura|fra|documento\s+n[uú]mero)\b.*\bfecha\b|\bfecha\b.*\bfactura\b"
+    r"|\bf\.?\s*expedici[oó]n\b|\bn[uú]mero\s+fecha\b", re.IGNORECASE)
+
+
+def _extract_header_row(text: str, family: str, fields: dict[str, FieldEvidence]) -> None:
+    """Fecha y número de una cabecera en tabla: «Nº FACTURA  FECHA» y los datos debajo."""
+    lines = text.splitlines()
+    for index, header in enumerate(lines):
+        label = _HEADER_ROW.search(header)
+        if label is None or re.search(_DATE, header, re.IGNORECASE):
+            continue
+        # Con el vencimiento en una columna anterior no se sabe qué fecha es cuál.
+        before = re.split(r"\bfecha\b", header, maxsplit=1, flags=re.IGNORECASE)[0]
+        if re.search(r"\b(?:vencimiento|vto|cargo)\b", before, re.IGNORECASE):
+            continue
+        for row in lines[index + 1:index + 3]:
+            match = re.search(_DATE, row, re.IGNORECASE)
+            value = _iso_date(match.group(0)) if match else None
+            if not value:
+                continue
+            fragment = f"{header.strip()} {row.strip()}"
+            fields["fecha_factura"] = _evidence(
+                "fecha_factura", value, fragment, family=family, rule="header-row:v1")
+            number = None
+            if re.search(r"(?:factura|n[uú]mero)\s+fecha", header, re.IGNORECASE):
+                number = re.search(rf"(?<!\S)(?P<value>{_TOKEN})\s*$", row[:match.start()], re.IGNORECASE)
+            elif re.search(r"documento\s+n[uú]mero", header, re.IGNORECASE):
+                number = re.search(r"\bfactura\s+(?:\d\s+)?(?P<value>\d{4,})\b", row[:match.start()], re.IGNORECASE)
+            if number:
+                fields["num_factura"] = _evidence(
+                    "num_factura", number.group("value"), fragment, family=family, rule="header-row:v1")
+            return
+        # En un escaneo cada celda es una línea: la fecha va sola más abajo.
+        if re.fullmatch(r"\s*fecha\s+(?:de\s+)?factura\s*", header, re.IGNORECASE):
+            for row in lines[index + 1:index + 12]:
+                value = _iso_date(row) if re.fullmatch(_DATE, row.strip(), re.IGNORECASE) else None
+                if value:
+                    fields["fecha_factura"] = _evidence(
+                        "fecha_factura", value, f"{header.strip()} {row.strip()}",
+                        confidence="medium", family=family, rule="stacked-header:v1")
+                    return
+
+
 def _extract_invoice_date(text: str, family: str, fields: dict[str, FieldEvidence]) -> None:
     for pattern, confidence in _INVOICE_DATE_PATTERNS:
+        if confidence == "medium":
+            _extract_header_row(text, family, fields)
+            if "fecha_factura" in fields:
+                return
         for match in re.finditer(pattern, text, _FLAGS):
             value = _iso_date(match.group("value"))
             if value:
@@ -428,6 +480,8 @@ def _extract_invoice_date(text: str, family: str, fields: dict[str, FieldEvidenc
 
 
 def _extract_number(text: str, family: str, fields: dict[str, FieldEvidence]) -> None:
+    if "num_factura" in fields:
+        return
     for match in _iter_matches(_NUMBER_PATTERNS, text):
         value = match.group("value").strip(".,-/_")
         if len(value) < 2 or re.fullmatch(_DATE, value, re.IGNORECASE):
@@ -568,6 +622,19 @@ def _select_amounts(
     return chosen, None
 
 
+def _printed_vat_triple(text: str) -> tuple[Decimal, Decimal, Decimal] | None:
+    """Base, IVA y total impresos que cuadran entre sí con un tipo legal; el mayor."""
+    printed = {value for _raw, value in _money_in(text.replace("\n", " ")) if value > 0}
+    matches = []
+    for base in printed:
+        for rate in ("0.21", "0.10", "0.04"):
+            for cents in (-1, 0, 1):
+                vat = (base * Decimal(rate)).quantize(Decimal("0.01")) + Decimal(cents) / 100
+                if vat > 0 and vat in printed and base + vat in printed:
+                    matches.append((base, vat, base + vat))
+    return max(matches, key=lambda item: item[2], default=None)
+
+
 def _extract_amounts(
     text: str, family: str, fields: dict[str, FieldEvidence], diagnostics: list[str]
 ) -> None:
@@ -588,7 +655,23 @@ def _extract_amounts(
     if table.get("total"):
         total.insert(0, table["total"])
 
+    # Un IVA idéntico a la base es la base leída dos veces («IVA 21 % de 9.769,38»).
+    iva = [item for item in iva if not (base and item.value) or item.value != base[0].value]
     chosen, verified = _select_amounts(base, iva, total)
+    if verified is not True:
+        # «SUBTOTAL … TOTAL» de una línea de detalle da la base como total. Sólo
+        # vale una terna impresa que cuadre con un tipo de IVA; si no, se pregunta.
+        found = chosen.get("importe_total")
+        suspicious = found is None or verified is False or bool(base and 0 < found.value <= base[0].value)
+        triple = _printed_vat_triple(text) if suspicious else None
+        if triple and (found is None or abs(triple[2]) >= abs(found.value)):
+            fragment = " + ".join(format(value, ".2f") for value in triple[:2]) + f" = {triple[2]:.2f}"
+            chosen = {name: _Candidate(value, fragment)
+                      for name, value in zip(("base_imponible", "iva", "importe_total"), triple)}
+            verified = True
+        elif found and base and iva and iva[0].value and 0 < found.value <= base[0].value:
+            del chosen["importe_total"]
+            diagnostics.append("total_not_above_base")
     for name, candidate in chosen.items():
         confidence = candidate.confidence
         rule = "v1"
@@ -768,7 +851,8 @@ def _meter_box_volume(text):
 def period_consumption(text: str, field_name: str):
     """Clasifica cantidades por unidad, concepto y periodo sin escoger un gráfico."""
     unit = {'consumo_kwh': r'kwh', 'consumo_m3': r'm(?:3|³)'}[field_name]
-    pattern = re.compile(rf'(?<![\d.,]){_QUANTITY}\s*{unit}(?![\w³])')
+    # El 3 de «m3 152.312 kWh» es la unidad anterior, no el primer millar.
+    pattern = re.compile(rf'(?<![\d.,])(?<!\bm){_QUANTITY}\s*{unit}(?![\w³])')
     candidates = _meter_volume_rows(text) + _meter_box_volume(text) if field_name == 'consumo_m3' else []
     if field_name == 'consumo_kwh':
         # «Total (kWh): 84.684,16» es el total del periodo con su etiqueta: gana
@@ -814,6 +898,13 @@ def period_consumption(text: str, field_name: str):
                     priority = 3 if explicit else (2 if total else 1)
                     candidates.append((priority, value, fragment))
         previous = raw.strip()
+    if not candidates and field_name == 'consumo_kwh':
+        # Naturgy: «111.760 kWh x …», «30.480 kWh x …» y el peaje sobre la suma.
+        billed = {Decimal(_quantity(hit)) for hit in re.findall(
+            _QUANTITY.replace('?P<value>', '') + r'\s*kwh\s?[x×]', _strip_accents(text).casefold())}
+        whole = max(billed, default=None)
+        if len(billed) > 1 and whole == sum(billed) - whole:
+            return 'found', _quantity(str(whole)), f'{whole} kWh: suma de los tramos facturados'
     if not candidates:
         return ('excluded' if excluded else 'none'), None, None
     rank = max(priority for priority, _, _ in candidates)
@@ -850,8 +941,30 @@ def _extract_standard(profile: ProviderProfile, text: str) -> ExtractionBundle:
     return bundle
 
 
+def _fenie_details(text: str) -> dict[str, tuple[str, str]]:
+    """Consumo por tramos y totales de energía y potencia de Feníe."""
+    found = {}
+    used = re.search(r"^\s*consumo:\s*(?P<bands>(?:\d[\d.]*,\d{2}\s*){1,6})$", text, _FLAGS)
+    if used:
+        total = sum((_decimal(band) for band in used.group("bands").split()), Decimal(0))
+        found["consumo_kwh"] = (format(total, ".2f"), used.group(0))
+    energy = re.search(rf"^P1:.*kwh\s*=.*?€\s+({_MONEY_CORE})\s*€\s*$", text, _FLAGS)
+    power = re.search(
+        rf"t[eé]rmino de potencia[\s\S]*?^(?:P1:.*€\s+)?({_MONEY_CORE})\s*€\s*$[\s\S]*?excesos de potencia",
+        text, _FLAGS)
+    if energy and power:
+        for name, match in (("termino_variable", energy), ("termino_fijo", power)):
+            found[name] = (format(_decimal(match.group(1)), ".2f"), match.group(0))
+    return found
+
+
 def _extract_electricity(profile: ProviderProfile, text: str) -> ExtractionBundle:
     bundle = _add_quantity(_extract_common(profile, text), text, profile, "consumo_kwh")
+    if profile.key == "FENIE_ENERGIA":
+        fields = dict(bundle.fields)
+        for name, (value, fragment) in _fenie_details(text).items():
+            fields[name] = _evidence(name, value, fragment, family=profile.extractor_family)
+        bundle = ExtractionBundle(fields, bundle.diagnostics)
     return _with_cups(bundle, text, profile)
 
 
@@ -877,9 +990,14 @@ _FAMILY_EXTRACTORS: Mapping[str, Callable[[ProviderProfile, str], ExtractionBund
 }
 
 
+def join_split_amounts(text: str) -> str:
+    """«2 .070,20 €» y «11.820 ,95 €»: el PDF separa el importe antes del signo."""
+    return re.sub(r"(?<=\d)[ \u00a0](?=\.\d{3},\d{2}(?!\d)|,\d{2}(?!\d))", "", text)
+
+
 def extract_invoice_fields(profile: ProviderProfile, text: str) -> ExtractionBundle:
     extractor = _FAMILY_EXTRACTORS.get(profile.extractor_family, _extract_standard)
-    return extractor(profile, text or "")
+    return extractor(profile, join_split_amounts(text or ""))
 
 
 __all__ = [

@@ -93,6 +93,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
         r"\bFACTURA\s*(?:N[OU]|NUMERO|N[º°])\b",
         r"\bN[º°]\s*FACTURA\b",
         r"\bNUMERO\s*DE\s*FACTURA\b",
+        r"\bN[Oº°]\.?\s*FRA\b",
         r"\bFACTURA SIMPLIFICADA\b",
         r"\bINVOICE\b",
     )
@@ -120,7 +121,7 @@ def _looks_like_invoice(text: str) -> tuple[bool, tuple[str, ...]]:
 # They only classify the document when no complete invoice structure exists or
 # when they sit in the header, where a document states what it is.
 _HEADER_CHARS = 500
-_SOFT_RULES = frozenset({"quote", "delivery_note", "bank_receipt", "report"})
+_SOFT_RULES = frozenset({"quote", "delivery_note", "bank_receipt", "report", "other"})
 
 
 def classify_document(text: str, filename: str) -> DocumentClassification:
@@ -172,6 +173,8 @@ def classify_document(text: str, filename: str) -> DocumentClassification:
             "report",
             (r"\bINFORME TECNICO\b", r"\bACTA DE (?:INSPECCION|REVISION)\b"),
         ),
+        # Relación de facturas pendientes: sumarla duplicaría las facturas.
+        ("other", "account-statement", (r"\bESTADO DE CUENTA\b",)),
     )
     for kind, rule_suffix, patterns in explicit_rules:
         scope = header if kind in _SOFT_RULES and is_invoice else normalized
@@ -203,6 +206,10 @@ def classify_document(text: str, filename: str) -> DocumentClassification:
         r"\bCERTIFICADO\b",
         r"\bCONTRATO\b",
         r"\bCOMUNICADO\b",
+        r"\bA ?V ?I ?S ?O +I ?M ?P ?O ?R ?T ?A ?N ?T ?E\b",
+        r"\bPARTE (?:DE )?MANTENIMIENTO\b",
+        r"\bINFORME DE INSTALACION\b",
+        r"\bTEMP\.?\s*-?\s*HUMOS\b",
     )
     if other_evidence:
         return _classification("other", "high", "other", other_evidence)

@@ -29,7 +29,7 @@
         "consumo_kwh": "Consumo\\s+\\(real\\)\\s+[\\d\\.,]+\\s+m3\\s+(?P<valor>[\\d\\.,]+)\\s+kWh",
         "_nota_columnas": "El PDF de Baser mezcla dos columnas al extraer texto: el valor en euros de Disponibilidad/Impuesto aparece ANTES de su etiqueta (artefacto de reconstruccion por coordenadas). El IVA se lee del bloque limpio final 'Base Imponible/IVA/Total a pagar', no del bloque 'Total IVA (21%) de X' que sale corrupto.",
         "termino_fijo": "(?P<valor>[\\d\\.]+,[\\d]+)e\\s*\\n\\s*Lect\\.\\s*Anterior",
-        "termino_variable": "gas\\s+natural\\s*\\n(?P<valor>[\\d\\.]+,[\\d]+)e\\s*\\n\\s*CONSUMOS",
+        "termino_variable": "(?:gas\\s+natural\\s*\\n(?=[\\d\\.]+,[\\d]+e\\s*\\n\\s*CONSUMOS)|CONSUMOS[^\\n]*?\\bConsumo\\s+)(?P<valor>[\\d\\.]+,[\\d]+)\\s*e",
         "impuestos": "(?P<valor>[\\d\\.]+,[\\d]+)e\\s*\\n\\s*Impuesto\\s+sobre\\s+Hidrocarburos",
         "iva": "IVA\\s*\\(21%\\)\\s*(?P<valor>[\\d\\.]+,[\\d]+)\\s*e",
         "importe_total": "Total[\\s\\xa0]+a[\\s\\xa0]+pagar[\\s\\xa0]+(?P<valor>[\\d\\.]+,[\\d]+)\\s+e",

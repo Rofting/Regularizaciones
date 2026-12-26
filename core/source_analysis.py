@@ -36,6 +36,32 @@ from provider_registry import (
 
 
 INVOICE_FIELDS = ("fecha_inicio", "fecha_fin", "importe_total")
+# Servicios sin contador y entregas de gasóleo: si no imprimen período se imputan
+# por su fecha de factura, que es el criterio del despacho. Los suministros con
+# contador siempre se preguntan.
+_DATED_BY_ISSUE = frozenset({
+    "MANTENIMIENTO", "LIMPIEZA", "ASCENSORES", "CALDERAS", "CONTADORES", "GASOLEO", "COMBUSTIBLE",
+})
+_METERED_TEXT = re.compile(r"\bkwh|\bm(?:3|³)|\bcups\b", re.IGNORECASE)
+
+
+def _with_issue_date_period(analysis: "SourceAnalysis", text: str) -> "SourceAnalysis":
+    values = analysis.candidates
+    issued = values.get("fecha_factura")
+    supply = values.get("tipo_suministro")
+    # Sin servicio reconocido sólo falta preguntar cuál es, salvo que se mida.
+    dated = supply in _DATED_BY_ISSUE or (not supply and not _METERED_TEXT.search(text))
+    if (analysis.kind != "invoice" or not dated or not issued
+            or values.get("fecha_inicio") or values.get("fecha_fin")):
+        return analysis
+    evidence = dict(analysis.field_evidence)
+    for name in ("fecha_inicio", "fecha_fin"):
+        evidence[name] = FieldEvidence(
+            issued, "medium", "issue_date",
+            {"fragment": "Sin período impreso: se usa la fecha de la factura"}, "period-from-issue-date:v1")
+    return replace(analysis, candidates={**values, "fecha_inicio": issued, "fecha_fin": issued},
+                   field_evidence=evidence)
+
 _TABULAR_SUFFIXES = {".csv", ".xls", ".xlsx"}
 _LOCATION_KEYS = {"page", "pagina", "fragment", "excerpt", "context", "sheet", "cell"}
 
@@ -618,6 +644,9 @@ def _missing_invoice_evidence(
     legacy, _ = _legacy_invoice_candidates(profile, text, locator)
     values.update(name for name, value in legacy.items() if value)
     expected = set(INVOICE_FIELDS)
+    supply = profile.service_family or extract_invoice_fields(profile, text).fields.get("tipo_suministro")
+    if getattr(supply, "value", supply) in _DATED_BY_ISSUE and "fecha_factura" in values:
+        expected -= {"fecha_inicio", "fecha_fin"}
     if include_detail:
         if profile.service_family in {"ELECTRICIDAD", "GAS", "CALEFACCION"}:
             expected.add("consumo_kwh")
@@ -947,6 +976,7 @@ def analyse_pdf_pipeline(
             field_evidence=bundle.fields,
         )
         # Un emisor ya confirmado a mano antes no vuelve a pedir confirmación.
+        generic = _with_issue_date_period(generic, generic_text)
         return replace(generic, disposition="provider_learned") if learned_name else generic
     if match.confidence == "high" and match.rule_id != "provider:tax-id:v1":
         learn_issuer_tax_id(
@@ -1078,6 +1108,7 @@ def analyse_pdf_pipeline(
         provider_key=match.provider_key,
         field_evidence=evidence,
     ).with_supply_review(invoice_supply_conflict(provider_text, profile.service_family))
+    invoice = _with_issue_date_period(invoice, provider_text)
     return replace(invoice, required_fields=tuple(dict.fromkeys((*invoice.required_fields, *sorted(review_fields)))))
 
 

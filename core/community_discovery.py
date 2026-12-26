@@ -20,7 +20,9 @@ from document_text_service import get_document_text
 
 
 _CODE_AT_START = re.compile(r"^\s*(\d{3,6})(?=[_\s-]|$)")
-_CODE_AT_END = re.compile(r"(?:^|[_\s-])(\d{3,6})\s*$")
+# «Limpieza feb 2026» y «150126 a 271226» acaban en un año o una fecha, no en un código.
+_CODE_AT_END = re.compile(
+    r"(?:^|[_\s-])(?!20\d{2}\s*$)(?!(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])\d{2}\s*$)(\d{3,6})\s*$")
 _CODE_LABELLED = re.compile(
     r"\b(?:comunidad|cdad\.?|c\.?\s*p\.?)\s*[-#:]*\s*(\d{3,6})\b",
     re.IGNORECASE,
