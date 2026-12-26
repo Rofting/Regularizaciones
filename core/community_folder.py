@@ -9,6 +9,7 @@ rellena el asistente de alta, que sigue pidiendo confirmación.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ class FolderProposal:
     ignored: list[tuple[Path, str]] = field(default_factory=list)
     start: str | None = None
     end: str | None = None
+    name_warning: str | None = None
 
     @property
     def summary(self) -> str:
@@ -57,6 +59,8 @@ class FolderProposal:
         ]
         if self.start and self.end:
             lines.append(f"Período de las lecturas: {self.start} → {self.end}")
+        if self.name_warning:
+            lines.append(self.name_warning)
         if self.ignored:
             lines.append(f"Sin usar: {len(self.ignored)} archivo(s)")
         return "\n".join(lines)
@@ -159,10 +163,32 @@ def propose_from_folder(
             proposal.ignored.append((path, "otro listado de propietarios"))
     proposal.code = folder_code or (Counter(codes).most_common(1)[0][0] if codes else None)
     proposal.name = Counter(names).most_common(1)[0][0] if names else None
+    from community_batch import code_and_name_from_folder
+    folder_name = code_and_name_from_folder(folder.name)[1]
+    if folder_name and proposal.name and not _same_community(folder_name, proposal.name):
+        proposal.name_warning = (
+            f"Las facturas nombran otra comunidad («{proposal.name}»); se usa el nombre de la carpeta. "
+            "Comprueba que los documentos son de esta comunidad.")
+        proposal.name = folder_name
     proposal.cif = Counter(tax_ids).most_common(1)[0][0] if tax_ids else None
     if periods:
         proposal.start, proposal.end = Counter(periods).most_common(1)[0][0]
     return proposal
+
+
+_GENERIC_WORDS = frozenset(
+    "cp c p cdad com comunidad prop propietarios de del la las los el y calle c avenida avda av plaza pl paseo numero n no".split())
+
+
+def _same_community(one: str, other: str) -> bool:
+    """El mismo nombre, o uno abreviado del otro («Poblet» y «Monasterio de Poblet 30»)."""
+    def words(value):
+        plain = "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+                        if not unicodedata.combining(char))
+        return set(re.findall(r"[a-z0-9]+", plain)) - _GENERIC_WORDS
+
+    first, second = words(one), words(other)
+    return first <= second or second <= first
 
 
 def re_code(name: str) -> bool:

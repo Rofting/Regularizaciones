@@ -307,6 +307,8 @@ def scan_batch(
         folder_code, folder_name = code_and_name_from_folder(folder.name)
         entry.code = folder_code or proposal.code
         entry.name = proposal.name or folder_name
+        if proposal.name_warning:
+            entry.reasons.append(proposal.name_warning)
         entry.start, entry.end = _parse_iso(proposal.start), _parse_iso(proposal.end)
         entry.owners = proposal.owners
         entry.readings = tuple(proposal.readings)

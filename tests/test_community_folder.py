@@ -46,6 +46,26 @@ class CommunityFolderTest(unittest.TestCase):
         self.assertEqual([("presupuesto.pdf", "presupuesto")],
                          [(path.name, reason) for path, reason in proposal.ignored])
 
+    def _named(self, folder_name):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / folder_name
+            folder.mkdir()
+            (folder / "factura_gas.pdf").write_bytes(b"%PDF sintetico")
+            return propose_from_folder(folder, text_reader=lambda _path: INVOICE)
+
+    def test_a_folder_with_another_name_wins_and_warns(self):
+        proposal = self._named("731 - CP Los Olivos 3")
+        self.assertEqual("CP LOS OLIVOS 3", proposal.name)
+        self.assertIn("LAS ACACIAS 12", proposal.name_warning)
+        self.assertIn(proposal.name_warning, proposal.summary)
+
+    def test_a_shorter_or_equal_folder_name_is_not_a_conflict(self):
+        for name in ("731 - CP Las Acacias 12", "731 - Acacias", "731"):
+            with self.subTest(name=name):
+                proposal = self._named(name)
+                self.assertEqual("LAS ACACIAS 12", proposal.name)
+                self.assertIsNone(proposal.name_warning)
+
     def test_community_name_patterns(self):
         for text, expected in (
             ("C.P. Residencial Sol 4 - CIF H12345674", "RESIDENCIAL SOL 4"),
