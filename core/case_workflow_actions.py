@@ -526,6 +526,16 @@ def run_generate_excel(
             stage="excel",
             project_root=Path(project_root),
         )
+        # Sin nada pendiente, la revisión se da por terminada aquí: no hay que
+        # abrir «Confirmar fuentes» con la lista vacía sólo para cambiar el estado.
+        if expedient_service.get_case(connection, id_case).status == "under_review":
+            reviewed = document_review.validate_case_ready(connection, id_case, project_root)
+            if reviewed.status != "ready_for_calculation":
+                report = case_readiness.evaluate_case_readiness(connection, id_case, Path(project_root))
+                raise WorkflowBlockedError("; ".join(
+                    blocker.message for blocker in report.for_stage("distribution")
+                    if blocker.code != "MISSING_VALIDATED_EXCEL"
+                ) or "El expediente sigue en revisión: abre «Confirmar fuentes».")
         original_status = _prepare_explicit_rerun(
             connection, id_case, "ready_for_calculation"
         )

@@ -401,6 +401,48 @@ class CaseWorkflowActionsTest(unittest.TestCase):
 
         export.assert_not_called()
 
+    def test_generate_excel_validates_a_case_that_has_nothing_left_to_review(self):
+        """Sin nada pendiente la pantalla ofrece el Excel aunque siga «en revisión»."""
+        from case_workflow_actions import WorkflowBlockedError, run_generate_excel
+
+        self.connection.execute(
+            "UPDATE regularization_cases SET estado='under_review' WHERE id_case=?", (self.case_id,))
+        document = self.connection.execute(
+            """INSERT INTO source_documents
+               (id_case,original_name,archived_path,sha256,document_kind,status)
+               VALUES (?, 'lecturas.xlsx', 'lecturas.xlsx', ?, 'meter_reading_excel', 'under_review')""",
+            (self.case_id, "c" * 64)).lastrowid
+        self.connection.commit()
+        seen = []
+
+        def export(connection, **_):
+            seen.append((
+                connection.execute("SELECT estado FROM regularization_cases WHERE id_case=?",
+                                   (self.case_id,)).fetchone()[0],
+                connection.execute("SELECT status FROM source_documents WHERE id_document=?",
+                                   (document,)).fetchone()[0]))
+            return "excel"
+
+        def generate():
+            with patch("case_workflow_actions.generate_official_excel", side_effect=export):
+                run_generate_excel(
+                    self.database_path, id_case=self.case_id, active_community_id=self.community_id,
+                    project_root=self.project_root, output_root=self.project_root / "salidas-prueba")
+
+        with self.assertRaisesRegex(WorkflowBlockedError, "Faltan lecturas"):
+            generate()
+        self.assertEqual([], seen)
+        owner = self.connection.execute(
+            "SELECT id_propietario FROM propietarios WHERE id_comunidad=?", (self.community_id,)).fetchone()[0]
+        self.connection.executemany(
+            """INSERT INTO lecturas_vecino(id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado)
+               VALUES (?,?,'ACS',?,?)""",
+            [(owner, self.period_id, "2025-09-01", 1), (owner, self.period_id, "2026-08-31", 5)])
+        self.connection.commit()
+        generate()
+
+        self.assertEqual([("ready_for_calculation", "validated")], seen)
+
     def test_successful_excel_generation_advances_the_case_to_calculated(self):
         from case_workflow_actions import run_generate_excel
 
