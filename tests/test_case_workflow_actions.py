@@ -545,6 +545,48 @@ class CaseWorkflowActionsTest(unittest.TestCase):
             ).fetchone()[0],
         )
 
+    def test_invoice_without_breakdown_asks_for_it_instead_of_blocking_forever(self):
+        """«Completar datos de fuentes» abría una lista vacía: sólo quedaba omitir la factura."""
+        from case_workflow_actions import request_missing_invoice_data
+        import case_ingestion
+        import document_review
+        from case_readiness import evaluate_case_readiness
+
+        document_id = self.connection.execute(
+            """INSERT INTO source_documents
+               (id_case,original_name,archived_path,sha256,document_kind,status,
+                classification_confidence,eligibility_status)
+               VALUES (?, 'agua.pdf', 'archivo/agua.pdf', ?, 'invoice', 'validated', 'high', 'eligible')""",
+            (self.case_id, "a" * 64)).lastrowid
+        values = {"tipo_suministro": "AGUA", "proveedor": "Aguas del Pueblo", "num_factura": "X1",
+                  "fecha_factura": "2025-10-05", "fecha_inicio": "2025-09-01", "fecha_fin": "2025-09-30",
+                  "importe_total": "225.59"}
+        self.connection.executemany(
+            """INSERT INTO extraction_candidates(id_document,field_name,value,source,validation_status)
+               VALUES (?,?,?,'pdf','candidate')""",
+            [(document_id, field, value) for field, value in values.items()])
+        self.connection.commit()
+        case_ingestion.confirm_source_candidates(
+            self.connection, self.case_id, document_id, confirmed_by="prueba")
+
+        def codes():
+            return {b.code for b in evaluate_case_readiness(
+                self.connection, self.case_id, self.project_root).blockers}
+        self.assertIn("INVOICE_WITHOUT_BREAKDOWN", codes())
+        self.assertTrue(request_missing_invoice_data(self.connection, self.case_id, self.project_root))
+        issues = document_review.list_open_issues(self.connection, self.case_id)
+        self.assertEqual({"termino_fijo", "termino_variable"}, {issue.field_name for issue in issues})
+        for issue in issues:
+            document_review.resolve_issue(
+                self.connection, issue.id_issue, reason="Visto en el PDF",
+                value={"termino_fijo": "0", "termino_variable": "225,59"}[issue.field_name])
+        case_ingestion.confirm_source_candidates(
+            self.connection, self.case_id, document_id, confirmed_by="prueba")
+        self.assertNotIn("INVOICE_WITHOUT_BREAKDOWN", codes())
+        self.assertFalse(request_missing_invoice_data(self.connection, self.case_id, self.project_root))
+        self.assertEqual((0.0, 225.59), tuple(self.connection.execute(
+            "SELECT termino_fijo,termino_variable FROM facturas WHERE num_factura='X1'").fetchone()))
+
     def test_missing_invoice_date_returns_case_to_actionable_review(self):
         from case_workflow_actions import WorkflowBlockedError, run_generate_excel
 

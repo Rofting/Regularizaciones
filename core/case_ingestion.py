@@ -1188,6 +1188,8 @@ def _with_invoice_aliases(
         if key:
             catalog = ApplicationPaths.resolve().home / "config" / "proveedores.json"
             result["proveedor"] = _provider_names(str(catalog)).get(key, key)
+        elif manual := _manual_provider(connection, document.id_document):
+            result["proveedor"] = manual
     return result
 
 

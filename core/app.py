@@ -92,6 +92,7 @@ def _importar_modulos():
 
 
 MOD = _importar_modulos()
+from case_workflow_actions import WorkflowBlockedError
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +494,14 @@ class AppGestionFincas(ctk.CTk):
             archivo = Path(getattr(e, "filename", "") or str(e)).name
             self.log(f"📛 No se encuentra el archivo o carpeta: {archivo}", "error")
             self.log("   👉 Revisa «Configurar rutas» para ver dónde busca el programa.", "aviso")
+        except WorkflowBlockedError as e:
+            # Falta un dato o una decisión: es parte del trabajo, no una avería.
+            requisitos = "\n".join(f"· {parte}" for parte in str(e).split("; "))
+            self.log(f"Todavía no se puede continuar: {e}", "aviso")
+            self.after(0, lambda: messagebox.showwarning(
+                "Falta algo antes de continuar",
+                f"{requisitos}\n\nNo se ha modificado ningún archivo oficial.", parent=self,
+            ))
         except Exception as e:
             self.log(f"📛 Error inesperado: {type(e).__name__} — {e}", "error")
             self.log("   👉 Si se repite, copia el detalle técnico de abajo y pide ayuda.", "aviso")

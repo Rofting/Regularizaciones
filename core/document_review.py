@@ -68,6 +68,17 @@ def _normalise_value(value: str | None) -> str | None:
     return normalized or None
 
 
+_NUMERIC_FIELDS = frozenset({
+    "importe_total", "consumo_total", "consumo_kwh", "consumo_m3", "termino_fijo", "termino_variable",
+})
+
+
+def _typed_number(value: str) -> str:
+    """Quita los puntos de millares que escribe una persona: «1.245,50» y «1.245»."""
+    thousands = "," in value or re.fullmatch(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+", value)
+    return value.replace(".", "") if thousands else value
+
+
 def _validate_issue_value(field_name: str, value: str) -> str:
     """Reject placeholders before they can become a manual canonical value."""
     suffix = field_name.rsplit(".", 1)[-1] if field_name.count(".") >= 2 else None
@@ -83,7 +94,7 @@ def _validate_issue_value(field_name: str, value: str) -> str:
             except ValueError:
                 continue
         raise ValueError("Introduce una fecha válida (dd/mm/aaaa).")
-    if field_name in {"importe_total", "consumo_total", "consumo_kwh", "consumo_m3"}:
+    if field_name in _NUMERIC_FIELDS:
         try:
             amount = Decimal(value.replace(".", "").replace(",", "."))
         except InvalidOperation:
@@ -862,6 +873,8 @@ def resolve_issue(connection: sqlite3.Connection, issue_id: int, *, value: str,
         if issue['code'] == 'MULTIPLE_INVOICES' and normalized_value.casefold() != 'other':
             raise ValueError('Separa las facturas y registra cada PDF. Puedes archivar el documento conjunto como Otro.')
         normalized_value = _validate_issue_value(str(issue["field_name"]), normalized_value)
+        if issue["field_name"] in _NUMERIC_FIELDS:
+            normalized_value = _typed_number(normalized_value)
         if issue['field_name'] == 'document.eligibility' and issue['detected_value'] == 'mixed_energy_supply':
             from document_classifier import MIXED_ENERGY_MESSAGE
             raise ValueError(MIXED_ENERGY_MESSAGE)

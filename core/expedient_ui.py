@@ -19,6 +19,7 @@ import customtkinter as ctk
 import case_ingestion
 from app_paths import ApplicationPaths
 import case_readiness
+import case_workflow_actions
 import cases_overview
 import community_batch
 import cuotas_servicio
@@ -1116,6 +1117,18 @@ def issue_guidance(field_name: str) -> dict[str, str]:
             "what_to_find": "Busca «Total factura», «Importe total» o el total final con impuestos. No uses una línea parcial ni el importe sin impuestos.",
             "format": "Escribe solo el número con dos decimales. Ejemplo: 245,70.",
             "why": "Es el importe que debe conciliar con los conceptos fijo y variable antes de repartir.",
+        },
+        "termino_fijo": {
+            "label": "Parte fija de la factura",
+            "what_to_find": "Suma las cuotas que se pagan aunque no haya consumo: cuota fija, término fijo o potencia, con sus impuestos.",
+            "format": "Escribe solo el número. Ejemplo: 88,02. Si no hay parte fija, escribe 0.",
+            "why": "La parte fija y la variable se reparten de forma distinta entre las viviendas.",
+        },
+        "termino_variable": {
+            "label": "Parte variable de la factura",
+            "what_to_find": "Suma lo que depende del consumo, con sus impuestos. La parte fija y la variable deben sumar el total.",
+            "format": "Escribe solo el número. Ejemplo: 113,62.",
+            "why": "La parte fija y la variable se reparten de forma distinta entre las viviendas.",
         },
         "consumo_total": {
             "label": "Consumo total facturado",
@@ -2996,9 +3009,17 @@ def open_confirm_sources_dialog(app: "AppGestionFincas", case_id: int) -> None:
                 source for source in case_ingestion.list_pending_sources(connection, case_id)
                 if source.id_document not in issue_document_ids
             )
-            if not issues and not pending_sources:
-                document_review.validate_case_ready(connection, case_id)
-                ready_for_calculation = True
+            # Con el Excel ya calculado sólo se informa: abrir esta ventana no
+            # debe devolver el expediente a una etapa anterior.
+            finished = expedient_service.get_case(connection, case_id).status in {
+                "calculated", "reconciled", "deliveries_generated", "closed"}
+            if not finished and not issues and not pending_sources and case_workflow_actions.request_missing_invoice_data(
+                connection, case_id, ApplicationPaths.resolve().home,
+            ):
+                issues = document_review.list_open_issues(connection, case_id)
+            if not finished and not issues and not pending_sources:
+                reviewed = document_review.validate_case_ready(connection, case_id)
+                ready_for_calculation = reviewed.status == "ready_for_calculation"
             for grouped in group_review_issues(issues):
                 issue = grouped["representative"]
                 reset_count = int(grouped["count"])
@@ -3072,7 +3093,16 @@ def open_confirm_sources_dialog(app: "AppGestionFincas", case_id: int) -> None:
                     "El expediente ya está listo para generar el Excel oficial."
                     if automatic else "El expediente ya está listo para generar el Excel oficial."
                 )
-                ctk.CTkLabel(panel, text=text, justify="left").pack(pady=16)
+                if finished:
+                    text = ("Todas las fuentes ya están confirmadas y el Excel oficial está generado.\n"
+                            "Si cambia algún dato, vuelve a generar el Excel desde el panel del expediente.")
+                elif not ready_for_calculation:
+                    report = case_readiness.evaluate_case_readiness(
+                        connection, case_id, ApplicationPaths.resolve().home)
+                    text = "No queda ninguna fuente por confirmar, pero todavía falta:\n" + "\n".join(
+                        f"· {blocker.message}" for blocker in report.for_stage("distribution")
+                        if blocker.code != "MISSING_VALIDATED_EXCEL")
+                ctk.CTkLabel(panel, text=text, justify="left", wraplength=740).pack(pady=16)
         finally:
             connection.close()
 
@@ -4692,7 +4722,8 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
     if route == "counter_reset_estimate":
         facts = [facts[0], ("VIVIENDA Y SERVICIO", meter), ("PERÍODO", interval), ("LECTURAS", readings)]
     else:
-        if issue.detected_value:
+        # En la elegibilidad el valor es un código interno; el motivo ya lo explica.
+        if issue.detected_value and issue.field_name != "document.eligibility":
             facts.insert(2, ("VALOR DETECTADO", issue.detected_value))
         if issue_message(issue) != guidance["what_to_find"]:
             facts.append(("RESULTADO DEL ANÁLISIS", issue.message))

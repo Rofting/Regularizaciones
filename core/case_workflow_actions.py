@@ -289,6 +289,11 @@ _EXPORT_INVOICE_FIELD_LABELS = {
     "fecha_fin": "fin del período facturado",
     "importe_total": "importe total",
 }
+_BREAKDOWN_LABELS = {"termino_fijo": "término fijo", "termino_variable": "término variable"}
+_BREAKDOWN_HELP = (
+    "La factura tiene total, pero no su parte fija y variable, y sin ellas su coste no se repartiría. "
+    "Escríbelas con impuestos; si no hay parte fija, pon 0 en ella y el total en la variable."
+)
 
 
 def _invoice_source_document_id(
@@ -341,7 +346,7 @@ def _ensure_actionable_invoice_inputs(
     placeholders = ",".join("?" for _ in modules)
     invoices = connection.execute(
         f"""SELECT id_factura,archivo_origen,fecha_factura,fecha_inicio,fecha_fin,
-                   importe_total
+                   importe_total,termino_fijo,termino_variable
               FROM facturas
              WHERE id_comunidad=? AND id_periodo=?
                AND tipo_suministro IN ({placeholders})
@@ -363,6 +368,12 @@ def _ensure_actionable_invoice_inputs(
         ).fetchone()
         if total_component is None and "importe_total" not in missing:
             missing.append("importe_total")
+        labels = dict(_EXPORT_INVOICE_FIELD_LABELS)
+        if abs(invoice["importe_total"] or 0) >= 0.01 and all(
+            abs(invoice[field] or 0) < 0.01 for field in _BREAKDOWN_LABELS
+        ):
+            labels.update(_BREAKDOWN_LABELS)
+            missing.extend(_BREAKDOWN_LABELS)
         if not missing:
             continue
         affected_invoices += 1
@@ -371,10 +382,10 @@ def _ensure_actionable_invoice_inputs(
         )
         if document_id is None:
             unlinked_invoices.append(int(invoice["id_factura"]))
-            missing_labels.update(_EXPORT_INVOICE_FIELD_LABELS[field] for field in missing)
+            missing_labels.update(labels[field] for field in missing)
             continue
         for field in missing:
-            missing_labels.add(_EXPORT_INVOICE_FIELD_LABELS[field])
+            missing_labels.add(labels[field])
             candidate = connection.execute(
                 """SELECT value FROM extraction_candidates
                    WHERE id_document=? AND field_name=?""",
@@ -383,14 +394,15 @@ def _ensure_actionable_invoice_inputs(
             if candidate is None or candidate[0] is None or not str(candidate[0]).strip():
                 document_review.create_missing_field_issues(
                     connection, id_case, document_id, (field,),
+                    messages={field: _BREAKDOWN_HELP} if field in _BREAKDOWN_LABELS else None,
                 )
             else:
                 document_review.create_invalid_field_issue(
                     connection, id_case, document_id,
                     field_name=field,
                     detected_value=str(candidate[0]),
-                    message=(
-                        f"La {_EXPORT_INVOICE_FIELD_LABELS[field]} extraída no llegó "
+                    message=_BREAKDOWN_HELP if field in _BREAKDOWN_LABELS else (
+                        f"La {labels[field]} extraída no llegó "
                         "a la factura normalizada; confírmala para volver a aplicarla."
                     ),
                 )
@@ -405,11 +417,29 @@ def _ensure_actionable_invoice_inputs(
     current = expedient_service.get_case(connection, id_case)
     if current.status != "under_review":
         expedient_service.set_case_status(connection, id_case, "under_review")
-    labels = ", ".join(sorted(missing_labels))
     raise WorkflowBlockedError(
-        f"Falta la {labels} en {affected_invoices} factura(s). "
+        f"Faltan datos ({', '.join(sorted(missing_labels))}) en {affected_invoices} factura(s). "
         "Se han creado incidencias sobre los archivos exactos para corregirlas."
     )
+
+
+def request_missing_invoice_data(
+    connection: sqlite3.Connection, id_case: int, project_root: str | Path,
+) -> bool:
+    """Abre incidencias por los datos que el Excel exige y ninguna fuente pide."""
+    case = expedient_service.get_case(connection, id_case)
+    try:
+        profile = resolve_case_profile(
+            connection, id_case=id_case, active_community_id=case.community_id,
+            project_root=Path(project_root),
+        )
+    except WorkflowBlockedError:
+        return False  # Sin perfil todavía no se sabe qué exigirá el Excel.
+    try:
+        _ensure_actionable_invoice_inputs(connection, id_case=id_case, profile=profile)
+    except WorkflowBlockedError:
+        return bool(document_review.list_open_issues(connection, id_case))
+    return False
 
 
 def run_bootstrap_import(

@@ -558,6 +558,62 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
             expedient_ui.open_confirm_sources_dialog(app, self.case.id_case)
         self.assertEqual(128.1, self.connection.execute("SELECT importe_total FROM facturas").fetchone()[0])
 
+    def test_confirm_sources_dialog_does_not_announce_an_excel_that_is_still_blocked(self):
+        """Un expediente sin fuentes decía «Ya puedes generar el Excel oficial»."""
+        scheduled = []
+        app = SimpleNamespace(
+            ruta_bd_expedientes=self.database_path, _refrescar_lista_expedientes=lambda **_: None,
+            _refrescar_expediente=lambda: None, log=lambda *_: None,
+            after=lambda _delay, action: scheduled.append(action))
+        dialog = FakeWidget()
+        with patch.object(expedient_ui, "_dialog", return_value=dialog), \
+            patch.object(expedient_ui.UIM, "fuente", return_value=None), \
+            patch.multiple(expedient_ui.ctk, CTkFrame=FakeWidget, CTkScrollableFrame=FakeWidget,
+                           CTkLabel=FakeWidget, CTkButton=FakeWidget):
+            expedient_ui.open_confirm_sources_dialog(app, self.case.id_case)
+        shown = " ".join(str(widget.options.get("text", "")) for widget in dialog.descendants())
+        self.assertEqual([], scheduled)
+        self.assertNotIn("listo para generar", shown)
+        self.assertIn("todavía no tiene fuentes", shown)
+
+    def test_confirm_sources_dialog_leaves_a_finished_case_as_it_is(self):
+        """Con las cartas generadas la ventana se abría en blanco."""
+        for status in ("calculated", "reconciled", "deliveries_generated", "closed"):
+            with self.subTest(status=status):
+                self.connection.execute("UPDATE regularization_cases SET estado=?", (status,))
+                self.connection.commit()
+                scheduled, dialog = [], FakeWidget()
+                app = SimpleNamespace(ruta_bd_expedientes=self.database_path,
+                                      after=lambda _delay, action: scheduled.append(action))
+                with patch.object(expedient_ui, "_dialog", return_value=dialog), \
+                    patch.object(expedient_ui.UIM, "fuente", return_value=None), \
+                    patch.multiple(expedient_ui.ctk, CTkFrame=FakeWidget, CTkScrollableFrame=FakeWidget,
+                                   CTkLabel=FakeWidget, CTkButton=FakeWidget):
+                    expedient_ui.open_confirm_sources_dialog(app, self.case.id_case)
+                shown = " ".join(str(w.options.get("text", "")) for w in dialog.descendants())
+                self.assertIn("ya están confirmadas", shown)
+                self.assertEqual([], scheduled)
+                self.assertEqual(status, self.connection.execute(
+                    "SELECT estado FROM regularization_cases").fetchone()[0])
+
+    def test_manual_amounts_and_provider_reach_the_invoice_as_the_guide_says(self):
+        """La ayuda propone «1.245,50»; se aceptaba y fallaba al confirmar."""
+        document = self.ingest(SourceAnalysis.invoice({
+            "tipo_suministro": "GAS", "fecha_inicio": "2026-01-01", "fecha_fin": "2026-01-31",
+            "num_factura": "X1", "fecha_factura": "2026-01-31"}, confidence="medium"))
+        for field, value in (("importe_total", "1.245,50"), ("consumo_total", "1.079"),
+                             ("document.provider", "Aguas del Pueblo S.L.")):
+            document_review.create_review_issue(
+                self.connection, self.case.id_case, document.id_document,
+                code="MISSING_REQUIRED_FIELD", field_name=field, message="Falta")
+        for issue in document_review.list_open_issues(self.connection, self.case.id_case):
+            value = {"importe_total": "1.245,50", "consumo_total": "1.079",
+                     "document.provider": "Aguas del Pueblo S.L."}[issue.field_name]
+            document_review.resolve_issue(self.connection, issue.id_issue, value=value, reason="Visto en el PDF")
+        self.confirm(document)
+        self.assertEqual((1245.5, 1079.0, "Aguas del Pueblo S.L."), tuple(self.connection.execute(
+            "SELECT importe_total,consumo_total,proveedor FROM facturas").fetchone()))
+
     def test_confirm_sources_dialog_can_confirm_a_complete_medium_confidence_source(self):
         analysis = SourceAnalysis.invoice({
             "tipo_suministro": "GAS", "fecha_inicio": "2026-01-01",

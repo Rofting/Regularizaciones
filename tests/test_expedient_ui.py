@@ -600,6 +600,24 @@ class SourceActionsTest(unittest.TestCase):
 
         review_ui.open_confirm_sources_dialog.assert_called_once_with(self.app, self.case.id_case)
 
+    def test_a_pending_requirement_is_not_reported_as_an_unexpected_error(self):
+        from case_workflow_actions import WorkflowBlockedError
+
+        def blocked():
+            raise WorkflowBlockedError("No hay facturas de AGUA de julio.; No hay facturas de GAS de julio.")
+
+        self.app.log = Mock()
+        self.app.after = Mock(side_effect=lambda _delay, action: action())
+        with patch.object(self.app_module.messagebox, "showwarning") as warning, \
+             patch.object(self.app_module.messagebox, "showerror") as error:
+            self.app_module.AppGestionFincas._ejecutar_hilo(self.app, blocked)
+        error.assert_not_called()
+        self.assertIn("· No hay facturas de AGUA de julio.\n· No hay facturas de GAS de julio.",
+                      warning.call_args.args[1])
+        logged = " ".join(str(call.args) for call in self.app.log.call_args_list)
+        self.assertNotIn("Error inesperado", logged)
+        self.assertNotIn("Traceback", logged)
+
     def test_background_workflow_error_is_shown_in_a_dialog(self):
         def fail():
             raise ValueError("Falta importar el modelo inicial")
