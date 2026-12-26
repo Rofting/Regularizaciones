@@ -23,8 +23,8 @@ from fixed_costs import matching_fixed_cost_cells
 SUPPLY_IDENTITY_CELLS = {
     "GAS": ("C4", "C5"),
     "ELECTRICIDAD": ("C4", "C5"),
-    # Rótulo del período de lecturas del modelo común.
-    "LECTURAS ACS M3": ("P6",),
+    # Rótulo y días del período de lecturas del modelo común.
+    "LECTURAS ACS M3": ("P6", "P7"),
 }
 
 

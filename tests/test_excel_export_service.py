@@ -863,6 +863,34 @@ class ExcelExportServiceTest(unittest.TestCase):
         finally:
             workbook.close()
 
+    def test_liquidations_above_the_readings_show_both_different_figures(self):
+        # La última va vacía: completarla saldría negativa (-10) y ocultaba el exceso.
+        self._register_fees("50", None)
+
+        with self.assertRaisesRegex(ExportBlockedError, "suman 50 m³ y las lecturas de los contadores 40 m³"):
+            generate_official_excel(
+                self.connection, id_case=self.case_id, project_root=self.project_root,
+                output_root=self.output_root, recalculator=DeterministicRecalculator(),
+            )
+
+    def test_unit_price_covers_the_settlements_without_their_own_consumption(self):
+        # 84 € + 84 € por 40 m³: el precio es 4,20 €/m³, no los 2,10 € de la última.
+        self._register_fees(None, None)
+
+        result = generate_official_excel(
+            self.connection, id_case=self.case_id, project_root=self.project_root,
+            output_root=self.output_root, recalculator=DeterministicRecalculator(),
+        )
+
+        workbook = load_workbook(result.output_path, data_only=False)
+        try:
+            sheet = workbook["LECTURAS ACS M3"]
+            rows = [row for row in range(8, 26) if isinstance(sheet[f"H{row}"].value, (int, float))]
+            self.assertIsNone(sheet[f"L{rows[0]}"].value)
+            self.assertEqual(f"=(H{rows[0]}+H{rows[1]})/G{rows[1]}", sheet[f"L{rows[1]}"].value)
+        finally:
+            workbook.close()
+
     def test_liquidations_that_disagree_with_readings_block_with_a_clear_message(self):
         self._register_fees("15", "30")
 

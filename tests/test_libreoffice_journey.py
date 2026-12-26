@@ -138,6 +138,8 @@ class LibreOfficeJourneyTest(unittest.TestCase):
                     with self.subTest(sheet=name, expected=expected):
                         value = book[name][address].value
                         self.assertEqual(expected, value if value != "" else None)
+                # Los días del período de ACS no dependen de qué filas ocupen las cuotas.
+                self.assertEqual(365, book["ANALISIS"]["I9"].value)
             finally:
                 book.close()
 

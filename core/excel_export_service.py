@@ -1206,10 +1206,12 @@ def _write_meter_readings(
         if liquidados or cierre.get("consumption") is not None:
             leido = Decimal(str(final)) - Decimal(str(initial))
             anotado = sum(Decimal(str(valor)) for valor in liquidados)
-            if cierre.get("consumption") is None:
+            if cierre.get("consumption") is not None:
+                anotado += Decimal(str(cierre["consumption"]))
+            elif anotado <= leido:
                 cierre["consumption"] = float(leido - anotado)
-            anotado += Decimal(str(cierre["consumption"]))
-            if cierre["consumption"] < 0 or abs(anotado - leido) > Decimal("0.001"):
+                anotado = leido
+            if abs(anotado - leido) > Decimal("0.001"):
                 raise ExportBlockedError(
                     f"Las liquidaciones de {module} de «Cuotas cobradas» suman "
                     f"{_decimal_label(anotado)} m³ y las lecturas de los contadores "
@@ -1291,9 +1293,19 @@ def _write_meter_readings(
                 # una entrada, así que no lo escribe el bucle de columnas.
                 _set_cell_value(sheet[f"{consumption}{row}"], values["consumption"])
         if es_variable and variable_unit and consumption and sheet[f"{consumption}{row}"].value:
+            importe = f"{columns['variable_fee']}{row}"
+            if "final" in values:
+                # El consumo de cierre incluye el de las liquidaciones sin m³
+                # propios: el precio se calcula con los importes de todas ellas.
+                sin_consumo = [
+                    f"{columns['variable_fee']}{other_row}" for other_row, other in escritas
+                    if other is not values and "variable_fee" in other
+                    and other.get("consumption") is None
+                ]
+                if sin_consumo:
+                    importe = f"({'+'.join([*sin_consumo, importe])})"
             _set_cell_value(
-                sheet[f"{variable_unit}{row}"],
-                f"={columns['variable_fee']}{row}/{consumption}{row}",
+                sheet[f"{variable_unit}{row}"], f"={importe}/{consumption}{row}",
             )
         if "fixed_fee" in values and fixed_unit:
             _set_cell_value(
@@ -1440,6 +1452,13 @@ def _write_workbook(
             if (str(lecturas["O6"].value or "").strip().upper().startswith("PERIODO")
                     and not (isinstance(label, str) and label.startswith("="))):
                 _set_cell_value(lecturas["P6"], metadata_values["meter_period_label"])
+        # Sus días (P7) restaban dos filas fijas de la plantilla (C25-E10), que
+        # casi nunca son las liquidaciones: salían 0 días o el número de una fecha.
+        if "meter_period_days" not in metadata and "LECTURAS ACS M3" in workbook.sheetnames:
+            lecturas = workbook["LECTURAS ACS M3"]
+            heading = str(lecturas["O7"].value or "").strip().upper().replace("Í", "I")
+            if heading.startswith("DIAS"):
+                _set_cell_value(lecturas["P7"], metadata_values["meter_period_days"])
         write_fixed_costs(workbook, _effective_fixed_costs(connection, case), _set_cell_value)
 
         tables = profile.workbook_layout["tables"]
