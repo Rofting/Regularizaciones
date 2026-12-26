@@ -107,16 +107,19 @@ def validate_candidate_value(field_name: str, value: str) -> str:
     return _validate_issue_value(field_name, value)
 
 
-def _positive_consumption(value: object) -> Decimal:
-    """Valida el consumo confirmado sin convertirlo en una lectura acumulada."""
+def _confirmed_consumption(value: object) -> Decimal:
+    """Valida el consumo confirmado sin convertirlo en una lectura acumulada.
+
+    Cero es válido: un contador sustituido en una vivienda vacía no gastó nada.
+    """
     if isinstance(value, bool):
-        raise ValueError("El consumo estimado debe ser un número positivo")
+        raise ValueError("El consumo estimado debe ser un número igual a cero o mayor")
     try:
         parsed = Decimal(str(value).strip().replace(",", "."))
     except (InvalidOperation, ValueError):
-        raise ValueError("El consumo estimado debe ser un número positivo") from None
-    if not parsed.is_finite() or parsed <= 0:
-        raise ValueError("El consumo estimado debe ser un número positivo")
+        raise ValueError("El consumo estimado debe ser un número igual a cero o mayor") from None
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("El consumo estimado debe ser un número igual a cero o mayor")
     return parsed
 
 
@@ -1056,7 +1059,7 @@ class ResetPreview:
     observed: Decimal
 
     def estimated_end(self, consumption):
-        return self.previous + _positive_consumption(consumption)
+        return self.previous + _confirmed_consumption(consumption)
 
 
 def _reset_preview(issue, initial, final):
@@ -1133,7 +1136,7 @@ def approve_counter_reset_estimate(
     virtual continuo para que el motor de reparto conserve su contrato de
     lectura inicial/final sin utilizar el valor disminuido de origen.
     """
-    confirmed_consumption = _positive_consumption(consumption)
+    confirmed_consumption = _confirmed_consumption(consumption)
     normalized_reason = reason.strip()
     normalized_approver = approved_by.strip()
     if not normalized_reason:
@@ -1622,6 +1625,16 @@ def _detach_source_readings(connection: sqlite3.Connection, document_id: int) ->
            (SELECT id_issue FROM review_issues WHERE id_document=?)""",
         (document_id,),
     )
+    # Las lecturas cargadas al crear la comunidad no tienen observaciones: su
+    # documento de origen sólo consta en «fuente».
+    other_sources = {
+        Path(row["archived_path"]).name for row in connection.execute(
+            """SELECT archived_path FROM source_documents
+               WHERE id_document<>? AND status<>'not_applicable'
+                 AND id_case=(SELECT id_case FROM source_documents WHERE id_document=?)""",
+            (document_id, document_id),
+        )
+    }
     touched: set[tuple[int, str]] = set()
     for observation in observations:
         reading_id = observation["effective_reading_id"]
@@ -1636,9 +1649,11 @@ def _detach_source_readings(connection: sqlite3.Connection, document_id: int) ->
             (reading_id, document_id),
         ).fetchone()
         reading = connection.execute(
-            "SELECT approved_by FROM lecturas_vecino WHERE id_lectura=?", (reading_id,),
+            "SELECT approved_by,fuente FROM lecturas_vecino WHERE id_lectura=?", (reading_id,),
         ).fetchone()
         if supported_elsewhere or reading is None or str(reading["approved_by"] or "").strip():
+            continue
+        if Path(str(reading["fuente"] or "")).name in other_sources:
             continue
         connection.execute(
             "UPDATE reading_observations SET effective_reading_id=NULL WHERE effective_reading_id=?",

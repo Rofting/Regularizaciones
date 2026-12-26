@@ -395,9 +395,15 @@ def evaluate_case_readiness(
             f"Hay {open_issues} decisión(es) pendiente(s) de revisión.",
             "resolve_issues", open_issues,
         ))
+    # Los ficheros del alta ya aplicaron sus datos al crear la comunidad: sin
+    # incidencias abiertas no queda nada que confirmar en ellos.
     pending = int(connection.execute(
-        """SELECT COUNT(*) FROM source_documents
-           WHERE id_case=? AND status NOT IN ('validated','not_applicable')""",
+        """SELECT COUNT(*) FROM source_documents AS d
+           WHERE d.id_case=? AND d.status NOT IN ('validated','not_applicable')
+             AND NOT (d.classification_confidence IS NULL AND d.status='under_review'
+                      AND d.document_kind IN ('owner_list','meter_reading_excel')
+                      AND NOT EXISTS (SELECT 1 FROM review_issues AS i
+                                      WHERE i.id_document=d.id_document AND i.status='open'))""",
         (case_id,),
     ).fetchone()[0])
     if pending:

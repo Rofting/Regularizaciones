@@ -1360,6 +1360,36 @@ class UnifiedIngestionRegressionTest(unittest.TestCase):
         )
         self.assertEqual([], dates())
 
+    def test_omitting_a_copy_keeps_the_readings_loaded_when_the_community_was_created(self):
+        self._prepare_zero_chain_case()
+        # El alta carga las lecturas sin observaciones: sólo «fuente» dice de dónde salen.
+        archived = str(Path(self.archive_root) / "alta_lecturas.xlsx")
+        original = self.connection.execute(
+            """INSERT INTO source_documents
+               (id_case,original_name,archived_path,sha256,document_kind,status)
+               VALUES (?, 'lecturas.xlsx', ?, ?, 'meter_reading_excel', 'validated')""",
+            (self.case.id_case, archived, "c" * 64)).lastrowid
+        period = self.connection.execute(
+            "SELECT id_periodo FROM regularization_cases WHERE id_case=?", (self.case.id_case,)).fetchone()[0]
+        self.connection.execute(
+            """INSERT INTO lecturas_vecino
+               (id_propietario,id_periodo,tipo,fecha_lectura,valor_acumulado,estado,fuente)
+               SELECT id_propietario,?,'ACS','2025-07-31',579,'real',? FROM propietarios
+               WHERE codigo_vivienda='B'""", (period, archived))
+        self.connection.commit()
+        copy = self._reading_document([("2025-07-31", 579, "2025-11-30", 590)])
+        case_ingestion.apply_confirmed_source(self.connection, self.case.id_case, copy.id_document)
+
+        def dates():
+            return [r[0] for r in self.connection.execute(
+                "SELECT fecha_lectura FROM lecturas_vecino ORDER BY fecha_lectura")]
+
+        self.assertEqual(["2025-07-31", "2025-11-30"], dates())
+        document_review.ignore_source_document(
+            self.connection, self.case.id_case, copy.id_document, reason="Copia", dismissed_by="gestor")
+        self.assertEqual(["2025-07-31"], dates())
+        self.assertNotEqual(original, copy.id_document)
+
     def test_confirming_zeroes_preserves_an_approved_counter_reset_reading(self):
         self.connection.execute(
             """UPDATE regularization_cases

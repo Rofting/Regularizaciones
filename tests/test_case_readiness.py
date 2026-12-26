@@ -166,6 +166,30 @@ class CaseReadinessTest(unittest.TestCase):
         self.connection.commit()
         self.assertEqual([], pending())
 
+    def test_onboarding_source_with_its_issues_closed_is_not_counted_as_pending(self):
+        """«Confirmar fuentes» no la lista: contarla dejaba un aviso sin salida."""
+        from case_readiness import evaluate_case_readiness
+
+        document = self.connection.execute(
+            """INSERT INTO source_documents
+               (id_case,original_name,archived_path,sha256,document_kind,status)
+               VALUES (?, 'lecturas.xlsx', 'lecturas.xlsx', ?, 'meter_reading_excel', 'under_review')""",
+            (self.case_id, "b" * 64)).lastrowid
+        issue = self.connection.execute(
+            """INSERT INTO review_issues(id_case,id_document,code,field_name,message,status)
+               VALUES (?,?,'COUNTER_RESET','reading.A.ACS','Baja','open')""",
+            (self.case_id, document)).lastrowid
+        self.connection.commit()
+
+        def codes():
+            return {b.code for b in evaluate_case_readiness(
+                self.connection, self.case_id, self.project_root).blockers}
+
+        self.assertIn("PENDING_SOURCES", codes())
+        self.connection.execute("UPDATE review_issues SET status='resolved' WHERE id_issue=?", (issue,))
+        self.connection.commit()
+        self.assertNotIn("PENDING_SOURCES", codes())
+
     def test_case_without_owners_is_not_excel_ready_even_without_open_issues(self):
         self._register_profile("equal")
         from case_readiness import evaluate_case_readiness

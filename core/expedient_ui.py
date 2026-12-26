@@ -4759,10 +4759,10 @@ def open_issue_dialog(app: "AppGestionFincas", issue: ReviewIssue, *, on_return=
             raw = amount.get().strip()
             try:
                 projected = preview.estimated_end(raw)
-                consumption = document_review._positive_consumption(raw)
+                consumption = document_review._confirmed_consumption(raw)
                 text = f"Consumo estimado {number(consumption)}   ·   Cierre previsto {number(projected)}"
             except (ValueError, ArithmeticError):
-                text = "Introduce un consumo positivo para ver el cierre previsto."
+                text = "Introduce el consumo (0 si no hubo gasto) para ver el cierre previsto."
             result.configure(text=text)
 
         amount.trace_add("write", refresh_estimate)

@@ -293,6 +293,21 @@ class DocumentReviewTest(unittest.TestCase):
             (self.document.id_document,),
         ).fetchone()[0])
 
+    def test_a_replaced_meter_without_use_can_be_approved_with_zero_consumption(self):
+        issue, owner_id, _period = self._create_counter_reset_issue(initial=100, final=5)
+        with self.assertRaisesRegex(ValueError, "cero o mayor"):
+            document_review.approve_counter_reset_estimate(
+                self.connection, issue.id_issue, consumption="-1", reason="Error", approved_by="gestora")
+
+        resolved = document_review.approve_counter_reset_estimate(
+            self.connection, issue.id_issue, consumption="0",
+            reason="Contador sustituido, vivienda vacía", approved_by="gestora")
+
+        self.assertEqual("resolved", resolved.status)
+        self.assertEqual(100.0, self.connection.execute(
+            "SELECT valor_acumulado FROM lecturas_vecino WHERE id_propietario=? AND fecha_lectura='2026-01-31'",
+            (owner_id,)).fetchone()[0])
+
     def test_approving_counter_reset_estimate_replaces_only_canonical_final_reading(self):
         issue, owner_id, period_id = self._create_counter_reset_issue()
         other_owner = self.connection.execute(
@@ -392,12 +407,12 @@ class DocumentReviewTest(unittest.TestCase):
             groups[0]["document_id"], groups[0]["count"], groups[0]["representative"].id_issue,
         ))
 
-    def test_counter_reset_estimate_rejects_non_positive_or_non_numeric_consumption(self):
+    def test_counter_reset_estimate_rejects_negative_or_non_numeric_consumption(self):
         issue, owner_id, _period_id = self._create_counter_reset_issue()
 
-        for consumption in ("0", "-1", "no es un número"):
+        for consumption in ("", "-1", "no es un número"):
             with self.subTest(consumption=consumption):
-                with self.assertRaisesRegex(ValueError, "positivo"):
+                with self.assertRaisesRegex(ValueError, "cero o mayor"):
                     document_review.approve_counter_reset_estimate(
                         self.connection, issue.id_issue, consumption=consumption,
                         reason="Soporte comprobado", approved_by="gestora",
