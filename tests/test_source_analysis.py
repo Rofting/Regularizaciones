@@ -1515,8 +1515,6 @@ class ProviderLearningTest(unittest.TestCase):
         self.analyse(text, "j.pdf", forced_provider="Talleres Pepe")
         self.assertEqual({}, source_analysis.load_custom_issuers(self.connection))
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class CreditNoteConsumptionSignTest(unittest.TestCase):
@@ -1548,3 +1546,46 @@ class CreditNoteConsumptionSignTest(unittest.TestCase):
         source_analysis._negate_credit_note_consumption(candidates, {})
 
         self.assertEqual("0", candidates["consumo_kwh"])
+
+    def test_a_normal_invoice_left_negative_by_a_previous_balance_keeps_its_consumption(self):
+        candidates = {"importe_total": "-15.40", "termino_variable": "188.16", "consumo_kwh": "980"}
+
+        source_analysis._negate_credit_note_consumption(candidates, {}, "invoice")
+
+        self.assertEqual("980", candidates["consumo_kwh"])
+
+    def test_a_credit_note_printing_its_breakdown_unsigned_is_still_compensated(self):
+        candidates = {"importe_total": "-15.40", "termino_variable": "188.16", "consumo_kwh": "980"}
+
+        source_analysis._negate_credit_note_consumption(candidates, {}, "credit_note")
+
+        self.assertEqual("-980", candidates["consumo_kwh"])
+
+    def test_a_credit_note_read_as_invoice_is_recognised_by_its_negative_charges(self):
+        candidates = {"importe_total": "-6988.29", "base_imponible": "-6352.99",
+                      "termino_variable": "-5565.93", "consumo_kwh": "84684.16"}
+
+        source_analysis._negate_credit_note_consumption(candidates, {}, "invoice")
+
+        self.assertEqual("-84684.16", candidates["consumo_kwh"])
+
+
+class NegativeNaturgyTotalTest(unittest.TestCase):
+    """Un saldo a favor deja la factura en negativo; perder el signo la cobraría."""
+
+    def _total(self, text):
+        providers = lector_pdf.cargar_proveedores(str(PROJECT_ROOT / "config" / "proveedores.json"))
+        config = providers["proveedores"]["NATURGY_CLIENTES_GAS"]
+        return lector_pdf.extraer_datos_factura(text, config)["importe_total"]
+
+    def test_the_minus_sign_of_the_total_is_kept(self):
+        for text in ("Total a pagar -15,40 €", "Total a pagar\n4500\n-15,40 €", "-15,40 € Total a pagar"):
+            with self.subTest(text=text):
+                self.assertEqual(-15.40, self._total(text))
+
+    def test_a_dash_joined_to_a_previous_number_is_not_a_sign(self):
+        self.assertEqual(326.98, self._total("Total a pagar 2026-326,98 €"))
+
+
+if __name__ == "__main__":
+    unittest.main()
