@@ -356,6 +356,32 @@ class CaseLetterServiceTest(unittest.TestCase):
         self.assertFalse((result.output_path / "CARTA_B-2_BRUNO_VECINO.pdf").exists())
         self.assertEqual([], list(result.output_path.glob(".*.docx")))
 
+    def test_writer_ending_without_a_pdf_is_retried_once(self):
+        from subprocess import CompletedProcess
+        import case_letter_service
+
+        for silent, works in ((1, True), (2, False)):
+            with self.subTest(silent=silent), tempfile.TemporaryDirectory() as directory:
+                folder, calls = Path(directory), []
+
+                def run(command, **_options):
+                    calls.append(command)
+                    if len(calls) > silent:
+                        (folder / "carta.pdf").write_bytes(b"%PDF")
+                    return CompletedProcess(command, 0, "", "")
+
+                with patch("case_letter_service.LibreOfficeRecalculator"), \
+                        patch("case_letter_service.subprocess.run", side_effect=run), \
+                        patch("pdfplumber.open") as opened:
+                    opened.return_value.__enter__.return_value.pages = [object()]
+                    if works:
+                        self.assertEqual(1, case_letter_service._convert_letter_to_pdf(
+                            folder / "carta.docx", folder)[1])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "no produjo el PDF"):
+                            case_letter_service._convert_letter_to_pdf(folder / "carta.docx", folder)
+                self.assertEqual(2, len(calls))
+
     def test_pdf_conversion_failure_is_audited_without_publishing_partial_pair(self):
         from case_letter_service import generate_case_letters, _convert_letter_to_pdf
 

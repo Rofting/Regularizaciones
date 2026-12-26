@@ -543,19 +543,25 @@ def _convert_letter_to_pdf(document: Path, output_directory: Path) -> tuple[Path
     executable = LibreOfficeRecalculator()._find_executable()
     output_directory.mkdir(parents=True, exist_ok=True)
     pdf = output_directory / f"{document.stem}.pdf"
-    with tempfile.TemporaryDirectory(prefix="regularizacion-carta-lo-") as profile_root:
-        profile = Path(profile_root).resolve().as_uri()
-        try:
-            completed = subprocess.run(
-                [str(executable), "--headless", f"-env:UserInstallation={profile}",
-                 "--convert-to", "pdf:writer_pdf_Export", "--outdir", str(output_directory),
-                 str(document)],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=90, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise RuntimeError(f"No se pudo convertir la carta a PDF: {error}") from error
-    if completed.returncode != 0 or not pdf.is_file() or pdf.stat().st_size == 0:
+    # Con el equipo muy cargado LibreOffice termina a veces sin escribir el PDF
+    # ni dar un error. Un segundo intento con un perfil nuevo lo resuelve.
+    for _attempt in range(2):
+        with tempfile.TemporaryDirectory(prefix="regularizacion-carta-lo-") as profile_root:
+            profile = Path(profile_root).resolve().as_uri()
+            try:
+                completed = subprocess.run(
+                    [str(executable), "--headless", f"-env:UserInstallation={profile}",
+                     "--convert-to", "pdf:writer_pdf_Export", "--outdir", str(output_directory),
+                     str(document)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=90, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(f"No se pudo convertir la carta a PDF: {error}") from error
+        converted = completed.returncode == 0 and pdf.is_file() and pdf.stat().st_size > 0
+        if converted:
+            break
+    if not converted:
         raise RuntimeError(
             "LibreOffice no produjo el PDF de la carta: "
             + (completed.stderr or completed.stdout or "sin diagnóstico").strip()[:300]
