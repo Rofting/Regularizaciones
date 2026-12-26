@@ -1517,3 +1517,34 @@ class ProviderLearningTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreditNoteConsumptionSignTest(unittest.TestCase):
+    """El PDF de un abono imprime el consumo sin signo; el importe va en negativo."""
+
+    def test_a_negative_credit_note_gets_a_negative_consumption(self):
+        candidates = {"importe_total": "-6988.29", "consumo_kwh": "84684.16", "consumo_total": "84684.16"}
+        evidence = {"consumo_kwh": FieldEvidence("84684.16", "high", "text", {}, "period-consumption:v1")}
+
+        source_analysis._negate_credit_note_consumption(candidates, evidence)
+
+        self.assertEqual("-84684.16", candidates["consumo_kwh"])
+        self.assertEqual("-84684.16", candidates["consumo_total"])
+        self.assertEqual("-84684.16", evidence["consumo_kwh"].value)
+
+    def test_a_normal_invoice_and_an_already_negative_consumption_are_left_alone(self):
+        normal = {"importe_total": "6988.29", "consumo_kwh": "84684.16"}
+        credit = {"importe_total": "-10.00", "consumo_kwh": "-5"}
+
+        source_analysis._negate_credit_note_consumption(normal, {})
+        source_analysis._negate_credit_note_consumption(credit, {})
+
+        self.assertEqual("84684.16", normal["consumo_kwh"])
+        self.assertEqual("-5", credit["consumo_kwh"])
+
+    def test_a_credit_note_without_consumption_is_not_invented(self):
+        candidates = {"importe_total": "-10.00", "consumo_kwh": "0"}
+
+        source_analysis._negate_credit_note_consumption(candidates, {})
+
+        self.assertEqual("0", candidates["consumo_kwh"])

@@ -719,7 +719,7 @@ def _extract_common(profile: ProviderProfile, text: str) -> ExtractionBundle:
     return ExtractionBundle(fields, tuple(diagnostics))
 
 
-_HISTORICAL = re.compile(r'\b(?:anual(?:es)?|historico|historial|grafico|interanual|acumulado|ultimos (?:12|doce) meses|ultimo ano|ultimos anos|(?:al|por) ano|ano (?:anterior|pasado)|media (?:diaria|mensual))\b')
+_HISTORICAL = re.compile(r'\b(?:anual(?:es)?|historico|historial|grafico|interanual|acumulado|ultimos (?:12|doce) meses|ultimo ano|ultimos anos|(?:al|por) ano|ano (?:anterior|pasado)|medi[oa] (?:diari[oa]|mensual)|promedio|(?:mismo )?codigo postal)\b')
 _CONSUMPTION = re.compile(r'\b(?:consumo|volumen|energia (?:activa|consumida|facturada))\b')
 _CURRENT_PERIOD = re.compile(r'\b(?:periodo|facturad[oa]|este mes|actual)\b')
 
@@ -751,6 +751,14 @@ def period_consumption(text: str, field_name: str):
     unit = {'consumo_kwh': r'kwh', 'consumo_m3': r'm(?:3|³)'}[field_name]
     pattern = re.compile(rf'(?<![\d.,]){_QUANTITY}\s*{unit}(?![\w³])')
     candidates = _meter_volume_rows(text) if field_name == 'consumo_m3' else []
+    if field_name == 'consumo_kwh':
+        # «Total (kWh): 84.684,16» es el total del periodo con su etiqueta: gana
+        # a cualquier cifra suelta (promedios, histórico, comparativas).
+        labelled = re.compile(rf'^\s*total\s*\(kwh\)\s*:?\s*{_QUANTITY}(?![\w³])')
+        for raw in text.splitlines():
+            hit = labelled.match(_strip_accents(raw).casefold())
+            if hit and _quantity(hit.group('value')) is not None:
+                candidates.append((4, _quantity(hit.group('value')), raw.strip()))
     excluded = False
     previous = ''
     history_section = False

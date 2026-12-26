@@ -739,6 +739,23 @@ def _multiple_invoice_analysis(text, locator):
     return replace(SourceAnalysis.unknown(message, locator=locator), disposition='multiple_invoices')
 
 
+def _negate_credit_note_consumption(candidates: dict, evidence: dict) -> None:
+    """Un abono compensa el consumo de su original: el PDF lo imprime sin signo.
+
+    El importe del abono sí viene en negativo; el consumo se guarda con el
+    mismo signo para que las comprobaciones de coherencia puedan compensarlo.
+    """
+    if not str(candidates.get('importe_total') or '').strip().startswith(('-', '\u2212')):
+        return
+    for key in ('consumo_kwh', 'consumo_m3', 'consumo_total'):
+        text = str(candidates.get(key) or '').strip()
+        if text and text[0].isdigit() and any(c in '123456789' for c in text):
+            candidates[key] = '-' + text
+            item = evidence.get(key)
+            if item is not None:
+                evidence[key] = replace(item, value=candidates[key])
+
+
 def _adjustment_fields(provider_text: str, kind: str) -> dict[str, str]:
     candidates = {}
     if kind == "credit_note" or re.search(r"(?i)\bsustituye\s+a\s+(?:la\s+)?factura\b", provider_text):
@@ -1029,6 +1046,7 @@ def analyse_pdf_pipeline(
                 evidence.pop('consumo_total', None)
             if outcome == 'ambiguous' or (key == 'consumo_kwh' and profile.service_family in {'ELECTRICIDAD', 'GAS'}):
                 review_fields.add(key)
+    _negate_credit_note_consumption(candidates, evidence)
     if profile.service_family in {'ELECTRICIDAD', 'GAS', 'AGUA'}:
         key = 'consumo_m3' if profile.service_family == 'AGUA' else 'consumo_kwh'
         if not candidates.get(key) and (image_pages or not candidates.get('consumo_total')):

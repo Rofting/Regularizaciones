@@ -180,6 +180,32 @@ Consumo kWh:30 m³ x 11,567 kWh* 347kWh
         self.assertEqual(("found", "347"), (status, str(value)))
 
 
+class TotalEnergiesPeriodTotalTest(unittest.TestCase):
+    """El pie de TotalEnergies trae promedios y comparativas junto al total real."""
+
+    FOOTER = """Total (kWh): 84.684,16 Factor de conversión 11,52322200
+Lectura Anterior Estimada 91.879m3 30/03/2026 Su consumo medio diario en el periodo de facturado ha sido 24.841,21 kWh
+Su consumo medio diario en los últimos 14 meses ha sido de 2.288,76 kWh
+Lectura Actual Estimada 99.228m3 23/04/2026 Su consumo acumulado del último año ha sido de 84.684,16 KWh
+Consumo 7.349m3 84.684kWh
+Ajuste 0kWh
+Total: 7.349m3 84.684kWh
+El consumo medio de tu mismo código postal en abril del 2026 ha sido de 0,00 kWh."""
+
+    def test_the_labelled_period_total_wins_over_averages_and_comparisons(self):
+        status, value, _fragment = period_consumption(self.FOOTER, "consumo_kwh")
+
+        self.assertEqual(("found", "84684.16"), (status, str(value)))
+
+    def test_without_the_label_an_average_is_never_taken_as_the_consumption(self):
+        footer = self.FOOTER.replace("Total (kWh): 84.684,16 Factor de conversión 11,52322200\n", "")
+
+        _status, value, _fragment = period_consumption(footer, "consumo_kwh")
+
+        self.assertNotEqual("24841.21", str(value))
+        self.assertNotEqual("0.00", str(value))
+
+
 class ZaragozaWaterBillTest(unittest.TestCase):
     """El recibo del agua de Zaragoza es uno: portada AB y detalle SC."""
 
